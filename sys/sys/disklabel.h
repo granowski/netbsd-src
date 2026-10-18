@@ -388,7 +388,8 @@ x(VMKCORE, 30, "VMware vmkcore", NULL, NULL)  /* VMware vmkcore */ \
 x(VMFS,    31, "VMware VMFS", NULL,  NULL)    /* VMware VMFS */ \
 x(VMWRESV, 32, "VMware Reserved", NULL, NULL) /* VMware reserved */ \
 x(ZFS,     33, "ZFS",        NULL,   "zfs")   /* ZFS */ \
-x(AMIGAPFS,34, "Amiga PFS",  NULL, "amigapfs")/* Amiga Professional File Sys */
+x(AMIGAPFS,34, "Amiga PFS",  NULL, "amigapfs")/* Amiga Professional File Sys */ \
+x(APFS,    35, "APFS",       NULL,   "apfs")   /* Apple File System */
 
 
 #ifndef _LOCORE
