@@ -135,6 +135,8 @@ getfstypename(int fstype)
 		return DKW_PTYPE_ZFS;
 	case FS_AMIGAPFS:
 		return DKW_PTYPE_AMIGAPFS;
+	case FS_APFS:
+		return DKW_PTYPE_APFS;
 	}
 	/* Stupid gcc, should know it is impossible to get here */
 	/*NOTREACHED*/
