@@ -23,6 +23,68 @@ and organizes that device into chunks:
    free and a set bit is allocated. Bits are numbered least-significant-bit
    first within each byte.
 
+The following UML-style class diagram separates container metadata from
+volume metadata. A checkpoint map resolves the ephemeral Space Manager
+object; the container OMap resolves volume objects; and each volume OMap
+resolves its filesystem tree. The bitmap tracks block availability, not file
+ownership.
+
+```mermaid
+classDiagram
+    direction TB
+    class ContainerSuperblock {
+        +checkpoint ring location
+        +spaceman_oid
+        +omap_oid
+        +fs_oid[]
+    }
+    class CheckpointMap {
+        +xid
+        +object mappings
+    }
+    class SpaceManager {
+        +block/chunk geometry
+        +CIB addresses
+        +device free count
+    }
+    class CIB {
+        +chunk start/count
+        +free count
+        +bitmap address
+    }
+    class ChunkBitmap {
+        +one bit per physical block
+        +0 free / 1 allocated
+    }
+    class ContainerOMap {
+        +object OID -> physical block
+    }
+    class VolumeSuperblock {
+        +volume OID
+        +omap_oid
+        +root_tree_oid
+    }
+    class VolumeOMap {
+        +object OID and XID -> physical block
+    }
+    class FilesystemBTree {
+        +inode records
+        +directory records
+        +extent records
+    }
+
+    ContainerSuperblock --> CheckpointMap : selects by XID
+    CheckpointMap --> SpaceManager : resolves ephemeral OID
+    SpaceManager "1" --> "*" CIB : CIB address table
+    CIB "1" --> "*" ChunkBitmap : bitmap addresses
+    ContainerSuperblock --> ContainerOMap : omap_oid
+    ContainerOMap --> VolumeSuperblock : resolves fs_oid
+    ContainerOMap --> VolumeOMap : resolves volume OMap OID
+    VolumeSuperblock --> VolumeOMap : omap_oid
+    VolumeSuperblock --> FilesystemBTree : root_tree_oid
+    VolumeOMap --> FilesystemBTree : resolves tree OID
+```
+
 ```text
 filesystem request
        |

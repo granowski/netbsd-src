@@ -13,8 +13,8 @@ notes, not an APFS format specification.
   and writing file data.
 - [Locking and stall diagnosis](locking-and-stalls.md): lock ownership,
   allocation flow, known wait points, and how to interpret the traces.
-- [Browser guide](web/index.html): standalone HTML pages for learning the
-  implementation in a browser.
+- [Browser guide](web/index.html): standalone HTML pages with UML-style
+  object and sequence diagrams for learning the implementation in a browser.
 
 `APFS_DEBUG` defaults to enabled in `sys/fs/apfs/apfs.h` while this
 implementation is under active development. APFS trace messages use the

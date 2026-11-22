@@ -68,6 +68,38 @@ metadata transaction. The trace prefix `apfs_trace:` includes separate
 `vop_write` and `tx_alloc` events to distinguish data-block allocation from
 metadata allocation.
 
+This UML sequence diagram shows the important distinction between an
+in-memory reservation and a committed allocation: the bitmap is updated and
+made visible by checkpoint publication, not by the allocator's search alone.
+
+```mermaid
+sequenceDiagram
+    participant U as VOP caller
+    participant V as apfs_vop_write
+    participant T as transaction
+    participant A as allocator
+    participant D as device / buffers
+    participant K as checkpoint
+
+    U->>V: write(offset, data)
+    V->>T: begin; acquire am_lock
+    V->>T: find old extent / prepare new block
+    T->>A: reserve data and COW blocks
+    A->>D: read Space Manager, CIB, bitmap
+    D-->>A: free block candidates
+    A-->>T: reservation recorded in memory
+    Note over A,D: Persistent allocation bitmap is unchanged so far
+    V->>D: write data to reserved block
+    V->>T: COW extent and inode records
+    T->>A: stage bitmap, CIB, and Space Manager COW
+    A->>D: write replacement allocator metadata
+    T->>K: write checkpoint map
+    T->>K: write container superblock (publish XID)
+    K-->>T: checkpoint published
+    T-->>V: release reservations and am_lock
+    V-->>U: write completes
+```
+
 ```mermaid
 flowchart TD
     A["apfs_vop_write"] --> B["apfs_tx_begin: wait for / acquire am_lock"]
