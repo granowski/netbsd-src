@@ -6,6 +6,8 @@ notes, not an APFS format specification.
 
 - [Current feature coverage](features.md): implemented code paths, current
   limitations, and features that are not supported.
+- [How APFS fits into NetBSD's VFS](netbsd-vfs.md): the boundary between
+  system calls, VFS, vnode operations, APFS, generic helpers, and device I/O.
 - [Space Manager, bitmaps, and filesystem operations](spaceman-and-filesystem.md):
   how block accounting and filesystem mutations fit together.
 - [Create and write paths](write-path.md): VOP entry points, transaction flow,
