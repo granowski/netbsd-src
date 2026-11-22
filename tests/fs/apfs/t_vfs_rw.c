@@ -8,6 +8,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +24,105 @@
 #define TEST_DIR "/mnt/testdir"
 #define TEST_DIR_FILE "/mnt/testdir/nested.txt"
 #define TEST_SYMLINK "/mnt/symlink.txt"
+#define COW_TEST_DIR "/mnt/cow-target"
+#define COW_TEST_FILE_COUNT 32
+
+static void
+apfs_check_cow_directory(const char *path, int is_root, int full_root)
+{
+	char buf[512];
+	unsigned char seen[COW_TEST_FILE_COUNT];
+	unsigned int calls;
+	int dot_seen = 0, dotdot_seen = 0, inside_seen = 0;
+	int before_seen = 0, target_seen = 0, after_seen = 0, touch_seen = 0;
+	int fd, eof = 0;
+
+	memset(seen, 0, sizeof(seen));
+	fd = rump_sys_open(path, O_RDONLY, 0);
+	ATF_REQUIRE_MSG(fd != -1, "open directory %s failed: %d", path,
+	    errno);
+
+	for (calls = 0; calls < 1024; calls++) {
+		ssize_t n = rump_sys_getdents(fd, buf, sizeof(buf));
+		size_t off;
+
+		ATF_REQUIRE_MSG(n >= 0, "getdents %s failed: %d", path, errno);
+		if (n == 0) {
+			eof = 1;
+			break;
+		}
+		for (off = 0; off < (size_t)n; ) {
+			struct dirent de;
+			char name[sizeof(de.d_name)];
+			size_t name_offset = offsetof(struct dirent, d_name);
+
+			ATF_REQUIRE_MSG((size_t)n - off >= name_offset,
+			    "short dirent header in %s at offset %zu", path, off);
+			memcpy(&de, buf + off, name_offset);
+			ATF_REQUIRE_MSG(de.d_reclen >= name_offset &&
+			    de.d_reclen <= (size_t)n - off,
+			    "invalid dirent record in %s at offset %zu", path,
+			    off);
+			ATF_REQUIRE_MSG(de.d_namlen < sizeof(name) &&
+			    name_offset + de.d_namlen + 1 <= de.d_reclen,
+			    "invalid dirent name in %s at offset %zu", path, off);
+			memcpy(name, buf + off + name_offset, de.d_namlen);
+			name[de.d_namlen] = '\0';
+			if (strcmp(name, ".") == 0) {
+				dot_seen = 1;
+			} else if (strcmp(name, "..") == 0) {
+				dotdot_seen = 1;
+			} else if (is_root &&
+			    strncmp(name, "cow-file-", 9) == 0) {
+				char *end;
+				unsigned long index =
+				    strtoul(name + 9, &end, 10);
+
+				ATF_REQUIRE_MSG(*end == '\0' &&
+				    index < COW_TEST_FILE_COUNT,
+				    "unexpected generated name %s", name);
+				ATF_REQUIRE_MSG(!seen[index],
+				    "duplicate directory entry %s", name);
+				seen[index] = 1;
+			} else if (is_root &&
+			    strcmp(name, "touch-probe") == 0) {
+				touch_seen = 1;
+			} else if (is_root &&
+			    strcmp(name, "cow-before") == 0) {
+				before_seen = 1;
+			} else if (is_root &&
+			    strcmp(name, "cow-target") == 0) {
+				target_seen = 1;
+			} else if (is_root &&
+			    strcmp(name, "cow-after") == 0) {
+				after_seen = 1;
+			} else if (!is_root && strcmp(name, "inside") == 0) {
+				inside_seen = 1;
+			} else if (!is_root) {
+				atf_tc_fail("unexpected entry %s in %s",
+				    name, path);
+			}
+			off += de.d_reclen;
+		}
+	}
+	ATF_REQUIRE_MSG(eof, "getdents %s did not reach EOF", path);
+	ATF_REQUIRE_EQ(dot_seen, 1);
+	ATF_REQUIRE_EQ(dotdot_seen, 1);
+	if (is_root) {
+		ATF_REQUIRE_EQ(touch_seen, 1);
+		if (full_root) {
+			ATF_REQUIRE_EQ(before_seen, 1);
+			ATF_REQUIRE_EQ(target_seen, 1);
+			ATF_REQUIRE_EQ(after_seen, 1);
+			for (unsigned int i = 0; i < COW_TEST_FILE_COUNT; i++)
+				ATF_REQUIRE_MSG(seen[i],
+				    "cow-file-%03u missing from root listing", i);
+		}
+	} else {
+		ATF_REQUIRE_EQ(inside_seen, 1);
+	}
+	rump_sys_close(fd);
+}
 
 ATF_TC(apfs_open_write_read);
 ATF_TC_HEAD(apfs_open_write_read, tc)
@@ -355,6 +455,69 @@ ATF_TC_BODY(apfs_touch_and_vop_create, tc)
 	FSTEST_DESTRUCTOR(tc, apfs, args);
 }
 
+ATF_TC(apfs_readdir_after_cow_split);
+ATF_TC_HEAD(apfs_readdir_after_cow_split, tc)
+{
+	atf_tc_set_md_var(tc, "descr",
+	    "Verify directory reads after APFS B-tree copy-on-write splits");
+	atf_tc_set_md_var(tc, "timeout", "300");
+}
+ATF_TC_BODY(apfs_readdir_after_cow_split, tc)
+{
+	void *args;
+	char path[64], name[32];
+	int fd, res;
+
+	FSTEST_CONSTRUCTOR(tc, apfs, args);
+
+	fd = rump_sys_open("/mnt/touch-probe",
+	    O_CREAT | O_WRONLY | O_TRUNC, 0644);
+	ATF_REQUIRE_MSG(fd != -1, "touch-probe create failed: %d", errno);
+	rump_sys_close(fd);
+	apfs_check_cow_directory("/mnt", 1, 0);
+
+	/* Place the directory under test between sibling inode OIDs. */
+	res = rump_sys_mkdir("/mnt/cow-before", 0755);
+	ATF_REQUIRE_EQ(res, 0);
+	res = rump_sys_mkdir(COW_TEST_DIR, 0755);
+	ATF_REQUIRE_EQ(res, 0);
+	res = rump_sys_mkdir("/mnt/cow-after", 0755);
+	ATF_REQUIRE_EQ(res, 0);
+	snprintf(path, sizeof(path), "%s/inside", COW_TEST_DIR);
+	fd = rump_sys_open(path, O_CREAT | O_WRONLY, 0644);
+	ATF_REQUIRE_MSG(fd != -1, "create %s failed: %d", path, errno);
+	rump_sys_close(fd);
+	fd = rump_sys_open("/mnt/cow-after/outside",
+	    O_CREAT | O_WRONLY, 0644);
+	ATF_REQUIRE_MSG(fd != -1, "create sibling file failed: %d", errno);
+	rump_sys_close(fd);
+
+	/*
+	 * Enough inode and directory records to force root-tree COW splits
+	 * even on a freshly formatted test image.
+	 */
+	for (unsigned int i = 0; i < COW_TEST_FILE_COUNT; i++) {
+		snprintf(name, sizeof(name), "cow-file-%03u", i);
+		snprintf(path, sizeof(path), "/mnt/%s", name);
+		fd = rump_sys_open(path, O_CREAT | O_WRONLY, 0644);
+		ATF_REQUIRE_MSG(fd != -1, "create %s failed: %d", path, errno);
+		rump_sys_close(fd);
+	}
+
+	apfs_check_cow_directory("/mnt", 1, 1);
+	apfs_check_cow_directory(COW_TEST_DIR, 0, 0);
+
+	/* The committed mappings must remain usable after a fresh mount. */
+	res = apfs_fstest_unmount(tc, FSTEST_MNTNAME, 0);
+	ATF_REQUIRE_EQ(res, 0);
+	res = apfs_fstest_mount(tc, args, FSTEST_MNTNAME, 0);
+	ATF_REQUIRE_EQ(res, 0);
+	apfs_check_cow_directory("/mnt", 1, 1);
+	apfs_check_cow_directory(COW_TEST_DIR, 0, 0);
+
+	FSTEST_DESTRUCTOR(tc, apfs, args);
+}
+
 ATF_TC(apfs_read_only_rejection);
 ATF_TC_HEAD(apfs_read_only_rejection, tc)
 {
@@ -391,6 +554,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, apfs_atomic_rename);
 	ATF_TP_ADD_TC(tp, apfs_directory_and_unlink);
 	ATF_TP_ADD_TC(tp, apfs_readdir_eof);
+	ATF_TP_ADD_TC(tp, apfs_readdir_after_cow_split);
 	ATF_TP_ADD_TC(tp, apfs_symlink_and_readlink);
 	ATF_TP_ADD_TC(tp, apfs_read_only_rejection);
 

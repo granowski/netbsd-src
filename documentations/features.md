@@ -59,6 +59,11 @@ tests do not exercise NetBSD's kernel buffer cache, vnode locking, or VOP
 dispatch. See [Create and write paths](write-path.md) and
 [Locking and stall diagnosis](locking-and-stalls.md).
 
+The rump VFS regression `apfs_readdir_after_cow_split` exercises the kernel
+path: it creates an empty file, grows the root tree with repeated creates,
+checks root and nested-directory listings, then repeats the checks after
+unmount and remount.
+
 ## Current gaps and visible limits
 
 - Hard links, `mknod`, `fallocate`, and `fdiscard` are unsupported.
