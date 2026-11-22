@@ -100,12 +100,11 @@ apfs_bread(struct apfsmount *amp, apfs_paddr_t paddr, struct buf **bpp)
 		return EOVERFLOW;
 	blkno = (uint64_t)paddr * sectors_per_block;
 
-	APFS_TRACE("bread wait paddr=%lld blkno=%lld\n", (long long)paddr,
-	    (long long)blkno);
 	int error = bread(amp->am_devvp, (daddr_t)blkno, amp->am_block_size,
 	    0, bpp);
-	APFS_TRACE("bread return paddr=%lld error=%d\n", (long long)paddr,
-	    error);
+	if (error != 0)
+		printf("apfs_bread: paddr=%lld blkno=%lld error=%d\n",
+		    (long long)paddr, (long long)blkno, error);
 	return error;
 }
 
@@ -127,10 +126,11 @@ apfs_getblk(struct apfsmount *amp, apfs_paddr_t paddr, struct buf **bpp)
 	APFS_TRACE("getblk wait paddr=%lld blkno=%lld\n", (long long)paddr,
 	    (long long)blkno);
 	bp = getblk(amp->am_devvp, (daddr_t)blkno, amp->am_block_size, 0, 0);
-	APFS_TRACE("getblk return paddr=%lld result=%s\n", (long long)paddr,
-	    bp == NULL ? "null" : "buffer");
-	if (bp == NULL)
+	if (bp == NULL) {
+		printf("apfs_getblk: paddr=%lld blkno=%lld failed\n",
+		    (long long)paddr, (long long)blkno);
 		return ENOMEM;
+	}
 
 	*bpp = bp;
 	return 0;
@@ -155,8 +155,9 @@ apfs_bwrite(struct apfsmount *amp, apfs_paddr_t paddr, struct buf *bp)
 	APFS_TRACE("bwrite begin paddr=%lld blkno=%lld\n", (long long)paddr,
 	    (long long)blkno);
 	int error = bwrite(bp);
-	APFS_TRACE("bwrite return paddr=%lld error=%d\n", (long long)paddr,
-	    error);
+	if (error != 0)
+		printf("apfs_bwrite: paddr=%lld blkno=%lld error=%d\n",
+		    (long long)paddr, (long long)blkno, error);
 	return error;
 }
 
