@@ -1918,6 +1918,28 @@ apfs_btree_resolve_child(struct apfsmount *amp, oid_t omap_oid,
 	    paddrp);
 }
 
+static int
+apfs_btree_update_mapping(apfs_tx_t *tx, oid_t omap_oid,
+    uint32_t tree_flags, oid_t oid, apfs_paddr_t paddr, uint32_t type,
+    uint32_t subtype)
+{
+	struct apfsmount *amp = tx->tx_amp;
+
+	if ((tree_flags & BTREE_PHYSICAL) != 0)
+		return 0;
+	if ((tree_flags & BTREE_EPHEMERAL) != 0) {
+		oid_t fs_oid = omap_oid == 0 ? 0 :
+		    le64toh(amp->am_sb.apfs_o.o_oid);
+
+		type = (type & ~OBJ_STORAGE_MASK) | OBJ_EPHEMERAL;
+		return apfs_tx_add_mapping(tx, type, subtype,
+		    amp->am_block_size, fs_oid, oid, paddr);
+	}
+	if (omap_oid == 0)
+		return EINVAL;
+	return apfs_omap_update(tx, omap_oid, oid, paddr);
+}
+
 /* B-Tree search implementation */
 int
 apfs_btree_search(struct apfsmount *amp, oid_t omap_oid, oid_t tree_oid,
@@ -2726,8 +2748,11 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 			return error;
 		}
 
-		if ((tree_flags & BTREE_PHYSICAL) == 0 && omap_oid != 0 && *tree_oid != omap_oid) {
-			error = apfs_omap_update(tx, omap_oid, leaf_oid, new_leaf_paddr);
+		if ((tree_flags & BTREE_PHYSICAL) == 0 && omap_oid != 0 &&
+		    *tree_oid != omap_oid) {
+			error = apfs_btree_update_mapping(tx, omap_oid,
+			    tree_flags, leaf_oid, new_leaf_paddr, leaf_type,
+			    leaf_subtype);
 			apfs_btree_free_entry_refs(all_entries, new_nkeys);
 			return error;
 		}
@@ -2861,14 +2886,36 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 		apfs_obj_init(&((btree_node_phys_t *)left_bp->b_data)->btn_o,
 		    (oid_t)left_paddr, tx->tx_xid, child_type, leaf_subtype);
 		apfs_obj_set_cksum(amp, left_bp->b_data);
-		apfs_bwrite(amp, left_paddr, left_bp);
+		error = apfs_bwrite(amp, left_paddr, left_bp);
+		if (error != 0) {
+			brelse(right_bp, 0);
+			brelse(root_bp, 0);
+			apfs_btree_free_entry_refs(all_entries, new_nkeys);
+			return error;
+		}
 
 		apfs_btree_write_node_entries(amp, right_bp->b_data, child_flags, 0,
 		    &all_entries[mid], new_nkeys - mid, NULL);
 		apfs_obj_init(&((btree_node_phys_t *)right_bp->b_data)->btn_o,
 		    (oid_t)right_paddr, tx->tx_xid, child_type, leaf_subtype);
 		apfs_obj_set_cksum(amp, right_bp->b_data);
-		apfs_bwrite(amp, right_paddr, right_bp);
+		error = apfs_bwrite(amp, right_paddr, right_bp);
+		if (error != 0) {
+			brelse(root_bp, 0);
+			apfs_btree_free_entry_refs(all_entries, new_nkeys);
+			return error;
+		}
+		error = apfs_btree_update_mapping(tx, omap_oid, tree_flags,
+		    (oid_t)left_paddr, left_paddr, child_type, leaf_subtype);
+		if (error == 0)
+			error = apfs_btree_update_mapping(tx, omap_oid, tree_flags,
+			    (oid_t)right_paddr, right_paddr, child_type,
+			    leaf_subtype);
+		if (error != 0) {
+			brelse(root_bp, 0);
+			apfs_btree_free_entry_refs(all_entries, new_nkeys);
+			return error;
+		}
 
 		/* Elevate root */
 		btree_info_t root_info = info;
@@ -2896,14 +2943,24 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 		apfs_btree_write_node_entries(amp, root_bp->b_data, root_flags, 1,
 		    root_entries, 2, &root_info);
 		apfs_obj_init(&((btree_node_phys_t *)root_bp->b_data)->btn_o,
-		    (oid_t)new_root_paddr, tx->tx_xid, r_type, leaf_subtype);
+		    (tree_flags & BTREE_PHYSICAL) != 0 ?
+		    (oid_t)new_root_paddr : *tree_oid, tx->tx_xid, r_type,
+		    leaf_subtype);
 		apfs_obj_set_cksum(amp, root_bp->b_data);
-		apfs_bwrite(amp, new_root_paddr, root_bp);
+		error = apfs_bwrite(amp, new_root_paddr, root_bp);
+		if (error != 0) {
+			apfs_btree_free_entry_refs(all_entries, new_nkeys);
+			return error;
+		}
 
-		if (omap_oid != 0 && *tree_oid != omap_oid) {
-			error = apfs_omap_update(tx, omap_oid, *tree_oid, new_root_paddr);
-		} else {
+		if ((tree_flags & BTREE_PHYSICAL) != 0) {
 			*tree_oid = (oid_t)new_root_paddr;
+			error = 0;
+		} else if (omap_oid != 0 && *tree_oid != omap_oid) {
+			error = apfs_btree_update_mapping(tx, omap_oid, tree_flags,
+			    *tree_oid, new_root_paddr, r_type, leaf_subtype);
+		} else {
+			error = EINVAL;
 		}
 		apfs_btree_free_entry_refs(all_entries, new_nkeys);
 		return error;
@@ -2934,14 +2991,33 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 		apfs_obj_init(&((btree_node_phys_t *)new_bp->b_data)->btn_o,
 		    (oid_t)left_paddr, tx->tx_xid, child_type, leaf_subtype);
 		apfs_obj_set_cksum(amp, new_bp->b_data);
-		apfs_bwrite(amp, left_paddr, new_bp);
+		error = apfs_bwrite(amp, left_paddr, new_bp);
+		if (error != 0) {
+			brelse(right_bp, 0);
+			apfs_btree_free_entry_refs(all_entries, new_nkeys);
+			return error;
+		}
 
 		apfs_btree_write_node_entries(amp, right_bp->b_data, child_flags, 0,
 		    &all_entries[mid], new_nkeys - mid, NULL);
 		apfs_obj_init(&((btree_node_phys_t *)right_bp->b_data)->btn_o,
 		    (oid_t)right_paddr, tx->tx_xid, child_type, leaf_subtype);
 		apfs_obj_set_cksum(amp, right_bp->b_data);
-		apfs_bwrite(amp, right_paddr, right_bp);
+		error = apfs_bwrite(amp, right_paddr, right_bp);
+		if (error != 0) {
+			apfs_btree_free_entry_refs(all_entries, new_nkeys);
+			return error;
+		}
+		error = apfs_btree_update_mapping(tx, omap_oid, tree_flags,
+		    (oid_t)left_paddr, left_paddr, child_type, leaf_subtype);
+		if (error == 0)
+			error = apfs_btree_update_mapping(tx, omap_oid, tree_flags,
+			    (oid_t)right_paddr, right_paddr, child_type,
+			    leaf_subtype);
+		if (error != 0) {
+			apfs_btree_free_entry_refs(all_entries, new_nkeys);
+			return error;
+		}
 
 		/* Propagate split up to parent */
 		apfs_paddr_t child_paddr = left_paddr;
@@ -3034,10 +3110,37 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 				btree_node_phys_t *new_parent = (btree_node_phys_t *)new_p_bp->b_data;
 				parent_type = (parent_type & ~OBJECT_TYPE_MASK) |
 				    ((p_flags & BTNODE_ROOT) ? OBJ_BTREE : OBJ_BTREE_NODE);
-				apfs_obj_init(&new_parent->btn_o, (oid_t)new_p_paddr, tx->tx_xid,
-				    parent_type, parent_subtype);
+				oid_t parent_oid = (p_flags & BTNODE_ROOT) != 0 &&
+				    (tree_flags & BTREE_PHYSICAL) == 0 ?
+				    *tree_oid : (oid_t)new_p_paddr;
+				apfs_obj_init(&new_parent->btn_o, parent_oid,
+				    tx->tx_xid, parent_type, parent_subtype);
 				apfs_obj_set_cksum(amp, new_parent);
-				apfs_bwrite(amp, new_p_paddr, new_p_bp);
+				error = apfs_bwrite(amp, new_p_paddr, new_p_bp);
+				if (error != 0) {
+					apfs_btree_free_entry_refs(p_entries,
+					    new_p_nkeys);
+					kmem_free(split_pivot_key,
+					    split_pivot_key_len);
+					apfs_btree_free_entry_refs(all_entries,
+					    new_nkeys);
+					return error;
+				}
+				if ((p_flags & BTNODE_ROOT) == 0) {
+					error = apfs_btree_update_mapping(tx,
+					    omap_oid, tree_flags,
+					    (oid_t)new_p_paddr, new_p_paddr,
+					    parent_type, parent_subtype);
+					if (error != 0) {
+						apfs_btree_free_entry_refs(p_entries,
+						    new_p_nkeys);
+						kmem_free(split_pivot_key,
+						    split_pivot_key_len);
+						apfs_btree_free_entry_refs(all_entries,
+						    new_nkeys);
+						return error;
+					}
+				}
 
 				child_paddr = new_p_paddr;
 				child_was_split = false;
@@ -3066,14 +3169,55 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 					apfs_obj_init(&((btree_node_phys_t *)p_left_bp->b_data)->btn_o,
 					    (oid_t)p_left_paddr, tx->tx_xid, p_child_type, parent_subtype);
 					apfs_obj_set_cksum(amp, p_left_bp->b_data);
-					apfs_bwrite(amp, p_left_paddr, p_left_bp);
+					error = apfs_bwrite(amp, p_left_paddr, p_left_bp);
+					if (error != 0) {
+						brelse(p_right_bp, 0);
+						brelse(p_root_bp, 0);
+						apfs_btree_free_entry_refs(p_entries,
+						    new_p_nkeys);
+						kmem_free(split_pivot_key,
+						    split_pivot_key_len);
+						apfs_btree_free_entry_refs(all_entries,
+						    new_nkeys);
+						return error;
+					}
 
 					apfs_btree_write_node_entries(amp, p_right_bp->b_data, p_child_flags, p_level,
 					    &p_entries[p_mid], new_p_nkeys - p_mid, NULL);
 					apfs_obj_init(&((btree_node_phys_t *)p_right_bp->b_data)->btn_o,
 					    (oid_t)p_right_paddr, tx->tx_xid, p_child_type, parent_subtype);
 					apfs_obj_set_cksum(amp, p_right_bp->b_data);
-					apfs_bwrite(amp, p_right_paddr, p_right_bp);
+					error = apfs_bwrite(amp, p_right_paddr, p_right_bp);
+					if (error != 0) {
+						brelse(p_root_bp, 0);
+						apfs_btree_free_entry_refs(p_entries,
+						    new_p_nkeys);
+						kmem_free(split_pivot_key,
+						    split_pivot_key_len);
+						apfs_btree_free_entry_refs(all_entries,
+						    new_nkeys);
+						return error;
+					}
+					error = apfs_btree_update_mapping(tx, omap_oid,
+					    tree_flags, (oid_t)p_left_paddr,
+					    p_left_paddr, p_child_type,
+					    parent_subtype);
+					if (error == 0)
+						error = apfs_btree_update_mapping(tx,
+						    omap_oid, tree_flags,
+						    (oid_t)p_right_paddr,
+						    p_right_paddr, p_child_type,
+						    parent_subtype);
+					if (error != 0) {
+						brelse(p_root_bp, 0);
+						apfs_btree_free_entry_refs(p_entries,
+						    new_p_nkeys);
+						kmem_free(split_pivot_key,
+						    split_pivot_key_len);
+						apfs_btree_free_entry_refs(all_entries,
+						    new_nkeys);
+						return error;
+					}
 
 					btree_info_t p_root_info = info;
 					p_root_info.bt_node_count = htole64(le64toh(info.bt_node_count) + 3);
@@ -3100,9 +3244,21 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 					apfs_btree_write_node_entries(amp, p_root_bp->b_data, p_root_flags, p_level + 1,
 					    p_root_entries, 2, &p_root_info);
 					apfs_obj_init(&((btree_node_phys_t *)p_root_bp->b_data)->btn_o,
-					    (oid_t)p_root_paddr, tx->tx_xid, p_r_type, parent_subtype);
+					    (tree_flags & BTREE_PHYSICAL) != 0 ?
+					    (oid_t)p_root_paddr : *tree_oid,
+					    tx->tx_xid, p_r_type, parent_subtype);
 					apfs_obj_set_cksum(amp, p_root_bp->b_data);
-					apfs_bwrite(amp, p_root_paddr, p_root_bp);
+					error = apfs_bwrite(amp, p_root_paddr,
+					    p_root_bp);
+					if (error != 0) {
+						apfs_btree_free_entry_refs(p_entries,
+						    new_p_nkeys);
+						kmem_free(split_pivot_key,
+						    split_pivot_key_len);
+						apfs_btree_free_entry_refs(all_entries,
+						    new_nkeys);
+						return error;
+					}
 
 					child_paddr = p_root_paddr;
 					child_was_split = false;
@@ -3112,10 +3268,17 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 		}
 
 		kmem_free(split_pivot_key, split_pivot_key_len);
-		if (omap_oid != 0 && *tree_oid != omap_oid) {
-			error = apfs_omap_update(tx, omap_oid, *tree_oid, child_paddr);
-		} else {
+		if ((tree_flags & BTREE_PHYSICAL) != 0) {
 			*tree_oid = (oid_t)child_paddr;
+			error = 0;
+		} else if (omap_oid != 0 && *tree_oid != omap_oid) {
+			uint32_t root_type = (leaf_type & ~OBJECT_TYPE_MASK) |
+			    OBJ_BTREE;
+			error = apfs_btree_update_mapping(tx, omap_oid,
+			    tree_flags, *tree_oid, child_paddr, root_type,
+			    leaf_subtype);
+		} else {
+			error = EINVAL;
 		}
 		apfs_btree_free_entry_refs(all_entries, new_nkeys);
 		return error;
