@@ -816,6 +816,7 @@ struct apfs_readdir_ctx {
 	oid_t dir_oid;
 	int count;
 	int skip;
+	bool past_dir;
 };
 
 static int
@@ -827,6 +828,8 @@ apfs_readdir_cb(void *arg, const void *k, size_t klen, const void *v, size_t vle
 	struct dirent de;
 	uint32_t name_len;
 	uint64_t key_word;
+	uint64_t key_oid;
+	uint32_t key_type;
 	off_t cookie;
 	int error;
 
@@ -836,9 +839,14 @@ apfs_readdir_cb(void *arg, const void *k, size_t klen, const void *v, size_t vle
 		return EINVAL;
 	}
 	key_word = le64toh(key->obj_id_and_type);
-	if ((key_word & OBJ_ID_MASK) != ctx->dir_oid ||
-	    ((key_word & OBJ_TYPE_MASK) >> OBJ_TYPE_SHIFT) !=
-	    APFS_TYPE_DIR_REC)
+	key_oid = key_word & OBJ_ID_MASK;
+	key_type = (key_word & OBJ_TYPE_MASK) >> OBJ_TYPE_SHIFT;
+	if (key_oid > ctx->dir_oid ||
+	    (key_oid == ctx->dir_oid && key_type > APFS_TYPE_DIR_REC)) {
+		ctx->past_dir = true;
+		return EJUSTRETURN;
+	}
+	if (key_oid != ctx->dir_oid || key_type != APFS_TYPE_DIR_REC)
 		return 0;
 	if (klen < sizeof(*key) || vlen < APFS_DREC_VAL_BASE_SIZE) {
 		printf("apfs_readdir_cb: short record key len %zu (min %zu) "
@@ -986,6 +994,7 @@ apfs_vop_readdir(void *v)
 	ctx.dir_oid = apnode->a_oid;
 	ctx.count = 0;
 	ctx.skip = uio->uio_offset > 2 ? uio->uio_offset - 2 : 0;
+	ctx.past_dir = false;
 
 	j_drec_key_t start_key;
 	memset(&start_key, 0, sizeof(start_key));
@@ -1004,6 +1013,8 @@ apfs_vop_readdir(void *v)
 
 	if (error == EJUSTRETURN) {
 		error = 0;
+		if (ctx.past_dir && ap->a_eofflag != NULL)
+			*ap->a_eofflag = 1;
 	} else if (error == 0 && ap->a_eofflag != NULL) {
 		*ap->a_eofflag = 1;
 	}

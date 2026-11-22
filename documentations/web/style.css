@@ -69,3 +69,96 @@ th, td {
 th { background: #f3f6fb; }
 .note { border-left: 4px solid #d28b00; padding-left: 1rem; }
 footer { color: #52606d; font-size: 0.9rem; }
+
+.diagram {
+  margin: 1.5rem 0;
+  overflow-x: auto;
+  border: 1px solid #dce3ee;
+  border-radius: 0.5rem;
+  padding: 1rem;
+  background: #fbfcfe;
+}
+
+.diagram svg {
+  display: block;
+  width: 100%;
+  min-width: 760px;
+  height: auto;
+}
+
+.diagram figcaption {
+  margin-top: 0.75rem;
+  color: #52606d;
+  font-size: 0.9rem;
+}
+
+.uml, .sequence {
+  fill: #172033;
+  font: 14px system-ui, sans-serif;
+}
+
+.uml rect, .sequence .actor rect {
+  fill: #fff;
+  stroke: #44617d;
+  stroke-width: 2;
+}
+
+.uml line {
+  stroke: #9aabba;
+  stroke-width: 1.5;
+}
+
+.uml path, .sequence path {
+  fill: none;
+  stroke: #315a7d;
+  stroke-width: 2;
+}
+
+.uml .arrowhead, .sequence .arrowhead {
+  fill: #315a7d;
+  stroke: none;
+}
+
+.uml .stereotype {
+  fill: #52606d;
+  font-size: 12px;
+}
+
+.uml .class-name {
+  fill: #102a43;
+  font-size: 17px;
+  font-weight: 700;
+}
+
+.uml .edge-label {
+  fill: #315a7d;
+  font-size: 12px;
+}
+
+.sequence .actor text {
+  fill: #102a43;
+  font-weight: 650;
+  text-anchor: middle;
+}
+
+.sequence .actor line {
+  stroke: #9aabba;
+  stroke-dasharray: 6 5;
+  stroke-width: 1.5;
+}
+
+.sequence .return {
+  stroke-dasharray: 6 4;
+}
+
+.sequence .note-box {
+  fill: #fff7db;
+  stroke: #d28b00;
+  stroke-width: 1.5;
+}
+
+.sequence .note-text {
+  fill: #6b4d00;
+  font-size: 13px;
+  text-anchor: middle;
+}
