@@ -107,6 +107,7 @@ typedef struct obj_phys {
 #define OBJ_CHECKPOINT_MAP          0x0000000c
 #define OBJ_FS                      0x0000000d
 #define OBJ_FSTREE                  0x0000000e
+#define OBJECT_TYPE_SPACEMAN_FREE_QUEUE 0x00000009
 #define OBJ_STORAGE_MASK            0xc0000000
 #define OBJ_EPHEMERAL                0x80000000
 #define OBJ_PHYSICAL                 0x40000000
@@ -181,6 +182,11 @@ typedef struct spaceman_free_queue {
     uint32_t sfq_pad32;
     uint64_t sfq_reserved;
 } __attribute__((packed)) spaceman_free_queue_t;
+
+typedef struct spaceman_free_queue_key {
+    xid_t        sfqk_xid;
+    apfs_paddr_t sfqk_paddr;
+} __attribute__((packed)) spaceman_free_queue_key_t;
 
 typedef struct spaceman_phys {
     obj_phys_t o;
@@ -1636,6 +1642,17 @@ apfs_tx_abort(apfs_tx_t *tx)
 #define APFS_TX_UPDATE_MAX_CHUNKS 64
 #define APFS_TX_UPDATE_MAX_CIBS   16
 
+struct apfs_btree_entry_ref {
+    const void *key;
+    size_t key_len;
+    const void *val;
+    size_t val_len;
+};
+
+static int apfs_btree_write_node_entries(struct apfsmount *amp, void *node_buf, uint16_t flags,
+    uint16_t level, const struct apfs_btree_entry_ref *entries, uint32_t nentries,
+    const btree_info_t *info);
+
 int
 apfs_spaceman_tx_update(apfs_tx_t *tx)
 {
@@ -1698,6 +1715,16 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 
     memset(chunks, 0, sizeof(chunks));
     memset(cibs, 0, sizeof(cibs));
+
+    oid_t fq_oid = 0;
+    apfs_paddr_t fq_paddr = 0;
+    if (tx->tx_free_count > 0) {
+        fq_oid = le64toh(amp->am_nx.nx_next_oid);
+        amp->am_nx.nx_next_oid = htole64(fq_oid + 1);
+        error = apfs_tx_alloc_block(tx, 1, &fq_paddr);
+        if (error != 0)
+            goto out;
+    }
 
     bool new_allocs = true;
 
@@ -1963,8 +1990,11 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
     new_sm->sm_fq[2] = new_sm->sm_fq[1];
     new_sm->sm_fq[1] = new_sm->sm_fq[0];
     if (tx->tx_free_count > 0) {
-        new_sm->sm_fq[0].sfq_count = htole64(total_freed);
-        new_sm->sm_fq[0].sfq_tree_oid = htole64(tx->tx_frees[0].fs_paddr);
+        uint64_t frees_sum = 0;
+        for (uint32_t i = 0; i < tx->tx_free_count; i++)
+            frees_sum += tx->tx_frees[i].fs_count;
+        new_sm->sm_fq[0].sfq_count = htole64(frees_sum);
+        new_sm->sm_fq[0].sfq_tree_oid = htole64(fq_oid);
         new_sm->sm_fq[0].sfq_oldest_xid = htole64(tx->tx_xid);
     } else {
         memset(&new_sm->sm_fq[0], 0, sizeof(new_sm->sm_fq[0]));
@@ -1985,9 +2015,74 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
     if (error != 0)
         goto out;
 
+    /* 3b. Write the free-queue B-tree root holding the freed extents */
+    if (tx->tx_free_count > 0) {
+        spaceman_free_queue_key_t fq_keys[APFS_TX_MAX_FREES];
+        uint64_t fq_vals[APFS_TX_MAX_FREES];
+        struct apfs_btree_entry_ref fq_refs[APFS_TX_MAX_FREES];
+        apfs_free_span_t spans[APFS_TX_MAX_FREES];
+        btree_info_t fq_info;
+        uint32_t fq_n = tx->tx_free_count;
+
+        for (uint32_t i = 0; i < fq_n; i++) {
+            spans[i] = tx->tx_frees[i];
+            for (uint32_t j = i; j > 0 && spans[j - 1].fs_paddr > spans[j].fs_paddr; j--) {
+                apfs_free_span_t tmp = spans[j - 1];
+                spans[j - 1] = spans[j];
+                spans[j] = tmp;
+            }
+        }
+
+        for (uint32_t i = 0; i < fq_n; i++) {
+            fq_keys[i].sfqk_xid = htole64(tx->tx_xid);
+            fq_keys[i].sfqk_paddr = (apfs_paddr_t)htole64((uint64_t)spans[i].fs_paddr);
+            fq_vals[i] = htole64(spans[i].fs_count);
+            fq_refs[i].key = &fq_keys[i];
+            fq_refs[i].key_len = sizeof(fq_keys[i]);
+            fq_refs[i].val = &fq_vals[i];
+            fq_refs[i].val_len = sizeof(fq_vals[i]);
+        }
+
+        memset(&fq_info, 0, sizeof(fq_info));
+        fq_info.bt_flags = htole32(BTREE_EPHEMERAL);
+        fq_info.bt_node_size = htole32(amp->am_block_size);
+        fq_info.bt_key_size = htole32(sizeof(fq_keys[0]));
+        fq_info.bt_val_size = htole32(sizeof(fq_vals[0]));
+        fq_info.bt_longest_key = htole32(sizeof(fq_keys[0]));
+        fq_info.bt_longest_val = htole32(sizeof(fq_vals[0]));
+        fq_info.bt_key_count = htole64(fq_n);
+        fq_info.bt_node_count = htole64(1);
+
+        error = apfs_getblk(amp, fq_paddr, &bp);
+        if (error != 0)
+            goto out;
+        error = apfs_btree_write_node_entries(amp, bp->b_data,
+            BTNODE_ROOT | BTNODE_LEAF | BTNODE_FIXED_KV_SIZE, 0,
+            fq_refs, fq_n, &fq_info);
+        if (error != 0) {
+            brelse(bp, 0);
+            goto out;
+        }
+        btree_node_phys_t *fq_node = (btree_node_phys_t *)bp->b_data;
+        apfs_obj_init(&fq_node->btn_o, fq_oid, tx->tx_xid,
+            OBJ_BTREE | OBJ_EPHEMERAL, OBJECT_TYPE_SPACEMAN_FREE_QUEUE);
+        apfs_obj_set_cksum(amp, fq_node);
+        error = apfs_bwrite(amp, fq_paddr, bp);
+        if (error != 0)
+            goto out;
+    }
+
     /* 4. Register Space Manager mapping in transaction */
     error = apfs_tx_add_mapping(tx, OBJ_SPACEMAN | OBJ_EPHEMERAL, 0, amp->am_block_size, 0,
         le64toh(amp->am_nx.nx_spaceman_oid), new_sm_paddr);
+    if (error != 0)
+        goto out;
+
+    /* 5. Register free-queue B-tree root mapping in transaction */
+    if (tx->tx_free_count > 0) {
+        error = apfs_tx_add_mapping(tx, OBJ_BTREE | OBJ_EPHEMERAL,
+            OBJECT_TYPE_SPACEMAN_FREE_QUEUE, amp->am_block_size, 0, fq_oid, fq_paddr);
+    }
 
 out:
     if (smbp != NULL)
@@ -2529,13 +2624,6 @@ apfs_btree_resolve_child(struct apfsmount *amp, oid_t omap_oid, apfs_tx_t *tx,
     *paddrp = (apfs_paddr_t)child_oid;
     return 0;
 }
-
-struct apfs_btree_entry_ref {
-    const void *key;
-    size_t key_len;
-    const void *val;
-    size_t val_len;
-};
 
 static int
 apfs_btree_write_node_entries(struct apfsmount *amp, void *node_buf, uint16_t flags,
@@ -6693,6 +6781,99 @@ test_virtual_btree_modification_leaves_parent_intact(const char *image_path)
     synthetic_buffer_size = 0;
 }
 
+static void
+test_free_queue_root_oid_is_mapped_and_written(const char *image_path)
+{
+    struct apfsmount amp;
+    struct apfsmount remount_amp;
+    apfs_tx_t tx;
+    apfs_paddr_t freed_paddr = 0, scratch_paddr = 0;
+    apfs_paddr_t sm_paddr = 0, fq_paddr = 0;
+    struct buf *bp;
+    int fd, error;
+    struct stat st;
+
+    fd = open(image_path, O_RDONLY);
+    assert(fd >= 0);
+    fstat(fd, &st);
+    synthetic_buffer_size = st.st_size;
+    synthetic_buffer = malloc(synthetic_buffer_size);
+    assert(synthetic_buffer != NULL);
+    ssize_t n = read(fd, synthetic_buffer, synthetic_buffer_size);
+    assert(n == (ssize_t)synthetic_buffer_size);
+    close(fd);
+
+    memset(&amp, 0, sizeof(amp));
+    nx_superblock_t *nx = (nx_superblock_t *)synthetic_buffer;
+    amp.am_block_size = le32toh(nx->nx_block_size);
+    memcpy(&amp.am_nx, nx, sizeof(*nx));
+    apfs_resv_init(&amp);
+
+    error = apfs_select_checkpoint(&amp);
+    assert(error == 0);
+    xid_t initial_xid = amp.am_checkpoint_xid;
+
+    error = apfs_alloc_block(&amp, &freed_paddr);
+    assert(error == 0);
+
+    /* Free one block and allocate one scratch block in the same transaction */
+    error = apfs_tx_begin(&amp, &tx);
+    assert(error == 0);
+    error = apfs_free_queue_add(&tx, freed_paddr, 1);
+    assert(error == 0);
+    error = apfs_tx_alloc_block(&tx, 1, &scratch_paddr);
+    assert(error == 0);
+
+    error = apfs_tx_commit(&tx);
+    assert(error == 0);
+    assert(tx.tx_state == APFS_TX_STATE_COMMITTED);
+
+    /* Remount and check the free-queue reference resolves to a written root */
+    memset(&remount_amp, 0, sizeof(remount_amp));
+    remount_amp.am_block_size = le32toh(nx->nx_block_size);
+    memcpy(&remount_amp.am_nx, nx, sizeof(*nx));
+    apfs_resv_init(&remount_amp);
+
+    error = apfs_select_checkpoint(&remount_amp);
+    assert(error == 0);
+    assert(remount_amp.am_checkpoint_xid == initial_xid + 1);
+
+    error = apfs_checkpoint_lookup(&remount_amp,
+        le64toh(remount_amp.am_nx.nx_spaceman_oid), 0, &sm_paddr);
+    assert(error == 0);
+    error = apfs_bread(&remount_amp, sm_paddr, &bp);
+    assert(error == 0);
+    spaceman_phys_t *sm = (spaceman_phys_t *)bp->b_data;
+    oid_t fq_oid = le64toh(sm->sm_fq[0].sfq_tree_oid);
+    assert(le64toh(sm->sm_fq[0].sfq_count) == 1);
+    assert(fq_oid != 0);
+    brelse(bp, 0);
+
+    error = apfs_checkpoint_lookup(&remount_amp, fq_oid, 0, &fq_paddr);
+    assert(error == 0);
+    error = apfs_bread(&remount_amp, fq_paddr, &bp);
+    assert(error == 0);
+
+    btree_node_phys_t *fq = (btree_node_phys_t *)bp->b_data;
+    assert(le64toh(fq->btn_o.o_oid) == fq_oid);
+    assert((le32toh(fq->btn_o.o_type) & OBJECT_TYPE_MASK) == OBJ_BTREE);
+    assert(le32toh(fq->btn_o.o_subtype) == OBJECT_TYPE_SPACEMAN_FREE_QUEUE);
+    assert(le64toh(fq->btn_o.o_xid) == initial_xid + 1);
+    assert(apfs_checksum_valid(&remount_amp, fq));
+    assert(le32toh(fq->btn_nkeys) == 1);
+
+    spaceman_free_queue_key_t *fq_key = (spaceman_free_queue_key_t *)((uint8_t *)fq +
+        sizeof(*fq) + sizeof(btree_toc_fixed_entry_t));
+    assert((apfs_paddr_t)le64toh((uint64_t)fq_key->sfqk_paddr) == freed_paddr);
+    brelse(bp, 0);
+
+    apfs_resv_destroy(&amp);
+    apfs_resv_destroy(&remount_amp);
+    free(synthetic_buffer);
+    synthetic_buffer = NULL;
+    synthetic_buffer_size = 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -6872,6 +7053,15 @@ main(int argc, char **argv)
         printf("\n--- Test Case: Space Manager COW & Bitmap Commit (%s) ---\n", test_images[i]);
         test_tx_spaceman_cow_and_bitmap_commit(test_images[i]);
         printf("PASS: Space Manager COW and allocation bitmap commit verified\n");
+    }
+
+    /* 14b. Regression: free-queue root oid is mapped and written in the same commit */
+    for (size_t i = 0; i < sizeof(test_images)/sizeof(test_images[0]); i++) {
+        if (access(test_images[i], F_OK) != 0)
+            continue;
+        printf("\n--- Test Case: Free Queue Root OID Mapped And Written (%s) ---\n", test_images[i]);
+        test_free_queue_root_oid_is_mapped_and_written(test_images[i]);
+        printf("PASS: Free-queue oid resolves to a written, valid root\n");
     }
 
     /* 15. Milestone 6: B-Tree COW Insertion & Sorted Search */
