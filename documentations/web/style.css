@@ -162,3 +162,67 @@ footer { color: #52606d; font-size: 0.9rem; }
   font-size: 13px;
   text-anchor: middle;
 }
+
+.swimlane {
+  fill: #172033;
+  font: 14px system-ui, sans-serif;
+}
+
+.swimlane .lane-bg {
+  fill: #fff;
+  stroke: #44617d;
+  stroke-width: 2;
+}
+
+.swimlane .lane-head {
+  fill: #edf2f8;
+  stroke: none;
+}
+
+.swimlane .lane-sep {
+  stroke: #c3cfdd;
+  stroke-width: 1.5;
+}
+
+.swimlane .lane-label {
+  fill: #102a43;
+  font-weight: 650;
+}
+
+.swimlane .lane-step {
+  fill: #fff;
+  stroke: #44617d;
+  stroke-width: 1.5;
+}
+
+.swimlane path {
+  fill: none;
+  stroke: #315a7d;
+  stroke-width: 2;
+}
+
+.swimlane .arrowhead {
+  fill: #315a7d;
+  stroke: none;
+}
+
+.swimlane .lane-return {
+  stroke-dasharray: 6 4;
+}
+
+.swimlane .lane-note {
+  fill: #52606d;
+  font-size: 12px;
+}
+
+.swimlane .lane-callout {
+  fill: #fff7db;
+  stroke: #d28b00;
+  stroke-width: 1.5;
+}
+
+.swimlane .lane-callout-text {
+  fill: #6b4d00;
+  font-size: 13px;
+  text-anchor: middle;
+}

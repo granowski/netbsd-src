@@ -212,7 +212,7 @@
 ./usr/libdata/debug/usr/tests/usr.bin/netpgpverify	tests-usr.bin-debug	compattestfile,atf
 ./usr/libdata/debug/usr/tests/usr.bin/tar		tests-usr.bin-debug	compattestfile,atf
 ./usr/libdata/debug/usr/tests/usr.sbin			tests-usr.sbin-debug	compattestfile,atf
-./usr/libdata/debug/usr/tests/usr.sbin/fstyp		tests-usr.sbin-debug	compattestfile,atf
+./usr/libdata/debug/usr/tests/usr.sbin/fstyp		tests-usr.sbin-debug	compattestfile,atf,debug
 ./usr/libdata/debug/usr/tests/usr.sbin/inetd		tests-usr.sbin-debug	compattestfile,atf
 ./usr/libdata/debug/usr/tests/util			tests-obsolete		obsolete
 ./usr/libdata/debug/usr/tests/util/df			tests-obsolete		obsolete
