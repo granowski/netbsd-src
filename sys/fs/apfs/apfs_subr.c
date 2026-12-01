@@ -3985,6 +3985,16 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 	chunks = kmem_zalloc(sizeof(*chunks) * APFS_TX_UPDATE_MAX_CHUNKS, KM_SLEEP);
 	cibs = kmem_zalloc(sizeof(*cibs) * APFS_TX_UPDATE_MAX_CIBS, KM_SLEEP);
 
+	oid_t fq_oid = 0;
+	apfs_paddr_t fq_paddr = 0;
+	if (tx->tx_free_count > 0) {
+		fq_oid = le64toh(amp->am_nx.nx_next_oid);
+		amp->am_nx.nx_next_oid = htole64(fq_oid + 1);
+		error = apfs_tx_alloc_block(tx, 1, &fq_paddr);
+		if (error != 0)
+			goto out;
+	}
+
 	bool new_allocs = true;
 
 	while (new_allocs) {
@@ -4258,8 +4268,11 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 	new_sm->sm_fq[2] = new_sm->sm_fq[1];
 	new_sm->sm_fq[1] = new_sm->sm_fq[0];
 	if (tx->tx_free_count > 0) {
-		new_sm->sm_fq[0].sfq_count = htole64(total_freed);
-		new_sm->sm_fq[0].sfq_tree_oid = htole64(tx->tx_frees[0].fs_paddr);
+		uint64_t frees_sum = 0;
+		for (uint32_t i = 0; i < tx->tx_free_count; i++)
+			frees_sum += tx->tx_frees[i].fs_count;
+		new_sm->sm_fq[0].sfq_count = htole64(frees_sum);
+		new_sm->sm_fq[0].sfq_tree_oid = htole64(fq_oid);
 		new_sm->sm_fq[0].sfq_oldest_xid = htole64(tx->tx_xid);
 	} else {
 		memset(&new_sm->sm_fq[0], 0, sizeof(new_sm->sm_fq[0]));
@@ -4280,9 +4293,75 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 	if (error != 0)
 		goto out;
 
+	/* 3b. Write the free-queue B-tree root holding the freed extents */
+	if (tx->tx_free_count > 0) {
+		spaceman_free_queue_key_t fq_keys[APFS_TX_MAX_FREES];
+		uint64_t fq_vals[APFS_TX_MAX_FREES];
+		struct apfs_btree_entry_ref fq_refs[APFS_TX_MAX_FREES];
+		apfs_free_span_t spans[APFS_TX_MAX_FREES];
+		btree_info_t fq_info;
+		uint32_t fq_n = tx->tx_free_count;
+
+		for (uint32_t i = 0; i < fq_n; i++) {
+			spans[i] = tx->tx_frees[i];
+			for (uint32_t j = i; j > 0 && spans[j - 1].fs_paddr > spans[j].fs_paddr; j--) {
+				apfs_free_span_t tmp = spans[j - 1];
+				spans[j - 1] = spans[j];
+				spans[j] = tmp;
+			}
+		}
+
+		for (uint32_t i = 0; i < fq_n; i++) {
+			fq_keys[i].sfqk_xid = htole64(tx->tx_xid);
+			fq_keys[i].sfqk_paddr = (apfs_paddr_t)htole64((uint64_t)spans[i].fs_paddr);
+			fq_vals[i] = htole64(spans[i].fs_count);
+			fq_refs[i].key = &fq_keys[i];
+			fq_refs[i].key_len = sizeof(fq_keys[i]);
+			fq_refs[i].val = &fq_vals[i];
+			fq_refs[i].val_len = sizeof(fq_vals[i]);
+		}
+
+		memset(&fq_info, 0, sizeof(fq_info));
+		fq_info.bt_flags = htole32(BTREE_EPHEMERAL);
+		fq_info.bt_node_size = htole32(amp->am_block_size);
+		fq_info.bt_key_size = htole32(sizeof(fq_keys[0]));
+		fq_info.bt_val_size = htole32(sizeof(fq_vals[0]));
+		fq_info.bt_longest_key = htole32(sizeof(fq_keys[0]));
+		fq_info.bt_longest_val = htole32(sizeof(fq_vals[0]));
+		fq_info.bt_key_count = htole64(fq_n);
+		fq_info.bt_node_count = htole64(1);
+
+		error = apfs_getblk(amp, fq_paddr, &bp);
+		if (error != 0)
+			goto out;
+		error = apfs_btree_write_node_entries(amp, bp->b_data,
+		    BTNODE_ROOT | BTNODE_LEAF | BTNODE_FIXED_KV_SIZE, 0,
+		    fq_refs, fq_n, &fq_info);
+		if (error != 0) {
+			brelse(bp, 0);
+			goto out;
+		}
+		btree_node_phys_t *fq_node = (btree_node_phys_t *)bp->b_data;
+		apfs_obj_init(&fq_node->btn_o, fq_oid, tx->tx_xid,
+		    OBJ_BTREE | OBJ_EPHEMERAL, OBJECT_TYPE_SPACEMAN_FREE_QUEUE);
+		apfs_obj_set_cksum(amp, fq_node);
+		error = apfs_bwrite(amp, fq_paddr, bp);
+		if (error != 0)
+			goto out;
+	}
+
 	/* 4. Register Space Manager mapping in transaction */
 	error = apfs_tx_add_mapping(tx, OBJ_SPACEMAN | OBJ_EPHEMERAL, 0,
 	    amp->am_block_size, 0, le64toh(amp->am_nx.nx_spaceman_oid), new_sm_paddr);
+	if (error != 0)
+		goto out;
+
+	/* 5. Register free-queue B-tree root mapping in transaction */
+	if (tx->tx_free_count > 0) {
+		error = apfs_tx_add_mapping(tx, OBJ_BTREE | OBJ_EPHEMERAL,
+		    OBJECT_TYPE_SPACEMAN_FREE_QUEUE, amp->am_block_size, 0,
+		    fq_oid, fq_paddr);
+	}
 
 out:
 	if (cibbp != NULL)

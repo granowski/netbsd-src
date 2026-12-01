@@ -74,6 +74,7 @@ typedef struct obj_phys {
 #define OBJ_CHECKPOINT_MAP          0x0000000c
 #define OBJ_FS                      0x0000000d
 #define OBJ_FSTREE                  0x0000000e
+#define OBJECT_TYPE_SPACEMAN_FREE_QUEUE 0x00000009
 #define OBJ_STORAGE_MASK            0xc0000000
 #define OBJ_EPHEMERAL                0x80000000
 #define OBJ_PHYSICAL                 0x40000000
@@ -291,6 +292,11 @@ typedef struct spaceman_free_queue {
     uint32_t sfq_pad32;
     uint64_t sfq_reserved;
 } __attribute__((packed)) spaceman_free_queue_t;
+
+typedef struct spaceman_free_queue_key {
+    xid_t        sfqk_xid;
+    apfs_paddr_t sfqk_paddr;
+} __attribute__((packed)) spaceman_free_queue_key_t;
 
 typedef struct spaceman_phys {
     obj_phys_t o;
