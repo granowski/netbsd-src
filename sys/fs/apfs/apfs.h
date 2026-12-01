@@ -595,6 +595,7 @@ struct apfsmount {
     apfs_superblock_t am_sb;
     uint32_t         am_desc_blocks;
     uint64_t         am_checkpoint_xid;
+    bool             am_checkpoint_degraded;
     uint32_t         am_hash_type;
     uint32_t         am_hash_size;
     uint8_t          am_root_hash[BTREE_NODE_HASH_SIZE_MAX];

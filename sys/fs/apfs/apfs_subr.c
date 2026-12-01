@@ -213,7 +213,7 @@ apfs_checksum_valid(struct apfsmount *amp, const void *object)
 
 static bool
 apfs_checkpoint_maps_valid(struct apfsmount *amp, const nx_superblock_t *nx,
-    uint32_t desc_blocks, uint32_t desc_slot, uint64_t xid)
+    uint32_t desc_blocks, uint32_t desc_slot, uint64_t xid, bool *degraded)
 {
 	struct buf *bp;
 	checkpoint_map_phys_t *map;
@@ -221,6 +221,8 @@ apfs_checkpoint_maps_valid(struct apfsmount *amp, const nx_superblock_t *nx,
 	uint32_t desc_index, desc_len;
 	uint32_t i, count, capacity;
 	bool found_map = false, found_last = false;
+
+	*degraded = false;
 
 	desc_base = le64toh(nx->nx_xp_desc_base);
 	block_count = le64toh(nx->nx_block_count);
@@ -355,29 +357,29 @@ apfs_checkpoint_maps_valid(struct apfsmount *amp, const nx_superblock_t *nx,
 			struct buf *mbp;
 			int merror = apfs_bread(amp, (apfs_paddr_t)mapping_paddr, &mbp);
 			if (merror != 0) {
-				printf("apfs_checkpoint: XID 0x%llx cannot read "
-				    "ephemeral block %llu: error %d\n",
+				printf("apfs_checkpoint: warning: XID 0x%llx ephemeral "
+				    "block %llu unreadable: error %d\n",
 				    (unsigned long long)xid,
 				    (unsigned long long)mapping_paddr, merror);
-				brelse(bp, 0);
-				return false;
+				*degraded = true;
+				continue;
 			}
 			const obj_phys_t *obj = (const obj_phys_t *)mbp->b_data;
 			if (le64toh(obj->o_oid) != oid || le64toh(obj->o_xid) > xid ||
 			    le64toh(obj->o_xid) == 0 ||
 			    (le32toh(obj->o_type) & OBJ_STORAGE_MASK) != storage ||
 			    !apfs_checksum_valid(amp, obj)) {
-				printf("apfs_checkpoint: XID 0x%llx ephemeral block %llu "
-				    "invalid (oid 0x%llx xid 0x%llx type 0x%x, expected oid 0x%llx xid <= 0x%llx)\n",
+				printf("apfs_checkpoint: warning: XID 0x%llx ephemeral block %llu "
+				    "missing or invalid (oid 0x%llx xid 0x%llx type 0x%x, expected oid 0x%llx xid <= 0x%llx)\n",
 				    (unsigned long long)xid,
 				    (unsigned long long)mapping_paddr,
 				    (unsigned long long)le64toh(obj->o_oid),
 				    (unsigned long long)le64toh(obj->o_xid),
 				    le32toh(obj->o_type),
 				    (unsigned long long)oid, (unsigned long long)xid);
+				*degraded = true;
 				brelse(mbp, 0);
-				brelse(bp, 0);
-				return false;
+				continue;
 			}
 			brelse(mbp, 0);
 		}
@@ -403,6 +405,7 @@ apfs_select_checkpoint(struct apfsmount *amp)
 	uint64_t desc_base, block_count, selected_xid = 0;
 	uint32_t desc_blocks;
 	bool found = false;
+	bool selected_degraded = false;
 	int error;
 
 	base = amp->am_nx;
@@ -427,6 +430,7 @@ apfs_select_checkpoint(struct apfsmount *amp)
 		uint64_t xid;
 		uint32_t type;
 		bool checksum_valid;
+		bool candidate_degraded;
 
 		error = apfs_bread(amp, (apfs_paddr_t)(desc_base + i), &bp);
 		if (error != 0) {
@@ -519,7 +523,7 @@ apfs_select_checkpoint(struct apfsmount *amp)
 			continue;
 		}
 		if (!apfs_checkpoint_maps_valid(amp, &candidate, desc_blocks, i,
-		    xid)) {
+		    xid, &candidate_degraded)) {
 			printf("apfs_checkpoint: rejecting candidate at block "
 			    "%llu XID 0x%llx: checkpoint maps invalid\n",
 			    (unsigned long long)(desc_base + i),
@@ -529,10 +533,12 @@ apfs_select_checkpoint(struct apfsmount *amp)
 
 		selected = candidate;
 		selected_xid = xid;
+		selected_degraded = candidate_degraded;
 		found = true;
 		printf("apfs_checkpoint: accepted candidate at block %llu "
-		    "XID 0x%llx\n", (unsigned long long)(desc_base + i),
-		    (unsigned long long)xid);
+		    "XID 0x%llx%s\n", (unsigned long long)(desc_base + i),
+		    (unsigned long long)xid,
+		    candidate_degraded ? " (degraded: missing ephemeral objects)" : "");
 	}
 
 	if (!found)
@@ -541,6 +547,7 @@ apfs_select_checkpoint(struct apfsmount *amp)
 	amp->am_nx = selected;
 	amp->am_desc_blocks = desc_blocks;
 	amp->am_checkpoint_xid = selected_xid;
+	amp->am_checkpoint_degraded = selected_degraded;
 	return 0;
 }
 

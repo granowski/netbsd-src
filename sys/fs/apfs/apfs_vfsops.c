@@ -318,6 +318,21 @@ apfs_mount(struct mount *mp, const char *path, void *data, size_t *data_len)
 		kmem_free(amp, sizeof(*amp));
 		goto error_close;
 	}
+	if (amp->am_checkpoint_degraded) {
+		if ((mp->mnt_flag & MNT_RDONLY) == 0) {
+			printf("apfs_mount: checkpoint XID 0x%llx has missing "
+			    "ephemeral objects; refusing read-write mount\n",
+			    (unsigned long long)amp->am_checkpoint_xid);
+			apfs_resv_destroy(amp);
+			mutex_destroy(&amp->am_lock);
+			kmem_free(amp, sizeof(*amp));
+			error = EROFS;
+			goto error_close;
+		}
+		printf("apfs_mount: warning: checkpoint XID 0x%llx has missing "
+		    "ephemeral objects; mounting read-only\n",
+		    (unsigned long long)amp->am_checkpoint_xid);
+	}
 	max_file_systems = le32toh(amp->am_nx.nx_max_file_systems);
 	printf("apfs_mount: selected checkpoint XID 0x%llx, OMap OID 0x%llx\n",
 	    (unsigned long long)amp->am_checkpoint_xid,
