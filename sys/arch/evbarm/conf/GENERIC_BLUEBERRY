@@ -1,0 +1,76 @@
+#
+#	GENERIC_BLUEBERRY: minimal evbarm aarch64 kernel
+#
+#	Target boards: Pinebook Pro and ROCKPro64 (RK3399), Libre Computer
+#	Le Potato (S905X, Amlogic GXL), Raspberry Pi Zero 2 W (BCM2837).
+#	Scope: memory and process management, EXT2FS, MSDOSFS and FFS
+#	root filesystems, SD/MMC, AHCI SATA and NVMe storage.
+#	Based on GENERIC64; networking, compatibility layers, graphics,
+#	audio, USB, ACPI, EFI and other SoC families are left out.
+#
+
+include	"arch/evbarm/conf/std.generic64"
+include "arch/evbarm/conf/files.generic64"
+
+maxusers	8
+
+options 	CPU_CORTEX
+options 	SOC_RK3399
+options 	SOC_MESONGXL
+options 	SOC_BCM2837
+
+config		netbsd		root on ? type ?
+
+# Filesystems
+file-system	EXT2FS
+file-system	MSDOSFS
+file-system	FFS
+
+# Wedge (GPT/MBR partition) discovery for disk roots
+options 	DKWEDGE_AUTODISCOVER
+options 	DKWEDGE_METHOD_GPT
+options 	DKWEDGE_METHOD_MBR
+
+# Device tree and boot chain
+armfdt0 	at root
+simplebus*	at fdt? pass 0
+cpus*		at fdt? pass 0
+cpu*		at fdt? pass 0
+psci*		at fdt? pass 0
+gtmr*		at fdt? pass 2		# ARM Generic Timer
+armgtmr0	at gtmr?
+gic*		at fdt? pass 1		# ARM GICv2
+armgic0 	at gic?
+gicvthree*	at fdt? pass 1		# ARM GICv3
+
+# Console
+com*		at fdt? pass 4		# UART
+plcom*		at fdt? pass 4		# ARM PL011 UART
+
+# GPIO and DMA (needed by the SD host and SPI/I2C controllers)
+bcmdmac*	at fdt?			# Broadcom BCM283x DMA controller
+bcmgpio*	at fdt? pass 3		# Broadcom BCM283x GPIO
+mesonpinctrl*	at fdt? pass 2		# Amlogic Meson GPIO
+
+# Power management, reset and watchdog (Broadcom reboot path)
+bcmpmwdog*	at fdt?			# Broadcom BCM283x watchdog
+
+# SD/MMC
+bcmsdhost*	at fdt?			# Broadcom BCM283x SD Host Interface
+dwcmmc* 	at fdt?			# DesignWare MMC (RK3399)
+sdhc*		at fdt?			# SD Host Controller Interface
+sdmmc*		at sdmmcbus?
+ld*		at sdmmc?
+
+# SATA (AHCI, PCI)
+ahcisata*	at pci? dev ? function ?
+atabus* 	at ata?
+wd*		at atabus? drive ?
+
+# PCI host and NVMe
+pcihost*	at fdt?			# Generic PCI host controller
+pci*		at pcibus?
+ppb*		at pci? dev ? function ?
+pci*		at ppb?
+nvme*		at pci? dev ? function ?
+ld*		at nvme? nsid ?
