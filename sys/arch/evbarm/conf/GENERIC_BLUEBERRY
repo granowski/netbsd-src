@@ -74,3 +74,23 @@ ppb*		at pci? dev ? function ?
 pci*		at ppb?
 nvme*		at pci? dev ? function ?
 ld*		at nvme? nsid ?
+
+# USB host (RK3399 xhci/ehci/ohci, GXL dwc2 and xhci, BCM2837 dwc2)
+dwctwo* 	at fdt?			# Designware USB DRD (BCM2837, GXL)
+xhci*		at pci? dev ? function ?
+mesonusbctrl*	at fdt?			# Amlogic Meson USB-Glue (GXL)
+mesongxlu2phy*	at fdt? pass 9		# Amlogic Meson GXL USB2 PHY
+mesongxlu3phy*	at fdt? pass 9		# Amlogic Meson GXL USB3 PHY
+rkusb*		at fdt? pass 9		# Rockchip USB PHY (RK3399)
+rkusbphy*	at rkusb?
+usb*		at usbus?
+
+# USB hubs, HID, keyboard and mouse
+uhub*		at usb?
+uhub*		at uhub? port ? configuration ? interface ?
+uhidev*		at uhub? port ? configuration ? interface ?
+ukbd*		at uhidev? reportid ?
+wskbd*		at ukbd? console ? mux 1
+ums*		at uhidev? reportid ?
+wsmouse*	at ums? mux 0
+pseudo-device	wsmux
