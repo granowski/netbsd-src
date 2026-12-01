@@ -123,7 +123,9 @@ void bcm2711_platform_early_putchar(char c);
 extern void bcmgenfb_set_console_dev(device_t dev);
 void bcmgenfb_set_ioctl(int(*)(void *, void *, u_long, void *, int, struct lwp *));
 extern void bcmgenfb_ddb_trap_callback(int where);
+#if NGENFB > 0
 static int rpi_ioctl(void *, void *, u_long, void *, int, lwp_t *);
+#endif
 
 extern struct bus_space arm_generic_bs_tag;
 extern struct bus_space arm_generic_a4x_bs_tag;
@@ -596,7 +598,9 @@ static struct {
 
 #endif
 
+#if NGENFB > 0
 static int rpi_video_on = WSDISPLAYIO_VIDEO_ON;
+#endif
 
 #if defined(RPI_HWCURSOR)
 #define CURSOR_BITMAP_SIZE	(64 * 8)
