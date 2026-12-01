@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>APFS implementation objects</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1>APFS implementation objects</h1>
+    <p>A guide to the in-memory kernel structures and on-disk metadata objects
+      used by NetBSD's APFS implementation.</p>
+    <nav aria-label="Guide pages">
+      <ul>
+        <li><a href="index.html">Guide home</a></li>
+        <li><a href="operations.html">Filesystem operations</a></li>
+        <li><a href="spaceman.html">Space Manager</a></li>
+        <li><a href="../netbsd-vfs.md">NetBSD VFS integration</a></li>
+      </ul>
+    </nav>
+  </header>
+  <main>
+    <h2>Object organization</h2>
+    <p>The diagram separates kernel-only state from APFS objects stored on
+      disk. A vnode points to its APFS inode cache; mount-wide state supplies
+      the device, volume/container metadata, transaction lock, and reservation
+      pool. On disk, the container checkpoint and object maps locate the
+      volume superblock and tree nodes. File records in the filesystem tree
+      describe names, inodes, and file extents.</p>
+    <figure class="diagram">
+      <svg viewBox="0 0 1000 710" role="img"
+        aria-labelledby="object-chart-title object-chart-desc">
+        <title id="object-chart-title">APFS implementation object organization</title>
+        <desc id="object-chart-desc">Organization chart connecting the
+          NetBSD mount, APFS mount and vnode state to container checkpoint,
+          object maps, volume superblock, filesystem B-tree, file records,
+          and Space Manager metadata.</desc>
+        <defs>
+          <marker id="object-arrow" markerWidth="10" markerHeight="10"
+            refX="8" refY="5" orient="auto" markerUnits="strokeWidth">
+            <path d="M0,0 L10,5 L0,10 z" class="arrowhead"></path>
+          </marker>
+        </defs>
+        <g class="uml">
+          <g class="object-node">
+            <rect x="375" y="18" width="250" height="58" rx="7"></rect>
+            <text class="class-name" x="500" y="43" text-anchor="middle">NetBSD VFS mount</text>
+            <text x="500" y="63" text-anchor="middle">struct mount</text>
+          </g>
+          <path d="M500 76 V102" marker-end="url(#object-arrow)"></path>
+          <g class="object-node">
+            <rect x="320" y="105" width="360" height="90" rx="7"></rect>
+            <text class="class-name" x="500" y="131" text-anchor="middle">struct apfsmount</text>
+            <text x="337" y="154">am_devvp • am_nx • am_sb • am_rootvp</text>
+            <text x="337" y="177">am_lock • am_resv_pool • checkpoint XID</text>
+          </g>
+          <path d="M390 195 L220 230" marker-end="url(#object-arrow)"></path>
+          <path d="M610 195 L780 230" marker-end="url(#object-arrow)"></path>
+          <g class="object-node">
+            <rect x="20" y="236" width="400" height="74" rx="7"></rect>
+            <text class="class-name" x="220" y="261" text-anchor="middle">Container objects</text>
+            <text x="37" y="285">NX superblock • checkpoint descriptor ring • checkpoint maps</text>
+            <text x="37" y="303">Space Manager • CIBs • allocation bitmaps</text>
+          </g>
+          <g class="object-node">
+            <rect x="580" y="236" width="400" height="74" rx="7"></rect>
+            <text class="class-name" x="780" y="261" text-anchor="middle">Volume objects</text>
+            <text x="597" y="285">Volume superblock • volume OMap • filesystem tree</text>
+            <text x="597" y="303">Extent-reference / snapshot trees where supported</text>
+          </g>
+          <path d="M220 310 V340" marker-end="url(#object-arrow)"></path>
+          <path d="M780 310 V340" marker-end="url(#object-arrow)"></path>
+          <g class="object-node">
+            <rect x="20" y="344" width="400" height="72" rx="7"></rect>
+            <text class="class-name" x="220" y="370" text-anchor="middle">Checkpoint mappings</text>
+            <text x="37" y="395">Object identity / storage class → physical block</text>
+          </g>
+          <g class="object-node">
+            <rect x="580" y="344" width="400" height="72" rx="7"></rect>
+            <text class="class-name" x="780" y="370" text-anchor="middle">OMap and B-tree nodes</text>
+            <text x="597" y="395">(OID, XID) → physical block; tree nodes → child nodes</text>
+          </g>
+          <path d="M780 416 V447" marker-end="url(#object-arrow)"></path>
+          <g class="object-node">
+            <rect x="550" y="451" width="460" height="83" rx="7"></rect>
+            <text class="class-name" x="780" y="477" text-anchor="middle">Filesystem tree records</text>
+            <text x="568" y="501">Directory record: parent + name → inode OID</text>
+            <text x="568" y="521">Inode record: attributes; extent record: file offset → blocks</text>
+          </g>
+          <path d="M500 195 V570" class="association"></path>
+          <path d="M500 570 H250 V598" marker-end="url(#object-arrow)"></path>
+          <path d="M500 570 H750 V598" marker-end="url(#object-arrow)"></path>
+          <g class="object-node">
+            <rect x="40" y="602" width="420" height="82" rx="7"></rect>
+            <text class="class-name" x="250" y="628" text-anchor="middle">struct vnode</text>
+            <text x="58" y="654">VFS identity, lock, VM object, operation vector</text>
+            <text x="58" y="675">Used by name lookup, open, read, write, and readdir</text>
+          </g>
+          <g class="object-node">
+            <rect x="540" y="602" width="420" height="82" rx="7"></rect>
+            <text class="class-name" x="750" y="628" text-anchor="middle">struct apfsnode</text>
+            <text x="558" y="654">a_oid • cached inode value • parent • cached size</text>
+            <text x="558" y="675">vnode-private state loaded from the filesystem tree</text>
+          </g>
+          <path d="M460 643 H540" marker-end="url(#object-arrow)"></path>
+          <text class="edge-label" x="500" y="633" text-anchor="middle">v_data</text>
+        </g>
+      </svg>
+      <figcaption>Conceptual organization of objects referenced by the
+        implementation. Not every field shown is independently persisted,
+        and not every APFS tree is currently supported for mutation.</figcaption>
+    </figure>
+
+    <h2>Kernel objects</h2>
+    <table>
+      <thead><tr><th>Object</th><th>Lifetime and responsibility</th></tr></thead>
+      <tbody>
+        <tr><td><code>struct mount</code></td>
+          <td>NetBSD VFS mount instance. It dispatches VFS and vnode operations
+            and owns the association with the mounted device.</td></tr>
+        <tr><td><code>struct apfsmount</code></td>
+          <td>APFS state for one mounted volume/container view. It holds the
+            device vnode, decoded NX and volume superblocks, block geometry,
+            active checkpoint XID, root vnode, transaction mutex, and
+            reservation pool.</td></tr>
+        <tr><td><code>struct vnode</code></td>
+          <td>NetBSD's cached, locked VFS object. It carries the operation
+            vector, vnode lock, VM state, type, and reference counts. VFS
+            operations return and consume vnode references according to their
+            documented locking contract.</td></tr>
+        <tr><td><code>struct apfsnode</code></td>
+          <td>APFS-private data attached to <code>vnode.v_data</code>. It
+            identifies the inode OID and caches decoded inode attributes and
+            the owning <code>apfsmount</code>.</td></tr>
+        <tr><td><code>apfs_tx_t</code></td>
+          <td>Stack/local transaction context: XID and state, reserved blocks,
+            checkpoint mappings, staged OMaps, free spans, and the previous
+            volume-superblock snapshot. <code>am_lock</code> serializes
+            mutation transactions.</td></tr>
+        <tr><td><code>apfs_resv_pool_t</code></td>
+          <td>Mount-wide in-memory reservation list and allocation cursor,
+            protected by <code>rp_lock</code>. A reservation is not persistent
+            until allocator metadata and a checkpoint are published.</td></tr>
+      </tbody>
+    </table>
+
+    <h2>On-disk object families</h2>
+    <table>
+      <thead><tr><th>Object family</th><th>Purpose</th><th>How it is found</th></tr></thead>
+      <tbody>
+        <tr><td>Object header (<code>obj_phys_t</code>)</td>
+          <td>Common checksum, OID, XID, object type, and subtype header for
+            physical metadata objects.</td><td>At the beginning of most
+            object blocks.</td></tr>
+        <tr><td>NX / container superblock</td>
+          <td>Container geometry and identity, checkpoint ring locations,
+            Space Manager OID, and container OMap OID.</td><td>Container
+            superblock discovery.</td></tr>
+        <tr><td>Checkpoint map and mapping</td>
+          <td>Publishes physical and ephemeral object mappings for a
+            checkpoint generation.</td><td>Descriptor ring selected using
+            the container superblock.</td></tr>
+        <tr><td>Volume superblock (<code>apfs_superblock_t</code>)</td>
+          <td>Volume identity, root filesystem tree OID, volume OMap OID,
+            feature flags, counters, and file-system root metadata.</td>
+          <td>Located through container/volume object mapping.</td></tr>
+        <tr><td>Object map (<code>omap_phys_t</code>)</td>
+          <td>Maps a virtual object identity and XID to a physical block
+            address; map tree is itself copy-on-write.</td><td>Checkpoint
+            mapping or parent OMap, then its tree.</td></tr>
+        <tr><td>B-tree node (<code>btree_node_phys_t</code>)</td>
+          <td>Stores sorted key/value records. Root nodes also carry tree
+            information; internal nodes point to children.</td><td>Tree
+            root OID through OMap, then child OIDs through the tree's
+            storage rules.</td></tr>
+        <tr><td>Filesystem records</td>
+          <td>Inode keys/values hold attributes, directory-record keys/values
+            map parent/name to file OID, and extent keys/values map logical
+            offsets to physical data blocks.</td><td>Records in the volume's
+            filesystem B-tree.</td></tr>
+        <tr><td>Space Manager, CIB, bitmap</td>
+          <td>Tracks container-wide block allocation and free-space counts;
+            not the file-to-block relationship.</td><td>Space Manager OID,
+            chunk address tables, then per-chunk bitmap addresses.</td></tr>
+      </tbody>
+    </table>
+
+    <h2>Write transaction swimlane</h2>
+    <p>A file write touches independent object families. The extent tree
+      records which blocks contain file data; the Space Manager bitmap says
+      whether container blocks are allocated. The checkpoint ties their
+      copy-on-write versions together for readers.</p>
+    <figure class="diagram">
+      <svg viewBox="0 0 1000 600" role="img"
+        aria-labelledby="swimlane-title swimlane-desc">
+        <title id="swimlane-title">APFS file-write swimlane</title>
+        <desc id="swimlane-desc">Swimlane diagram showing a write crossing
+          VFS, vnode operations, a transaction, filesystem-tree metadata,
+          Space Manager allocation, device I/O, and checkpoint publication.</desc>
+        <defs>
+          <marker id="lane-arrow" markerWidth="10" markerHeight="10"
+            refX="8" refY="5" orient="auto" markerUnits="strokeWidth">
+            <path d="M0,0 L10,5 L0,10 z" class="arrowhead"></path>
+          </marker>
+        </defs>
+        <g class="swimlane">
+          <rect class="lane-bg" x="0" y="0" width="1000" height="600"></rect>
+          <rect class="lane-head" x="0" y="0" width="190" height="600"></rect>
+          <line class="lane-sep" x1="190" y1="0" x2="190" y2="600"></line>
+          <line class="lane-sep" x1="0" y1="75" x2="1000" y2="75"></line>
+          <line class="lane-sep" x1="0" y1="150" x2="1000" y2="150"></line>
+          <line class="lane-sep" x1="0" y1="225" x2="1000" y2="225"></line>
+          <line class="lane-sep" x1="0" y1="300" x2="1000" y2="300"></line>
+          <line class="lane-sep" x1="0" y1="375" x2="1000" y2="375"></line>
+          <line class="lane-sep" x1="0" y1="450" x2="1000" y2="450"></line>
+          <line class="lane-sep" x1="0" y1="525" x2="1000" y2="525"></line>
+          <text class="lane-label" x="15" y="44">Lane</text>
+          <text class="lane-label" x="15" y="119">VFS / caller</text>
+          <text class="lane-label" x="15" y="194">APFS vnode ops</text>
+          <text class="lane-label" x="15" y="269">Transaction</text>
+          <text class="lane-label" x="15" y="344">Filesystem tree</text>
+          <text class="lane-label" x="15" y="419">Space Manager</text>
+          <text class="lane-label" x="15" y="494">Device / buffers</text>
+          <text class="lane-label" x="15" y="569">Checkpoint</text>
+
+          <rect class="lane-step" x="220" y="92" width="150" height="40" rx="5"></rect>
+          <text x="295" y="117">write request</text>
+          <path d="M370 112 H420 V187 H445" marker-end="url(#lane-arrow)"></path>
+          <rect class="lane-step" x="445" y="167" width="180" height="40" rx="5"></rect>
+          <text x="535" y="192">apfs_vop_write</text>
+          <path d="M535 207 V242" marker-end="url(#lane-arrow)"></path>
+          <rect class="lane-step" x="445" y="242" width="180" height="40" rx="5"></rect>
+          <text x="535" y="267">begin / am_lock</text>
+          <path d="M625 262 H680 V332 H725" marker-end="url(#lane-arrow)"></path>
+          <rect class="lane-step" x="725" y="317" width="235" height="40" rx="5"></rect>
+          <text x="842" y="342">lookup old extent, COW records</text>
+          <path d="M625 262 H670 V407 H725" marker-end="url(#lane-arrow)"></path>
+          <rect class="lane-step" x="725" y="392" width="235" height="40" rx="5"></rect>
+          <text x="842" y="417">reserve data + metadata blocks</text>
+          <path d="M725 412 H680 V487 H625" marker-end="url(#lane-arrow)"></path>
+          <rect class="lane-step" x="445" y="467" width="180" height="40" rx="5"></rect>
+          <text x="535" y="492">write new data block</text>
+          <path d="M535 467 V357" marker-end="url(#lane-arrow)"></path>
+          <text class="lane-note" x="548" y="449">extent + inode updates</text>
+          <path d="M625 262 H680 V562 H725" marker-end="url(#lane-arrow)"></path>
+          <rect class="lane-step" x="725" y="542" width="235" height="40" rx="5"></rect>
+          <text x="842" y="567">publish checkpoint map / XID</text>
+          <path d="M725 562 H665 V207 H625" class="lane-return"
+            marker-end="url(#lane-arrow)"></path>
+          <text class="lane-note" x="675" y="238" transform="rotate(-90 675 238)">commit releases transaction</text>
+          <rect class="lane-callout" x="220" y="392" width="430" height="42" rx="5"></rect>
+          <text class="lane-callout-text" x="435" y="418">Reservation is in memory; bitmap changes at commit</text>
+        </g>
+      </svg>
+      <figcaption>Conceptual swimlane for <code>apfs_vop_write()</code>.
+        Allocation is reserved before commit; successful checkpoint
+        publication makes the new metadata generation active.</figcaption>
+    </figure>
+
+    <h2>Reading code and traces</h2>
+    <p>Structure definitions are in
+      <code>sys/fs/apfs/apfs.h</code>; vnode behavior is in
+      <code>apfs_vnops.c</code>; object loading and mount operations are in
+      <code>apfs_vfsops.c</code>; mapping, B-tree, allocation, and transaction
+      helpers are in <code>apfs_subr.c</code>. A printed
+      <code>apfs_loadvnode ... loaded</code> line means an inode lookup
+      succeeded; it does not itself indicate a deadlock or a failed write.
+      See <a href="operations.html">filesystem operations</a> and
+      <a href="../locking-and-stalls.md">locking and stall diagnosis</a> for
+      wait-point interpretation.</p>
+    <p class="note"><strong>Scope:</strong> this page documents the current
+      source organization, not the complete APFS format. The implementation
+      accepts only a subset of APFS features, and a structure being defined
+      does not mean all operations involving it are implemented.</p>
+  </main>
+  <footer>
+    <p>Back to <a href="index.html">guide home</a> •
+      <a href="../features.md">feature coverage</a> •
+      <a href="../spaceman-and-filesystem.md">Space Manager and filesystem guide</a></p>
+  </footer>
+</body>
+</html>

@@ -17,6 +17,9 @@ notes, not an APFS format specification.
   allocation flow, known wait points, and how to interpret the traces.
 - [Browser guide](web/index.html): standalone HTML pages with UML-style
   object and sequence diagrams for learning the implementation in a browser.
+- [Implementation objects](web/objects.html): browser guide to kernel
+  structures and on-disk metadata, with object-organization and write
+  swimlane diagrams.
 
 `APFS_DEBUG` defaults to enabled in `sys/fs/apfs/apfs.h` while this
 implementation is under active development. APFS trace messages use the
