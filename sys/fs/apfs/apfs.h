@@ -633,6 +633,8 @@ int apfs_btree_insert(struct apfsmount *, oid_t *, void *, void *);
 int apfs_btree_insert_record(apfs_tx_t *, oid_t, oid_t *, const void *, size_t, const void *, size_t);
 int apfs_btree_remove(struct apfsmount *, oid_t *, void *);
 int apfs_btree_remove_record(apfs_tx_t *, oid_t, oid_t *, const void *, size_t);
+int apfs_extent_lookup(struct apfsmount *, oid_t, oid_t, uint64_t, apfs_paddr_t *);
+int apfs_extent_replace(apfs_tx_t *, oid_t, uint64_t, uint64_t, apfs_paddr_t);
 int apfs_name_hash(const char *, size_t, bool, bool, uint32_t *);
 int apfs_bread(struct apfsmount *, apfs_paddr_t, struct buf **);
 int apfs_getblk(struct apfsmount *, apfs_paddr_t, struct buf **);
