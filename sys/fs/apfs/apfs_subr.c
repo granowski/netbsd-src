@@ -3781,6 +3781,8 @@ apfs_tx_begin(struct apfsmount *amp, apfs_tx_t *tx)
 	    (unsigned long long)tx->tx_xid);
 	tx->tx_state = APFS_TX_STATE_ACTIVE;
 	memcpy(&tx->tx_sb_snapshot, &amp->am_sb, sizeof(tx->tx_sb_snapshot));
+	memcpy(&tx->tx_nx_snapshot, &amp->am_nx, sizeof(tx->tx_nx_snapshot));
+	tx->tx_checkpoint_xid_snapshot = amp->am_checkpoint_xid;
 	tx->tx_resv.rt_tx_id = tx->tx_xid;
 	tx->tx_resv.rt_count = 0;
 	LIST_INIT(&tx->tx_resv.rt_entries);
@@ -3900,9 +3902,13 @@ apfs_tx_abort(apfs_tx_t *tx)
 
 	if (tx->tx_amp != NULL)
 		apfs_resv_abort(tx->tx_amp, &tx->tx_resv);
-	if (tx->tx_amp != NULL)
+	if (tx->tx_amp != NULL) {
 		memcpy(&tx->tx_amp->am_sb, &tx->tx_sb_snapshot,
 		    sizeof(tx->tx_sb_snapshot));
+		memcpy(&tx->tx_amp->am_nx, &tx->tx_nx_snapshot,
+		    sizeof(tx->tx_nx_snapshot));
+		tx->tx_amp->am_checkpoint_xid = tx->tx_checkpoint_xid_snapshot;
+	}
 
 	APFS_TRACE("tx_abort xid=0x%llx\n", (unsigned long long)tx->tx_xid);
 	tx->tx_map_count = 0;
@@ -4502,7 +4508,8 @@ apfs_tx_commit(apfs_tx_t *tx)
 	num_map_blocks = (map_count == 0) ? 1 : (map_count + capacity - 1) / capacity;
 	new_desc_len = num_map_blocks + 1;
 
-	if (new_desc_len > desc_blocks) {
+	if (new_desc_len > desc_blocks ||
+	    (uint64_t)old_desc_len + new_desc_len > desc_blocks) {
 		apfs_tx_abort(tx);
 		return ENOSPC;
 	}

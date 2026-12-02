@@ -580,6 +580,8 @@ typedef struct apfs_tx {
     uint32_t                tx_omap_count;
     apfs_omap_stage_t       tx_omaps[APFS_TX_MAX_OMAPS];
     apfs_superblock_t       tx_sb_snapshot;
+    nx_superblock_t         tx_nx_snapshot;
+    uint64_t                tx_checkpoint_xid_snapshot;
     uint32_t                tx_free_count;
     apfs_free_span_t        tx_frees[APFS_TX_MAX_FREES];
 } apfs_tx_t;
