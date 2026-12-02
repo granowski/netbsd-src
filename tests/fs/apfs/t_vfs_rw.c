@@ -545,6 +545,149 @@ ATF_TC_BODY(apfs_read_only_rejection, tc)
 	apfs_fstest_delfs(tc, args);
 }
 
+#define APFS_OVERWRITE_FILE	"/mnt/overwrite-target"
+#define APFS_OVERWRITE_FILLER	"/mnt/overwrite-filler"
+#define APFS_OVERWRITE_BLKSZ	4096
+#define APFS_OVERWRITE_BLOCKS	3
+#define APFS_OVERWRITE_ITERS	100
+#define APFS_OVERWRITE_SLACK	(16 * APFS_OVERWRITE_BLKSZ)
+
+static char apfs_overwrite_fill_buf[APFS_OVERWRITE_BLKSZ * 16];
+
+static void
+apfs_overwrite_commit_probe(void)
+{
+	char c = 0;
+	ssize_t n;
+	int fd;
+
+	fd = rump_sys_open(APFS_OVERWRITE_FILE, O_WRONLY, 0);
+	ATF_REQUIRE_MSG(fd != -1, "probe open failed: %d", errno);
+	n = rump_sys_write(fd, &c, 1);
+	ATF_REQUIRE_EQ(n, 1);
+	rump_sys_close(fd);
+}
+
+/*
+ * Fill the volume until writes return ENOSPC and report the bytes that fit.
+ * Pending free-queue entries are reaped by the commits made during the fill
+ * and by the two probe commits that follow the filler unlink.
+ */
+static uint64_t
+apfs_overwrite_fill_capacity(void)
+{
+	uint64_t total = 0;
+	unsigned int guard;
+	ssize_t n;
+	int fd, res;
+
+	memset(apfs_overwrite_fill_buf, 0xee, sizeof(apfs_overwrite_fill_buf));
+	fd = rump_sys_open(APFS_OVERWRITE_FILLER, O_CREAT | O_WRONLY | O_TRUNC,
+	    0644);
+	ATF_REQUIRE_MSG(fd != -1, "create filler failed: %d", errno);
+	for (guard = 0; guard < 65536; guard++) {
+		n = rump_sys_write(fd, apfs_overwrite_fill_buf,
+		    sizeof(apfs_overwrite_fill_buf));
+		if (n == -1) {
+			ATF_REQUIRE_EQ(errno, ENOSPC);
+			break;
+		}
+		if (n == 0)
+			break;
+		total += n;
+	}
+	ATF_REQUIRE_MSG(guard < 65536, "filler never reached ENOSPC");
+	rump_sys_close(fd);
+
+	res = rump_sys_unlink(APFS_OVERWRITE_FILLER);
+	ATF_REQUIRE_EQ(res, 0);
+	apfs_overwrite_commit_probe();
+	apfs_overwrite_commit_probe();
+
+	return total;
+}
+
+ATF_TC(apfs_overwrite_frees_old_run);
+ATF_TC_HEAD(apfs_overwrite_frees_old_run, tc)
+{
+	atf_tc_set_md_var(tc, "descr",
+	    "Verify repeated overwrites reclaim replaced extents through the "
+	    "free queue and the data survives remount");
+	atf_tc_set_md_var(tc, "timeout", "600");
+}
+ATF_TC_BODY(apfs_overwrite_frees_old_run, tc)
+{
+	void *args;
+	char wbuf[APFS_OVERWRITE_BLKSZ], rbuf[APFS_OVERWRITE_BLKSZ];
+	struct stat sb;
+	uint64_t before, after;
+	ssize_t n;
+	int fd, res;
+	unsigned int i;
+
+	FSTEST_CONSTRUCTOR(tc, apfs, args);
+
+	fd = rump_sys_open(APFS_OVERWRITE_FILE, O_CREAT | O_WRONLY | O_TRUNC,
+	    0644);
+	ATF_REQUIRE_MSG(fd != -1, "create target failed: %d", errno);
+	memset(wbuf, 'A', sizeof(wbuf));
+	for (i = 0; i < APFS_OVERWRITE_BLOCKS; i++) {
+		n = rump_sys_write(fd, wbuf, sizeof(wbuf));
+		ATF_REQUIRE_EQ(n, APFS_OVERWRITE_BLKSZ);
+	}
+	rump_sys_close(fd);
+
+	before = apfs_overwrite_fill_capacity();
+
+	/* Each overwrite replaces block 0 and commits, queuing the old block */
+	for (i = 0; i < APFS_OVERWRITE_ITERS; i++) {
+		memset(wbuf, 'a' + (i % 26), sizeof(wbuf));
+		fd = rump_sys_open(APFS_OVERWRITE_FILE, O_WRONLY, 0);
+		ATF_REQUIRE_MSG(fd != -1, "open overwrite failed on iter %u: %d",
+		    i, errno);
+		n = rump_sys_write(fd, wbuf, sizeof(wbuf));
+		ATF_REQUIRE_MSG(n == APFS_OVERWRITE_BLKSZ,
+		    "overwrite failed on iter %u: %d", i, errno);
+		res = rump_sys_fsync(fd);
+		ATF_REQUIRE_EQ(res, 0);
+		rump_sys_close(fd);
+	}
+
+	fd = rump_sys_open(APFS_OVERWRITE_FILE, O_RDONLY, 0);
+	ATF_REQUIRE(fd != -1);
+	n = rump_sys_read(fd, rbuf, sizeof(rbuf));
+	ATF_REQUIRE_EQ(n, APFS_OVERWRITE_BLKSZ);
+	ATF_REQUIRE_EQ(memcmp(rbuf, wbuf, sizeof(rbuf)), 0);
+	rump_sys_close(fd);
+
+	after = apfs_overwrite_fill_capacity();
+	ATF_REQUIRE_MSG(after + APFS_OVERWRITE_SLACK >= before,
+	    "free capacity fell from %llu to %llu bytes: replaced extents leaked",
+	    (unsigned long long)before, (unsigned long long)after);
+
+	/* The committed overwrite must survive a fresh mount */
+	res = apfs_fstest_unmount(tc, FSTEST_MNTNAME, 0);
+	ATF_REQUIRE_EQ(res, 0);
+	res = apfs_fstest_mount(tc, args, FSTEST_MNTNAME, 0);
+	ATF_REQUIRE_EQ(res, 0);
+
+	fd = rump_sys_open(APFS_OVERWRITE_FILE, O_RDONLY, 0);
+	ATF_REQUIRE(fd != -1);
+	res = rump_sys_fstat(fd, &sb);
+	ATF_REQUIRE_EQ(res, 0);
+	ATF_REQUIRE_EQ(sb.st_size,
+	    (off_t)(APFS_OVERWRITE_BLKSZ * APFS_OVERWRITE_BLOCKS));
+	n = rump_sys_read(fd, rbuf, sizeof(rbuf));
+	ATF_REQUIRE_EQ(n, APFS_OVERWRITE_BLKSZ);
+	ATF_REQUIRE_EQ(memcmp(rbuf, wbuf, sizeof(rbuf)), 0);
+	rump_sys_close(fd);
+
+	res = rump_sys_unlink(APFS_OVERWRITE_FILE);
+	ATF_REQUIRE_EQ(res, 0);
+
+	FSTEST_DESTRUCTOR(tc, apfs, args);
+}
+
 ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, apfs_open_write_read);
@@ -557,6 +700,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, apfs_readdir_after_cow_split);
 	ATF_TP_ADD_TC(tp, apfs_symlink_and_readlink);
 	ATF_TP_ADD_TC(tp, apfs_read_only_rejection);
+	ATF_TP_ADD_TC(tp, apfs_overwrite_frees_old_run);
 
 	return atf_no_error();
 }
