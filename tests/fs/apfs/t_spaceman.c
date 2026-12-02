@@ -533,6 +533,9 @@ typedef struct apfs_tx {
     apfs_free_span_t        tx_frees[APFS_TX_MAX_FREES];
     uint32_t                tx_omap_count;
     apfs_omap_stage_t       tx_omaps[APFS_TX_MAX_OMAPS];
+    apfs_superblock_t       tx_sb_snapshot;
+    uint64_t                tx_nx_next_oid_snapshot;
+    xid_t                   tx_checkpoint_xid_snapshot;
 } apfs_tx_t;
 
 struct apfsmount {
@@ -1523,6 +1526,9 @@ apfs_tx_begin(struct apfsmount *amp, apfs_tx_t *tx)
     tx->tx_amp = amp;
     tx->tx_xid = amp->am_checkpoint_xid + 1;
     tx->tx_state = APFS_TX_STATE_ACTIVE;
+    memcpy(&tx->tx_sb_snapshot, &amp->am_sb, sizeof(tx->tx_sb_snapshot));
+    tx->tx_nx_next_oid_snapshot = le64toh(amp->am_nx.nx_next_oid);
+    tx->tx_checkpoint_xid_snapshot = amp->am_checkpoint_xid;
     tx->tx_resv.rt_tx_id = tx->tx_xid;
     tx->tx_resv.rt_count = 0;
     LIST_INIT(&tx->tx_resv.rt_entries);
@@ -1632,6 +1638,12 @@ apfs_tx_abort(apfs_tx_t *tx)
 
     if (tx->tx_amp != NULL)
         apfs_resv_abort(tx->tx_amp, &tx->tx_resv);
+    if (tx->tx_amp != NULL) {
+        memcpy(&tx->tx_amp->am_sb, &tx->tx_sb_snapshot,
+            sizeof(tx->tx_sb_snapshot));
+        tx->tx_amp->am_nx.nx_next_oid = htole64(tx->tx_nx_next_oid_snapshot);
+        tx->tx_amp->am_checkpoint_xid = tx->tx_checkpoint_xid_snapshot;
+    }
 
     tx->tx_map_count = 0;
     tx->tx_omap_count = 0;
@@ -2101,6 +2113,15 @@ out:
     return error;
 }
 
+static int apfs_test_crash_phase = -1;
+
+#define APFS_TEST_CRASH_AT(n) do {					\
+	if (apfs_test_crash_phase == (n)) {				\
+		apfs_tx_abort(tx);					\
+		return EIO;						\
+	}								\
+} while (0)
+
 int
 apfs_tx_commit(apfs_tx_t *tx)
 {
@@ -2124,12 +2145,15 @@ apfs_tx_commit(apfs_tx_t *tx)
     if (desc_blocks == 0 || desc_base == 0)
         return EINVAL;
 
+    APFS_TEST_CRASH_AT(0);
+
     /* Phase 1: Update Space Manager, CIBs, and Bitmaps if any allocations made */
     error = apfs_spaceman_tx_update(tx);
     if (error != 0) {
         apfs_tx_abort(tx);
         return error;
     }
+    APFS_TEST_CRASH_AT(1);
 
     capacity = (amp->am_block_size - sizeof(checkpoint_map_phys_t)) /
         sizeof(checkpoint_mapping_t);
@@ -2186,6 +2210,8 @@ apfs_tx_commit(apfs_tx_t *tx)
         }
     }
 
+    APFS_TEST_CRASH_AT(2);
+
     /* Phase 2b: Write updated Container Superblock to descriptor ring */
     uint32_t sb_slot = (new_desc_index + num_map_blocks) % desc_blocks;
     apfs_paddr_t sb_paddr = (apfs_paddr_t)(desc_base + sb_slot);
@@ -2205,6 +2231,12 @@ apfs_tx_commit(apfs_tx_t *tx)
     new_nx->nx_xp_desc_index = htole32(new_desc_index);
     new_nx->nx_xp_desc_len = htole32(new_desc_len);
     apfs_obj_set_cksum(amp, new_nx);
+
+    if (apfs_test_crash_phase == 3) {
+        brelse(bp, 0);
+        apfs_tx_abort(tx);
+        return EIO;
+    }
 
     error = apfs_bwrite(amp, sb_paddr, bp);
     if (error != 0) {
@@ -5795,6 +5827,109 @@ test_durability_stress_and_crash_recovery(const char *image_path)
     synthetic_buffer_size = 0;
 }
 
+static void
+test_crash_mount_from_buffer(struct apfsmount *amp)
+{
+    nx_superblock_t *nx = (nx_superblock_t *)synthetic_buffer;
+    int error;
+
+    memset(amp, 0, sizeof(*amp));
+    amp->am_block_size = le32toh(nx->nx_block_size);
+    memcpy(&amp->am_nx, nx, sizeof(*nx));
+    apfs_resv_init(amp);
+
+    error = apfs_select_checkpoint(amp);
+    assert(error == 0);
+    load_volume_sb(amp);
+}
+
+static void
+test_crash_each_commit_phase(const char *image_path)
+{
+    struct apfsmount amp, rec;
+    apfs_superblock_t before_sb;
+    apfs_tx_t tx;
+    apfs_paddr_t p;
+    xid_t before_xid;
+    uint64_t before_oid, before_files;
+    uint8_t *pristine;
+    size_t pristine_size;
+    struct stat st;
+    int fd, error;
+
+    fd = open(image_path, O_RDONLY);
+    assert(fd >= 0);
+    fstat(fd, &st);
+    pristine_size = st.st_size;
+    pristine = malloc(pristine_size);
+    assert(pristine != NULL);
+    assert(read(fd, pristine, pristine_size) == (ssize_t)pristine_size);
+    close(fd);
+
+    for (int phase = 0; phase < 4; phase++) {
+        oid_t f_oid = 0;
+
+        if (synthetic_buffer != NULL)
+            free(synthetic_buffer);
+        synthetic_buffer = malloc(pristine_size);
+        assert(synthetic_buffer != NULL);
+        memcpy(synthetic_buffer, pristine, pristine_size);
+        synthetic_buffer_size = pristine_size;
+
+        test_crash_mount_from_buffer(&amp);
+
+        /* Committed baseline: the checkpoint the crash must fall back to */
+        error = apfs_create_file(&amp, 0x1, "crash_base.dat", 0644, 501, 20,
+            &f_oid);
+        assert(error == 0);
+        before_xid = amp.am_checkpoint_xid;
+        before_oid = le64toh(amp.am_nx.nx_next_oid);
+        before_files = le64toh(amp.am_sb.apfs_num_files);
+        memcpy(&before_sb, &amp.am_sb, sizeof(before_sb));
+
+        /* Inject a failure at this phase of the next commit */
+        apfs_test_crash_phase = phase;
+        error = apfs_tx_begin(&amp, &tx);
+        assert(error == 0);
+        error = apfs_tx_alloc_block(&tx, 2, &p);
+        assert(error == 0);
+        error = apfs_tx_commit(&tx);
+        apfs_test_crash_phase = -1;
+        assert(error == EIO);
+
+        /* In-memory state must be rolled back to the committed checkpoint */
+        assert(amp.am_checkpoint_xid == before_xid);
+        assert(le64toh(amp.am_nx.nx_next_oid) == before_oid);
+        assert(memcmp(&amp.am_sb, &before_sb, sizeof(before_sb)) == 0);
+        apfs_resv_destroy(&amp);
+
+        /* Remount from the buffer the failed commit touched */
+        test_crash_mount_from_buffer(&rec);
+        assert(rec.am_checkpoint_xid == before_xid);
+        assert(le64toh(rec.am_sb.apfs_num_files) == before_files);
+        error = apfs_validate_spaceman(&rec);
+        assert(error == 0);
+
+        /* The recovered volume must accept a new commit */
+        error = apfs_tx_begin(&rec, &tx);
+        assert(error == 0);
+        error = apfs_tx_alloc_block(&tx, 2, &p);
+        assert(error == 0);
+        error = apfs_tx_commit(&tx);
+        assert(error == 0);
+        assert(rec.am_checkpoint_xid == before_xid + 1);
+        apfs_resv_destroy(&rec);
+
+        printf("  phase %d: rolled back to xid 0x%llx\n", phase,
+            (unsigned long long)before_xid);
+    }
+
+    free(synthetic_buffer);
+    synthetic_buffer = NULL;
+    synthetic_buffer_size = 0;
+    free(pristine);
+}
+
 int
 apfs_create_symlink(struct apfsmount *amp, oid_t parent_oid, const char *name,
     const char *target, uid_t uid, gid_t gid, oid_t *new_oidp)
@@ -7106,6 +7241,10 @@ main(int argc, char **argv)
         printf("\n--- Test Case: Durability Stress & Crash Recovery (%s) ---\n", test_images[i]);
         test_durability_stress_and_crash_recovery(test_images[i]);
         printf("PASS: 100-cycle mutation stress and simulated crash recovery verified cleanly\n");
+
+        printf("\n--- Test Case: Crash Injection At Each Commit Phase (%s) ---\n", test_images[i]);
+        test_crash_each_commit_phase(test_images[i]);
+        printf("PASS: Each commit phase failure rolls back to the previous checkpoint\n");
     }
 
     /* 19. B-Tree Node Splitting & Elevation */

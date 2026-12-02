@@ -1160,6 +1160,7 @@ apfs_validate_spaceman(struct apfsmount *amp)
 	int error;
 
 	amp->am_spaceman_write_safe = false;
+	amp->am_fq_oldest_xid = 0;
 
 	if (le64toh(amp->am_nx.nx_spaceman_oid) == 0)
 		return EINVAL;
@@ -1323,6 +1324,9 @@ apfs_validate_spaceman(struct apfsmount *amp)
 
 		if (sfq_count > 0) {
 			active_fq_entries += sfq_count;
+			if (amp->am_fq_oldest_xid == 0 ||
+			    sfq_oldest_xid < amp->am_fq_oldest_xid)
+				amp->am_fq_oldest_xid = sfq_oldest_xid;
 			if (sfq_tree_oid == 0 || sfq_oldest_xid > amp->am_checkpoint_xid) {
 				printf("apfs_spaceman: invalid active free queue %d "
 				    "(count %llu, tree OID 0x%llx, oldest xid 0x%llx)\n",
@@ -3781,7 +3785,7 @@ apfs_tx_begin(struct apfsmount *amp, apfs_tx_t *tx)
 	    (unsigned long long)tx->tx_xid);
 	tx->tx_state = APFS_TX_STATE_ACTIVE;
 	memcpy(&tx->tx_sb_snapshot, &amp->am_sb, sizeof(tx->tx_sb_snapshot));
-	memcpy(&tx->tx_nx_snapshot, &amp->am_nx, sizeof(tx->tx_nx_snapshot));
+	tx->tx_nx_next_oid_snapshot = le64toh(amp->am_nx.nx_next_oid);
 	tx->tx_checkpoint_xid_snapshot = amp->am_checkpoint_xid;
 	tx->tx_resv.rt_tx_id = tx->tx_xid;
 	tx->tx_resv.rt_count = 0;
@@ -3905,8 +3909,7 @@ apfs_tx_abort(apfs_tx_t *tx)
 	if (tx->tx_amp != NULL) {
 		memcpy(&tx->tx_amp->am_sb, &tx->tx_sb_snapshot,
 		    sizeof(tx->tx_sb_snapshot));
-		memcpy(&tx->tx_amp->am_nx, &tx->tx_nx_snapshot,
-		    sizeof(tx->tx_nx_snapshot));
+		tx->tx_amp->am_nx.nx_next_oid = htole64(tx->tx_nx_next_oid_snapshot);
 		tx->tx_amp->am_checkpoint_xid = tx->tx_checkpoint_xid_snapshot;
 	}
 
@@ -3924,6 +3927,32 @@ apfs_tx_abort(apfs_tx_t *tx)
 
 #define APFS_TX_UPDATE_MAX_CHUNKS 64
 #define APFS_TX_UPDATE_MAX_CIBS   16
+
+struct apfs_fq_reap {
+	apfs_free_span_t spans[APFS_TX_MAX_FREES + 1];
+	uint32_t count;
+	xid_t xid;
+};
+
+static int
+apfs_fq_reap_cb(void *arg, const void *k, size_t klen, const void *v, size_t vlen)
+{
+	struct apfs_fq_reap *reap = arg;
+	const spaceman_free_queue_key_t *key = k;
+	uint64_t count;
+
+	if (klen != sizeof(*key) || vlen != sizeof(count))
+		return EINVAL;
+	memcpy(&count, v, sizeof(count));
+	if (le64toh(key->sfqk_xid) >= reap->xid)
+		return 0;
+	if (reap->count >= APFS_TX_MAX_FREES)
+		return ENOSPC;
+	reap->spans[reap->count].fs_paddr = le64toh(key->sfqk_paddr);
+	reap->spans[reap->count].fs_count = le64toh(count);
+	reap->count++;
+	return 0;
+}
 
 int
 apfs_spaceman_tx_update(apfs_tx_t *tx)
@@ -3943,7 +3972,8 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 	APFS_TRACE("spaceman_update xid=0x%llx begin allocations=%llu frees=%u\n",
 	    (unsigned long long)tx->tx_xid,
 	    (unsigned long long)tx->tx_resv.rt_count, tx->tx_free_count);
-	if (LIST_EMPTY(&tx->tx_resv.rt_entries) && tx->tx_free_count == 0)
+	if (LIST_EMPTY(&tx->tx_resv.rt_entries) && tx->tx_free_count == 0 &&
+	    amp->am_fq_oldest_xid == 0)
 		return 0;
 
 	if (le64toh(amp->am_nx.nx_spaceman_oid) == 0)
@@ -4006,6 +4036,28 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 		error = apfs_tx_alloc_block(tx, 1, &fq_paddr);
 		if (error != 0)
 			goto out;
+	}
+
+	struct apfs_fq_reap reap;
+
+	memset(&reap, 0, sizeof(reap));
+	reap.xid = tx->tx_xid;
+	if (le64toh(sm->sm_fq[0].sfq_tree_oid) != 0) {
+		spaceman_free_queue_key_t start_key;
+		apfs_paddr_t prev_fq_paddr;
+
+		memset(&start_key, 0, sizeof(start_key));
+		error = apfs_checkpoint_lookup(amp,
+		    le64toh(sm->sm_fq[0].sfq_tree_oid), 0, &prev_fq_paddr);
+		if (error != 0)
+			goto out;
+		error = apfs_btree_iterate(amp, 0, (oid_t)prev_fq_paddr,
+		    &start_key, sizeof(start_key), apfs_fq_reap_cb, &reap);
+		if (error != 0)
+			goto out;
+		reap.spans[reap.count].fs_paddr = prev_fq_paddr;
+		reap.spans[reap.count].fs_count = 1;
+		reap.count++;
 	}
 
 	bool new_allocs = true;
@@ -4108,9 +4160,9 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 			}
 		}
 
-		for (uint32_t f = 0; f < tx->tx_free_count; f++) {
-			for (uint64_t b = 0; b < tx->tx_frees[f].fs_count; b++) {
-				uint64_t p = tx->tx_frees[f].fs_paddr + b;
+		for (uint32_t f = 0; f < reap.count; f++) {
+			for (uint64_t b = 0; b < reap.spans[f].fs_count; b++) {
+				uint64_t p = reap.spans[f].fs_paddr + b;
 				uint64_t chk = p / blocks_per_chunk;
 				uint32_t cib_idx = chk / chunks_per_cib;
 				uint32_t chunk_in_cib = chk % chunks_per_cib;
@@ -4277,9 +4329,9 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 	    (old_sm_free + total_freed - total_allocated) : 0;
 	new_sm->sm_dev[0].sm_free_count = htole64(new_sm_free_val);
 
-	/* Rotate free queues */
-	new_sm->sm_fq[2] = new_sm->sm_fq[1];
-	new_sm->sm_fq[1] = new_sm->sm_fq[0];
+	/* The previous tree is reaped in this commit, so its slots are cleared */
+	memset(&new_sm->sm_fq[1], 0, sizeof(new_sm->sm_fq[1]));
+	memset(&new_sm->sm_fq[2], 0, sizeof(new_sm->sm_fq[2]));
 	if (tx->tx_free_count > 0) {
 		uint64_t frees_sum = 0;
 		for (uint32_t i = 0; i < tx->tx_free_count; i++)
@@ -4515,6 +4567,33 @@ apfs_tx_commit(apfs_tx_t *tx)
 	}
 
 	new_desc_index = (old_desc_index + old_desc_len) % desc_blocks;
+
+	/* Reclaim gate: a ring slot is reusable only if its XID is older than every live free-queue XID */
+	if (amp->am_fq_oldest_xid != 0) {
+		for (uint32_t i = 0; i < new_desc_len; i++) {
+			uint32_t slot = (new_desc_index + i) % desc_blocks;
+			struct buf *slot_bp;
+			uint64_t slot_xid;
+
+			error = apfs_bread(amp, (apfs_paddr_t)(desc_base + slot), &slot_bp);
+			if (error != 0) {
+				apfs_tx_abort(tx);
+				return error;
+			}
+			slot_xid = le64toh(((obj_phys_t *)slot_bp->b_data)->o_xid);
+			brelse(slot_bp, 0);
+			if (slot_xid >= amp->am_fq_oldest_xid) {
+				APFS_TRACE("tx_commit xid=0x%llx ring slot %u xid 0x%llx "
+				    "blocks reclaim (fq oldest 0x%llx)\n",
+				    (unsigned long long)tx->tx_xid, slot,
+				    (unsigned long long)slot_xid,
+				    (unsigned long long)amp->am_fq_oldest_xid);
+				apfs_tx_abort(tx);
+				return ENOSPC;
+			}
+		}
+	}
+
 	tx->tx_state = APFS_TX_STATE_COMMITTING;
 
 	/* Phase 2a: Write Checkpoint Map blocks to descriptor ring */
@@ -4594,6 +4673,7 @@ apfs_tx_commit(apfs_tx_t *tx)
 	/* Update in-memory mount state */
 	amp->am_checkpoint_xid = tx->tx_xid;
 	memcpy(&amp->am_nx, new_nx, sizeof(amp->am_nx));
+	amp->am_fq_oldest_xid = tx->tx_free_count > 0 ? tx->tx_xid : 0;
 
 	/* Clean up transaction handle and release from global reservation pool */
 	APFS_TRACE("tx_commit xid=0x%llx wait rp_lock cleanup\n",
@@ -4891,7 +4971,9 @@ apfs_remove_file_extents(apfs_tx_t *tx, oid_t ino_oid, oid_t *root_tree_oid)
 	start_key.obj_id_and_type = htole64((ino_oid & OBJ_ID_MASK) |
 	    ((uint64_t)APFS_TYPE_EXTENT << OBJ_TYPE_SHIFT));
 
-	apfs_btree_iterate(amp, omap_oid, *root_tree_oid, &start_key, sizeof(start_key),
+	int error;
+
+	error = apfs_btree_iterate(amp, omap_oid, *root_tree_oid, &start_key, sizeof(start_key),
 	    apfs_collect_extents_cb, &head);
 
 	struct apfs_extent_list_entry *entry;
@@ -4900,19 +4982,21 @@ apfs_remove_file_extents(apfs_tx_t *tx, oid_t ino_oid, oid_t *root_tree_oid)
 		SLIST_REMOVE_HEAD(&head, link);
 
 		uint64_t kw = le64toh(entry->key.obj_id_and_type);
-		if ((kw & OBJ_ID_MASK) == (ino_oid & OBJ_ID_MASK) &&
+		if (error == 0 &&
+		    (kw & OBJ_ID_MASK) == (ino_oid & OBJ_ID_MASK) &&
 		    ((kw & OBJ_TYPE_MASK) >> OBJ_TYPE_SHIFT) == APFS_TYPE_EXTENT) {
 			uint64_t phys_block = le64toh(entry->val.phys_addr);
 			uint64_t len = le64toh(entry->val.len_and_flags) & EXTENT_LEN_MASK;
 			uint64_t count = (len + amp->am_block_size - 1) / amp->am_block_size;
 
-			apfs_free_queue_add(tx, (apfs_paddr_t)phys_block, count);
-			apfs_btree_remove_record(tx, omap_oid, root_tree_oid,
-			    &entry->key, sizeof(entry->key));
+			error = apfs_free_queue_add(tx, (apfs_paddr_t)phys_block, count);
+			if (error == 0)
+				error = apfs_btree_remove_record(tx, omap_oid, root_tree_oid,
+				    &entry->key, sizeof(entry->key));
 		}
 		kmem_free(entry, sizeof(*entry));
 	}
-	return 0;
+	return error;
 }
 
 static int
@@ -4926,7 +5010,9 @@ apfs_truncate_file_extents(apfs_tx_t *tx, oid_t ino_oid, uint64_t new_size, oid_
 	start_key.obj_id_and_type = htole64((ino_oid & OBJ_ID_MASK) |
 	    ((uint64_t)APFS_TYPE_EXTENT << OBJ_TYPE_SHIFT));
 
-	apfs_btree_iterate(amp, omap_oid, *root_tree_oid, &start_key, sizeof(start_key),
+	int error;
+
+	error = apfs_btree_iterate(amp, omap_oid, *root_tree_oid, &start_key, sizeof(start_key),
 	    apfs_collect_extents_cb, &head);
 
 	struct apfs_extent_list_entry *entry;
@@ -4935,7 +5021,8 @@ apfs_truncate_file_extents(apfs_tx_t *tx, oid_t ino_oid, uint64_t new_size, oid_
 		SLIST_REMOVE_HEAD(&head, link);
 
 		uint64_t kw = le64toh(entry->key.obj_id_and_type);
-		if ((kw & OBJ_ID_MASK) == (ino_oid & OBJ_ID_MASK) &&
+		if (error == 0 &&
+		    (kw & OBJ_ID_MASK) == (ino_oid & OBJ_ID_MASK) &&
 		    ((kw & OBJ_TYPE_MASK) >> OBJ_TYPE_SHIFT) == APFS_TYPE_EXTENT) {
 			uint64_t logical_addr = le64toh(entry->key.logical_addr);
 			uint64_t phys_block = le64toh(entry->val.phys_addr);
@@ -4943,25 +5030,28 @@ apfs_truncate_file_extents(apfs_tx_t *tx, oid_t ino_oid, uint64_t new_size, oid_
 
 			if (logical_addr >= new_size) {
 				uint64_t count = (len + amp->am_block_size - 1) / amp->am_block_size;
-				apfs_free_queue_add(tx, (apfs_paddr_t)phys_block, count);
-				apfs_btree_remove_record(tx, omap_oid, root_tree_oid,
-				    &entry->key, sizeof(entry->key));
+				error = apfs_free_queue_add(tx, (apfs_paddr_t)phys_block, count);
+				if (error == 0)
+					error = apfs_btree_remove_record(tx, omap_oid, root_tree_oid,
+					    &entry->key, sizeof(entry->key));
 			} else if (logical_addr + len > new_size) {
 				uint64_t keep_len = new_size - logical_addr;
 				uint64_t keep_blocks = (keep_len + amp->am_block_size - 1) / amp->am_block_size;
 				uint64_t total_blocks = (len + amp->am_block_size - 1) / amp->am_block_size;
 				if (total_blocks > keep_blocks) {
-					apfs_free_queue_add(tx, (apfs_paddr_t)(phys_block + keep_blocks),
+					error = apfs_free_queue_add(tx, (apfs_paddr_t)(phys_block + keep_blocks),
 					    total_blocks - keep_blocks);
 				}
-				entry->val.len_and_flags = htole64(keep_len & EXTENT_LEN_MASK);
-				apfs_btree_insert_record(tx, omap_oid, root_tree_oid,
-				    &entry->key, sizeof(entry->key), &entry->val, sizeof(entry->val));
+				if (error == 0) {
+					entry->val.len_and_flags = htole64(keep_len & EXTENT_LEN_MASK);
+					error = apfs_btree_insert_record(tx, omap_oid, root_tree_oid,
+					    &entry->key, sizeof(entry->key), &entry->val, sizeof(entry->val));
+				}
 			}
 		}
 		kmem_free(entry, sizeof(*entry));
 	}
-	return 0;
+	return error;
 }
 
 int
@@ -5220,9 +5310,15 @@ apfs_remove_file(struct apfsmount *amp, oid_t parent_oid, const char *name,
 		j_inode_val_t *ino_val = (j_inode_val_t *)ino_buf;
 		uint32_t nlink = le32toh(ino_val->nlink);
 		if (nlink <= 1) {
-			apfs_btree_remove_record(&tx, omap_oid, &root_tree_oid,
+			error = apfs_btree_remove_record(&tx, omap_oid, &root_tree_oid,
 			    &ino_key, sizeof(ino_key));
-			apfs_remove_file_extents(&tx, target_oid, &root_tree_oid);
+			if (error == 0)
+				error = apfs_remove_file_extents(&tx, target_oid, &root_tree_oid);
+			if (error != 0) {
+				kmem_free(ino_buf, amp->am_block_size);
+				apfs_tx_abort(&tx);
+				return error;
+			}
 			uint64_t num_files = le64toh(amp->am_sb.apfs_num_files);
 			if (num_files > 0)
 				amp->am_sb.apfs_num_files = htole64(num_files - 1);
@@ -5255,7 +5351,11 @@ apfs_truncate_file(struct apfsmount *amp, struct apfsnode *apnode, uint64_t new_
 	root_tree_oid = le64toh(amp->am_sb.apfs_root_tree_oid);
 
 	if (new_size < apnode->a_ino.uncompressed_size) {
-		apfs_truncate_file_extents(&tx, apnode->a_oid, new_size, &root_tree_oid);
+		error = apfs_truncate_file_extents(&tx, apnode->a_oid, new_size, &root_tree_oid);
+		if (error != 0) {
+			apfs_tx_abort(&tx);
+			return error;
+		}
 	}
 
 	apnode->a_ino.uncompressed_size = new_size;

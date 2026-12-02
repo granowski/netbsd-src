@@ -663,7 +663,9 @@ apfs_vop_write(void *v)
 			break;
 
 		if (had_existing && old_phys_block != 0) {
-			apfs_free_queue_add(&tx, old_phys_block, 1);
+			error = apfs_free_queue_add(&tx, old_phys_block, 1);
+			if (error != 0)
+				break;
 		}
 
 		/* Insert extent record */

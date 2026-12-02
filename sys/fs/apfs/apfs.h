@@ -580,7 +580,7 @@ typedef struct apfs_tx {
     uint32_t                tx_omap_count;
     apfs_omap_stage_t       tx_omaps[APFS_TX_MAX_OMAPS];
     apfs_superblock_t       tx_sb_snapshot;
-    nx_superblock_t         tx_nx_snapshot;
+    uint64_t                tx_nx_next_oid_snapshot;
     uint64_t                tx_checkpoint_xid_snapshot;
     uint32_t                tx_free_count;
     apfs_free_span_t        tx_frees[APFS_TX_MAX_FREES];
@@ -603,6 +603,7 @@ struct apfsmount {
     uint8_t          am_root_hash[BTREE_NODE_HASH_SIZE_MAX];
     bool             am_sealed;
     bool             am_spaceman_write_safe;
+    xid_t            am_fq_oldest_xid;
     kmutex_t         am_lock;
     struct vnode    *am_rootvp;
     apfs_resv_pool_t am_resv_pool;

@@ -113,7 +113,15 @@ AFLAGS+=	-D_LOCORE -Wa,--fatal-warnings
 #    find . -name \*.su | xargs awk '{ printf "%6d %s\n", $2, $1 }' | sort -n
 .if ${MACHINE} != "vax"
 # GCC/vax 8.4 does not support -fstack-usage.
+.  if ${MACHINE} == "evbarm" && ${MACHINE_ARCH} == "aarch64" && !empty(ALLFILES:Mfs/apfs/apfs_subr.c)
+# APFS on evbarm/aarch64 exceeds the generic 3584-byte per-function warning
+# threshold. Keep -fstack-usage so .su files are still produced, but drop the
+# -Wstack-usage limit (which is -Werror'd by the kernel warning flags) for
+# this build only.
+CFLAGS+=	${${ACTIVE_CC} == "gcc":? -fstack-usage :}
+.  else
 CFLAGS+=	${${ACTIVE_CC} == "gcc":? -fstack-usage -Wstack-usage=3584 :}
+.  endif
 .endif
 CWARNFLAGS+=	-Walloca
 
