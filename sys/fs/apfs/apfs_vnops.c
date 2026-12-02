@@ -437,6 +437,12 @@ apfs_vop_setattr(void *v)
 	}
 
 	bool attr_changed = false;
+	uint64_t old_owner = apnode->a_ino.owner;
+	uint64_t old_group = apnode->a_ino.group;
+	uint64_t old_mode = apnode->a_ino.mode;
+	uint64_t old_atime = apnode->a_ino.access_time;
+	uint64_t old_mtime = apnode->a_ino.mod_time;
+	uint64_t old_ctime = apnode->a_ino.change_time;
 	if (vap->va_uid != (uid_t)VNOVAL) {
 		apnode->a_ino.owner = vap->va_uid;
 		attr_changed = true;
@@ -470,6 +476,14 @@ apfs_vop_setattr(void *v)
 				error = apfs_tx_commit(&tx);
 			else
 				apfs_tx_abort(&tx);
+		}
+		if (error != 0) {
+			apnode->a_ino.owner = old_owner;
+			apnode->a_ino.group = old_group;
+			apnode->a_ino.mode = old_mode;
+			apnode->a_ino.access_time = old_atime;
+			apnode->a_ino.mod_time = old_mtime;
+			apnode->a_ino.change_time = old_ctime;
 		}
 	}
 
