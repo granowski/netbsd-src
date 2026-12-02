@@ -5055,6 +5055,170 @@ apfs_truncate_file_extents(apfs_tx_t *tx, oid_t ino_oid, uint64_t new_size, oid_
 }
 
 int
+apfs_extent_lookup(struct apfsmount *amp, oid_t root_tree_oid, oid_t ino_oid,
+    uint64_t logical, apfs_paddr_t *paddrp)
+{
+	oid_t omap_oid = le64toh(amp->am_sb.apfs_omap_oid);
+	SLIST_HEAD(, apfs_extent_list_entry) head = SLIST_HEAD_INITIALIZER(head);
+	j_extent_key_t start_key;
+	struct apfs_extent_list_entry *entry;
+	bool found = false;
+	int error;
+
+	memset(&start_key, 0, sizeof(start_key));
+	start_key.obj_id_and_type = htole64((ino_oid & OBJ_ID_MASK) |
+	    ((uint64_t)APFS_TYPE_EXTENT << OBJ_TYPE_SHIFT));
+
+	error = apfs_btree_iterate(amp, omap_oid, root_tree_oid, &start_key,
+	    sizeof(start_key), apfs_collect_extents_cb, &head);
+
+	while (!SLIST_EMPTY(&head)) {
+		entry = SLIST_FIRST(&head);
+		SLIST_REMOVE_HEAD(&head, link);
+
+		uint64_t kw = le64toh(entry->key.obj_id_and_type);
+		if (error == 0 && !found &&
+		    (kw & OBJ_ID_MASK) == (ino_oid & OBJ_ID_MASK) &&
+		    ((kw & OBJ_TYPE_MASK) >> OBJ_TYPE_SHIFT) == APFS_TYPE_EXTENT) {
+			uint64_t e_start = le64toh(entry->key.logical_addr);
+			uint64_t e_len = le64toh(entry->val.len_and_flags) &
+			    EXTENT_LEN_MASK;
+
+			if (logical >= e_start && logical < e_start + e_len) {
+				*paddrp = (apfs_paddr_t)(le64toh(entry->val.phys_addr) +
+				    (logical - e_start) / amp->am_block_size);
+				found = true;
+			}
+		}
+		kmem_free(entry, sizeof(*entry));
+	}
+
+	if (error != 0)
+		return error;
+	return found ? 0 : ENOENT;
+}
+
+/*
+ * Replace the logical byte range [logical, logical + len) of an inode with
+ * the single run starting at phys. Existing extents that overlap the range
+ * are trimmed; the parts that fall outside it are kept, and the parts that
+ * fall inside it are queued as frees for a later commit to reap.
+ */
+int
+apfs_extent_replace(apfs_tx_t *tx, oid_t ino_oid, uint64_t logical,
+    uint64_t len, apfs_paddr_t phys)
+{
+	struct apfsmount *amp = tx->tx_amp;
+	oid_t omap_oid = le64toh(amp->am_sb.apfs_omap_oid);
+	oid_t root_tree_oid = le64toh(amp->am_sb.apfs_root_tree_oid);
+	SLIST_HEAD(, apfs_extent_list_entry) head = SLIST_HEAD_INITIALIZER(head);
+	j_extent_key_t start_key;
+	j_extent_key_t new_key;
+	j_phys_ext_val_t new_val;
+	uint64_t range_end = logical + len;
+	struct apfs_extent_list_entry *entry;
+	int error;
+
+	memset(&start_key, 0, sizeof(start_key));
+	start_key.obj_id_and_type = htole64((ino_oid & OBJ_ID_MASK) |
+	    ((uint64_t)APFS_TYPE_EXTENT << OBJ_TYPE_SHIFT));
+
+	error = apfs_btree_iterate(amp, omap_oid, root_tree_oid, &start_key,
+	    sizeof(start_key), apfs_collect_extents_cb, &head);
+
+	while (!SLIST_EMPTY(&head)) {
+		entry = SLIST_FIRST(&head);
+		SLIST_REMOVE_HEAD(&head, link);
+
+		uint64_t kw = le64toh(entry->key.obj_id_and_type);
+		if (error == 0 &&
+		    (kw & OBJ_ID_MASK) == (ino_oid & OBJ_ID_MASK) &&
+		    ((kw & OBJ_TYPE_MASK) >> OBJ_TYPE_SHIFT) == APFS_TYPE_EXTENT) {
+			uint64_t e_start = le64toh(entry->key.logical_addr);
+			uint64_t e_phys = le64toh(entry->val.phys_addr);
+			uint64_t e_len = le64toh(entry->val.len_and_flags) &
+			    EXTENT_LEN_MASK;
+			uint64_t e_end = e_start + e_len;
+
+			if (e_end <= logical || e_start >= range_end) {
+				kmem_free(entry, sizeof(*entry));
+				continue;
+			}
+
+			uint64_t ov_start = MAX(e_start, logical);
+			uint64_t ov_end = MIN(e_end, range_end);
+			uint64_t ov_blocks = (ov_end - ov_start +
+			    amp->am_block_size - 1) / amp->am_block_size;
+			uint64_t ov_phys = e_phys +
+			    (ov_start - e_start) / amp->am_block_size;
+
+			error = apfs_free_queue_add(tx, (apfs_paddr_t)ov_phys,
+			    ov_blocks);
+			if (error == 0)
+				error = apfs_btree_remove_record(tx, omap_oid,
+				    &root_tree_oid, &entry->key,
+				    sizeof(entry->key));
+
+			if (error == 0 && e_start < logical) {
+				uint64_t keep_len = logical - e_start;
+				j_phys_ext_val_t head_val;
+
+				memset(&head_val, 0, sizeof(head_val));
+				head_val.len_and_flags =
+				    htole64(keep_len & EXTENT_LEN_MASK);
+				head_val.phys_addr = htole64(e_phys);
+				error = apfs_btree_insert_record(tx, omap_oid,
+				    &root_tree_oid, &entry->key,
+				    sizeof(entry->key), &head_val,
+				    sizeof(head_val));
+			}
+			if (error == 0 && e_end > range_end) {
+				uint64_t tail_start = range_end;
+				uint64_t tail_len = e_end - range_end;
+				j_extent_key_t tail_key;
+				j_phys_ext_val_t tail_val;
+
+				memset(&tail_key, 0, sizeof(tail_key));
+				tail_key.obj_id_and_type = entry->key.obj_id_and_type;
+				tail_key.logical_addr = htole64(tail_start);
+				memset(&tail_val, 0, sizeof(tail_val));
+				tail_val.len_and_flags =
+				    htole64(tail_len & EXTENT_LEN_MASK);
+				tail_val.phys_addr = htole64(e_phys +
+				    (tail_start - e_start) / amp->am_block_size);
+				error = apfs_btree_insert_record(tx, omap_oid,
+				    &root_tree_oid, &tail_key,
+				    sizeof(tail_key), &tail_val,
+				    sizeof(tail_val));
+			}
+		}
+		kmem_free(entry, sizeof(*entry));
+	}
+
+	if (error == 0) {
+		memset(&new_key, 0, sizeof(new_key));
+		new_key.obj_id_and_type = htole64((ino_oid & OBJ_ID_MASK) |
+		    ((uint64_t)APFS_TYPE_EXTENT << OBJ_TYPE_SHIFT));
+		new_key.logical_addr = htole64(logical);
+		memset(&new_val, 0, sizeof(new_val));
+		new_val.len_and_flags = htole64(len & EXTENT_LEN_MASK);
+		new_val.phys_addr = htole64((uint64_t)phys);
+		error = apfs_btree_insert_record(tx, omap_oid, &root_tree_oid,
+		    &new_key, sizeof(new_key), &new_val, sizeof(new_val));
+	}
+
+	while (!SLIST_EMPTY(&head)) {
+		entry = SLIST_FIRST(&head);
+		SLIST_REMOVE_HEAD(&head, link);
+		kmem_free(entry, sizeof(*entry));
+	}
+
+	if (error == 0)
+		amp->am_sb.apfs_root_tree_oid = htole64(root_tree_oid);
+	return error;
+}
+
+int
 apfs_create_dir(struct apfsmount *amp, oid_t parent_oid, const char *name,
     mode_t mode, uid_t uid, gid_t gid, oid_t *new_oidp)
 {

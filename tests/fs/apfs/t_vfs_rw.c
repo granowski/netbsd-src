@@ -688,6 +688,79 @@ ATF_TC_BODY(apfs_overwrite_frees_old_run, tc)
 	FSTEST_DESTRUCTOR(tc, apfs, args);
 }
 
+#define APFS_PARTIAL_FILE	"/mnt/partial-target"
+#define APFS_PARTIAL_BLKSZ	4096
+#define APFS_PARTIAL_MAXLEN	(APFS_PARTIAL_BLKSZ * 4)
+
+static char apfs_partial_model[APFS_PARTIAL_MAXLEN];
+static char apfs_partial_read[APFS_PARTIAL_MAXLEN];
+
+ATF_TC(apfs_partial_block_write_remount);
+ATF_TC_HEAD(apfs_partial_block_write_remount, tc)
+{
+	atf_tc_set_md_var(tc, "descr",
+	    "Verify writes that start and end mid-block keep the surrounding "
+	    "bytes, grow the file, and survive remount");
+	atf_tc_set_md_var(tc, "timeout", "300");
+}
+ATF_TC_BODY(apfs_partial_block_write_remount, tc)
+{
+	void *args;
+	size_t total = APFS_PARTIAL_BLKSZ * 3;
+	struct stat sb;
+	off_t pos;
+	ssize_t n;
+	int fd, res;
+
+	FSTEST_CONSTRUCTOR(tc, apfs, args);
+
+	memset(apfs_partial_model, 'A', total);
+	fd = rump_sys_open(APFS_PARTIAL_FILE, O_CREAT | O_WRONLY | O_TRUNC,
+	    0644);
+	ATF_REQUIRE_MSG(fd != -1, "create target failed: %d", errno);
+	n = rump_sys_write(fd, apfs_partial_model, total);
+	ATF_REQUIRE_EQ(n, (ssize_t)total);
+
+	/* Overwrite 5000 bytes starting at offset 1000: partial head and tail */
+	memset(apfs_partial_model + 1000, 'B', 5000);
+	pos = rump_sys_lseek(fd, 1000, SEEK_SET);
+	ATF_REQUIRE_EQ(pos, 1000);
+	n = rump_sys_write(fd, apfs_partial_model + 1000, 5000);
+	ATF_REQUIRE_EQ(n, 5000);
+
+	/* Append 300 bytes past the old end of file */
+	memset(apfs_partial_model + total, 'C', 300);
+	pos = rump_sys_lseek(fd, (off_t)total, SEEK_SET);
+	ATF_REQUIRE_EQ(pos, (off_t)total);
+	n = rump_sys_write(fd, apfs_partial_model + total, 300);
+	ATF_REQUIRE_EQ(n, 300);
+	res = rump_sys_fsync(fd);
+	ATF_REQUIRE_EQ(res, 0);
+	rump_sys_close(fd);
+
+	/* The committed bytes must survive a fresh mount */
+	res = apfs_fstest_unmount(tc, FSTEST_MNTNAME, 0);
+	ATF_REQUIRE_EQ(res, 0);
+	res = apfs_fstest_mount(tc, args, FSTEST_MNTNAME, 0);
+	ATF_REQUIRE_EQ(res, 0);
+
+	fd = rump_sys_open(APFS_PARTIAL_FILE, O_RDONLY, 0);
+	ATF_REQUIRE(fd != -1);
+	res = rump_sys_fstat(fd, &sb);
+	ATF_REQUIRE_EQ(res, 0);
+	ATF_REQUIRE_EQ(sb.st_size, (off_t)(total + 300));
+	n = rump_sys_read(fd, apfs_partial_read, total + 300);
+	ATF_REQUIRE_EQ(n, (ssize_t)(total + 300));
+	ATF_REQUIRE_EQ(memcmp(apfs_partial_read, apfs_partial_model,
+	    total + 300), 0);
+	rump_sys_close(fd);
+
+	res = rump_sys_unlink(APFS_PARTIAL_FILE);
+	ATF_REQUIRE_EQ(res, 0);
+
+	FSTEST_DESTRUCTOR(tc, apfs, args);
+}
+
 ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, apfs_open_write_read);
@@ -701,6 +774,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, apfs_symlink_and_readlink);
 	ATF_TP_ADD_TC(tp, apfs_read_only_rejection);
 	ATF_TP_ADD_TC(tp, apfs_overwrite_frees_old_run);
+	ATF_TP_ADD_TC(tp, apfs_partial_block_write_remount);
 
 	return atf_no_error();
 }

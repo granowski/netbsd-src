@@ -568,7 +568,6 @@ apfs_vop_write(void *v)
 	struct apfsmount *amp = apnode->a_amp;
 	struct mount *mp = vp->v_mount;
 	struct buf *bp;
-	apfs_paddr_t paddr;
 	apfs_tx_t tx;
 	int error = 0;
 	int ioflag = ap->a_ioflag;
@@ -595,95 +594,78 @@ apfs_vop_write(void *v)
 	}
 
 	oid_t root_tree_oid = le64toh(amp->am_sb.apfs_root_tree_oid);
-	oid_t omap_oid = le64toh(amp->am_sb.apfs_omap_oid);
+	uint32_t bs = amp->am_block_size;
+	off_t start_off = uio->uio_offset;
+	uint32_t head_off = start_off % bs;
+	uint64_t first_block = (uint64_t)(start_off - head_off);
+	uint64_t end_off = (uint64_t)start_off + uio->uio_resid;
+	uint64_t nblocks = (end_off - first_block + bs - 1) / bs;
+	uint64_t old_size = apnode->a_ino.uncompressed_size;
+	uint64_t new_size = old_size;
+	uint64_t old_mod_time = apnode->a_ino.mod_time;
+	uint64_t old_change_time = apnode->a_ino.change_time;
+	apfs_paddr_t run_paddr = 0;
+	uint64_t i;
 
-	while (uio->uio_resid > 0) {
-		off_t offset = uio->uio_offset;
-		uint32_t off_in_block = offset % amp->am_block_size;
-		uint32_t bytes_to_write = amp->am_block_size - off_in_block;
+	if (end_off > new_size)
+		new_size = end_off;
+
+	error = apfs_tx_alloc_block(&tx, nblocks, &run_paddr);
+	if (error != 0) {
+		APFS_TRACE("vop_write alloc inode=0x%llx error=%d\n",
+		    (unsigned long long)apnode->a_oid, error);
+		apfs_tx_abort(&tx);
+		return error;
+	}
+
+	for (i = 0; i < nblocks; i++) {
+		uint64_t block_logical = first_block + i * bs;
+		uint32_t off_in_block = (i == 0) ? head_off : 0;
+		uint32_t bytes_to_write = bs - off_in_block;
+		apfs_paddr_t old_paddr = 0;
+		struct buf *old_bp;
+
 		if (bytes_to_write > uio->uio_resid)
 			bytes_to_write = uio->uio_resid;
 
-		uint64_t block_logical = (uint64_t)(offset - off_in_block);
-
-		/* Look up existing extent to preserve partial block data if needed */
-		j_extent_key_t ext_key, found_key;
-		j_phys_ext_val_t ext_val, found_val;
-		ext_key.obj_id_and_type = htole64((apnode->a_oid & OBJ_ID_MASK) |
-		    ((uint64_t)APFS_TYPE_EXTENT << OBJ_TYPE_SHIFT));
-		ext_key.logical_addr = htole64(block_logical);
-
-		bool had_existing = false;
-		apfs_paddr_t old_phys_block = 0;
-		if (apfs_btree_search(amp, omap_oid, root_tree_oid,
-		    &ext_key, sizeof(ext_key), &found_val, sizeof(found_val),
-		    &found_key, sizeof(found_key), NULL) == 0) {
-			uint64_t f_len = le64toh(found_val.len_and_flags) & EXTENT_LEN_MASK;
-			uint64_t f_start = le64toh(found_key.logical_addr);
-			if (block_logical >= f_start && block_logical < f_start + f_len) {
-				had_existing = true;
-				old_phys_block = le64toh(found_val.phys_addr) +
-				    (block_logical - f_start) / amp->am_block_size;
-			}
-		}
-
-		error = apfs_tx_alloc_block(&tx, 1, &paddr);
-		if (error != 0) {
-			APFS_TRACE("vop_write alloc inode=0x%llx error=%d\n",
-			    (unsigned long long)apnode->a_oid, error);
-			break;
-		}
-
-		error = apfs_getblk(amp, paddr, &bp);
+		error = apfs_getblk(amp, run_paddr + i, &bp);
 		if (error != 0)
 			break;
 
-		if (off_in_block != 0 || bytes_to_write < amp->am_block_size) {
-			if (had_existing) {
-				struct buf *old_bp;
-				if (apfs_bread(amp, old_phys_block, &old_bp) == 0) {
-					memcpy(bp->b_data, old_bp->b_data, amp->am_block_size);
+		if (off_in_block != 0 || bytes_to_write < bs) {
+			error = apfs_extent_lookup(amp, root_tree_oid,
+			    apnode->a_oid, block_logical, &old_paddr);
+			if (error == 0) {
+				error = apfs_bread(amp, old_paddr, &old_bp);
+				if (error == 0) {
+					memcpy(bp->b_data, old_bp->b_data, bs);
 					brelse(old_bp, 0);
-				} else {
-					memset(bp->b_data, 0, amp->am_block_size);
 				}
-			} else {
-				memset(bp->b_data, 0, amp->am_block_size);
+			} else if (error == ENOENT) {
+				memset(bp->b_data, 0, bs);
+				error = 0;
+			}
+			if (error != 0) {
+				brelse(bp, 0);
+				break;
 			}
 		}
 
-		error = uiomove((uint8_t *)bp->b_data + off_in_block, bytes_to_write, uio);
+		error = uiomove((uint8_t *)bp->b_data + off_in_block,
+		    bytes_to_write, uio);
 		if (error != 0) {
 			brelse(bp, 0);
 			break;
 		}
 
-		error = apfs_bwrite(amp, paddr, bp);
+		error = apfs_bwrite(amp, run_paddr + i, bp);
 		if (error != 0)
 			break;
-
-		if (had_existing && old_phys_block != 0) {
-			error = apfs_free_queue_add(&tx, old_phys_block, 1);
-			if (error != 0)
-				break;
-		}
-
-		/* Insert extent record */
-		ext_val.len_and_flags = htole64(amp->am_block_size & EXTENT_LEN_MASK);
-		ext_val.phys_addr = htole64((uint64_t)paddr);
-
-		error = apfs_btree_insert_record(&tx, omap_oid, &root_tree_oid,
-		    &ext_key, sizeof(ext_key), &ext_val, sizeof(ext_val));
-		if (error != 0)
-			break;
-
-		amp->am_sb.apfs_root_tree_oid = htole64(root_tree_oid);
-
-		/* Update file size */
-		if (offset + bytes_to_write > apnode->a_ino.uncompressed_size) {
-			apnode->a_ino.uncompressed_size = offset + bytes_to_write;
-		}
 	}
+
+	if (error == 0)
+		error = apfs_extent_replace(&tx, apnode->a_oid, first_block,
+		    nblocks * bs, run_paddr);
 
 	if (error != 0) {
 		apfs_tx_abort(&tx);
@@ -693,11 +675,15 @@ apfs_vop_write(void *v)
 	struct timespec ts;
 	nanotime(&ts);
 	uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+	apnode->a_ino.uncompressed_size = new_size;
 	apnode->a_ino.mod_time = now_ns;
 	apnode->a_ino.change_time = now_ns;
 
 	error = apfs_update_inode(&tx, apnode);
 	if (error != 0) {
+		apnode->a_ino.uncompressed_size = old_size;
+		apnode->a_ino.mod_time = old_mod_time;
+		apnode->a_ino.change_time = old_change_time;
 		apfs_tx_abort(&tx);
 		return error;
 	}
@@ -705,6 +691,9 @@ apfs_vop_write(void *v)
 	error = apfs_tx_commit(&tx);
 	if (error != 0) {
 		APFS_TRACE("vop_write tx_commit error=%d\n", error);
+		apnode->a_ino.uncompressed_size = old_size;
+		apnode->a_ino.mod_time = old_mod_time;
+		apnode->a_ino.change_time = old_change_time;
 		return error;
 	}
 
