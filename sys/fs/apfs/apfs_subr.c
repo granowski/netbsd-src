@@ -5338,19 +5338,28 @@ apfs_empty_check_cb(void *arg, const void *k, size_t klen, const void *v, size_t
 	return 0;
 }
 
-int
-apfs_remove_dir(struct apfsmount *amp, oid_t parent_oid, const char *name,
-    oid_t target_oid)
+/*
+ * Unlink name from parent_oid inside an open transaction. The directory
+ * record is always removed. A directory must be empty and its inode is
+ * removed; a file loses one link, and its inode and extents are freed when
+ * the last link goes away. root_tree_oid is updated in place and the caller
+ * stores it in the superblock on success.
+ */
+static int
+apfs_unlink_entry_tx(apfs_tx_t *tx, oid_t *root_tree_oid, oid_t parent_oid,
+    const char *name, oid_t target_oid, bool is_dir)
 {
-	apfs_tx_t tx;
-	oid_t root_tree_oid, omap_oid;
+	struct apfsmount *amp = tx->tx_amp;
+	oid_t omap_oid = le64toh(amp->am_sb.apfs_omap_oid);
 	uint32_t name_len = strlen(name);
 	uint64_t incompat_features = le64toh(amp->am_sb.apfs_incompatible_features);
 	uint32_t name_hash = 0;
+	size_t drec_key_size;
+	j_drec_key_t *drec_key;
+	j_key_t ino_key;
+	uint8_t *ino_buf;
+	size_t ino_len = 0;
 	int error;
-
-	if (amp == NULL)
-		return EINVAL;
 
 	error = apfs_name_hash(name, name_len,
 	    (incompat_features & APFS_INCOMPAT_CASE_INSENSITIVE) != 0,
@@ -5359,28 +5368,22 @@ apfs_remove_dir(struct apfsmount *amp, oid_t parent_oid, const char *name,
 	if (error != 0)
 		return error;
 
-	root_tree_oid = le64toh(amp->am_sb.apfs_root_tree_oid);
-	omap_oid = le64toh(amp->am_sb.apfs_omap_oid);
+	if (is_dir) {
+		struct apfs_empty_check_ctx empty_ctx = { target_oid, false };
+		j_drec_key_t start_key;
 
-	/* Check emptiness */
-	struct apfs_empty_check_ctx empty_ctx = { target_oid, false };
-	j_drec_key_t start_key;
-	memset(&start_key, 0, sizeof(start_key));
-	start_key.obj_id_and_type = htole64((target_oid & OBJ_ID_MASK) |
-	    ((uint64_t)APFS_TYPE_DIR_REC << OBJ_TYPE_SHIFT));
+		memset(&start_key, 0, sizeof(start_key));
+		start_key.obj_id_and_type = htole64((target_oid & OBJ_ID_MASK) |
+		    ((uint64_t)APFS_TYPE_DIR_REC << OBJ_TYPE_SHIFT));
+		apfs_btree_iterate(amp, omap_oid, *root_tree_oid, &start_key,
+		    sizeof(start_key), apfs_empty_check_cb, &empty_ctx);
+		if (empty_ctx.has_entries)
+			return ENOTEMPTY;
+	}
 
-	apfs_btree_iterate(amp, omap_oid, root_tree_oid, &start_key, sizeof(start_key),
-	    apfs_empty_check_cb, &empty_ctx);
-	if (empty_ctx.has_entries)
-		return ENOTEMPTY;
-
-	error = apfs_tx_begin(amp, &tx);
-	if (error != 0)
-		return error;
-
-	/* 1. Remove directory entry in parent */
-	size_t drec_key_size = sizeof(j_drec_key_t) + name_len + 1;
-	j_drec_key_t *drec_key = kmem_zalloc(drec_key_size, KM_SLEEP);
+	/* 1. Remove parent directory entry */
+	drec_key_size = sizeof(j_drec_key_t) + name_len + 1;
+	drec_key = kmem_zalloc(drec_key_size, KM_SLEEP);
 	drec_key->obj_id_and_type = htole64((parent_oid & OBJ_ID_MASK) |
 	    ((uint64_t)APFS_TYPE_DIR_REC << OBJ_TYPE_SHIFT));
 	drec_key->name_len_and_hash = htole32((name_hash << DREC_HASH_SHIFT) |
@@ -5388,30 +5391,82 @@ apfs_remove_dir(struct apfsmount *amp, oid_t parent_oid, const char *name,
 	memcpy(drec_key->name, name, name_len);
 	drec_key->name[name_len] = '\0';
 
-	error = apfs_btree_remove_record(&tx, omap_oid, &root_tree_oid,
+	error = apfs_btree_remove_record(tx, omap_oid, root_tree_oid,
 	    drec_key, drec_key_size);
 	kmem_free(drec_key, drec_key_size);
+	if (error != 0)
+		return error;
+
+	ino_key.obj_id_and_type = htole64((target_oid & OBJ_ID_MASK) |
+	    ((uint64_t)APFS_TYPE_INODE << OBJ_TYPE_SHIFT));
+
+	if (is_dir) {
+		/* 2. Remove directory inode record */
+		error = apfs_btree_remove_record(tx, omap_oid, root_tree_oid,
+		    &ino_key, sizeof(ino_key));
+		if (error != 0 && error != ENOENT)
+			return error;
+
+		uint64_t num_folders = le64toh(amp->am_sb.apfs_num_directories);
+		if (num_folders > 0)
+			amp->am_sb.apfs_num_directories = htole64(num_folders - 1);
+		return 0;
+	}
+
+	/* 2. Drop one link, or free the inode and its extents on the last one */
+	ino_buf = kmem_alloc(amp->am_block_size, KM_SLEEP);
+	error = apfs_btree_search(amp, omap_oid, *root_tree_oid,
+	    &ino_key, sizeof(ino_key), ino_buf, amp->am_block_size, NULL, 0, &ino_len);
+	if (error == 0 && ino_len >= sizeof(j_inode_val_t)) {
+		j_inode_val_t *ino_val = (j_inode_val_t *)ino_buf;
+		uint32_t nlink = le32toh(ino_val->nlink);
+
+		if (nlink <= 1) {
+			error = apfs_btree_remove_record(tx, omap_oid, root_tree_oid,
+			    &ino_key, sizeof(ino_key));
+			if (error == 0)
+				error = apfs_remove_file_extents(tx, target_oid, root_tree_oid);
+			if (error == 0) {
+				uint64_t num_files = le64toh(amp->am_sb.apfs_num_files);
+				if (num_files > 0)
+					amp->am_sb.apfs_num_files = htole64(num_files - 1);
+			}
+		} else {
+			ino_val->nlink = htole32(nlink - 1);
+			error = apfs_btree_insert_record(tx, omap_oid, root_tree_oid,
+			    &ino_key, sizeof(ino_key), ino_val, ino_len);
+		}
+	} else if (error == ENOENT) {
+		error = 0;
+	}
+	kmem_free(ino_buf, amp->am_block_size);
+	return error;
+}
+
+int
+apfs_remove_dir(struct apfsmount *amp, oid_t parent_oid, const char *name,
+    oid_t target_oid)
+{
+	apfs_tx_t tx;
+	oid_t root_tree_oid;
+	int error;
+
+	if (amp == NULL)
+		return EINVAL;
+
+	error = apfs_tx_begin(amp, &tx);
+	if (error != 0)
+		return error;
+
+	root_tree_oid = le64toh(amp->am_sb.apfs_root_tree_oid);
+	error = apfs_unlink_entry_tx(&tx, &root_tree_oid, parent_oid, name,
+	    target_oid, true);
 	if (error != 0) {
 		apfs_tx_abort(&tx);
 		return error;
 	}
 
-	/* 2. Remove directory inode record */
-	j_key_t ino_key;
-	ino_key.obj_id_and_type = htole64((target_oid & OBJ_ID_MASK) |
-	    ((uint64_t)APFS_TYPE_INODE << OBJ_TYPE_SHIFT));
-	error = apfs_btree_remove_record(&tx, omap_oid, &root_tree_oid,
-	    &ino_key, sizeof(ino_key));
-	if (error != 0 && error != ENOENT) {
-		apfs_tx_abort(&tx);
-		return error;
-	}
-
-	uint64_t num_folders = le64toh(amp->am_sb.apfs_num_directories);
-	if (num_folders > 0)
-		amp->am_sb.apfs_num_directories = htole64(num_folders - 1);
 	amp->am_sb.apfs_root_tree_oid = htole64(root_tree_oid);
-
 	return apfs_tx_commit(&tx);
 }
 
@@ -5420,79 +5475,23 @@ apfs_remove_file(struct apfsmount *amp, oid_t parent_oid, const char *name,
     oid_t target_oid)
 {
 	apfs_tx_t tx;
-	oid_t root_tree_oid, omap_oid;
-	uint32_t name_len = strlen(name);
-	uint64_t incompat_features = le64toh(amp->am_sb.apfs_incompatible_features);
-	uint32_t name_hash = 0;
+	oid_t root_tree_oid;
 	int error;
 
 	if (amp == NULL)
 		return EINVAL;
-
-	error = apfs_name_hash(name, name_len,
-	    (incompat_features & APFS_INCOMPAT_CASE_INSENSITIVE) != 0,
-	    (incompat_features & APFS_INCOMPAT_NORMALIZATION_INSENSITIVE) != 0,
-	    &name_hash);
-	if (error != 0)
-		return error;
 
 	error = apfs_tx_begin(amp, &tx);
 	if (error != 0)
 		return error;
 
 	root_tree_oid = le64toh(amp->am_sb.apfs_root_tree_oid);
-	omap_oid = le64toh(amp->am_sb.apfs_omap_oid);
-
-	/* 1. Remove parent directory entry */
-	size_t drec_key_size = sizeof(j_drec_key_t) + name_len + 1;
-	j_drec_key_t *drec_key = kmem_zalloc(drec_key_size, KM_SLEEP);
-	drec_key->obj_id_and_type = htole64((parent_oid & OBJ_ID_MASK) |
-	    ((uint64_t)APFS_TYPE_DIR_REC << OBJ_TYPE_SHIFT));
-	drec_key->name_len_and_hash = htole32((name_hash << DREC_HASH_SHIFT) |
-	    ((name_len + 1) & DREC_NLEN_MASK));
-	memcpy(drec_key->name, name, name_len);
-	drec_key->name[name_len] = '\0';
-
-	error = apfs_btree_remove_record(&tx, omap_oid, &root_tree_oid,
-	    drec_key, drec_key_size);
-	kmem_free(drec_key, drec_key_size);
+	error = apfs_unlink_entry_tx(&tx, &root_tree_oid, parent_oid, name,
+	    target_oid, false);
 	if (error != 0) {
 		apfs_tx_abort(&tx);
 		return error;
 	}
-
-	/* 2. Look up Inode */
-	j_key_t ino_key;
-	ino_key.obj_id_and_type = htole64((target_oid & OBJ_ID_MASK) |
-	    ((uint64_t)APFS_TYPE_INODE << OBJ_TYPE_SHIFT));
-
-	uint8_t *ino_buf = kmem_alloc(amp->am_block_size, KM_SLEEP);
-	size_t ino_len = 0;
-	error = apfs_btree_search(amp, omap_oid, root_tree_oid,
-	    &ino_key, sizeof(ino_key), ino_buf, amp->am_block_size, NULL, 0, &ino_len);
-	if (error == 0 && ino_len >= sizeof(j_inode_val_t)) {
-		j_inode_val_t *ino_val = (j_inode_val_t *)ino_buf;
-		uint32_t nlink = le32toh(ino_val->nlink);
-		if (nlink <= 1) {
-			error = apfs_btree_remove_record(&tx, omap_oid, &root_tree_oid,
-			    &ino_key, sizeof(ino_key));
-			if (error == 0)
-				error = apfs_remove_file_extents(&tx, target_oid, &root_tree_oid);
-			if (error != 0) {
-				kmem_free(ino_buf, amp->am_block_size);
-				apfs_tx_abort(&tx);
-				return error;
-			}
-			uint64_t num_files = le64toh(amp->am_sb.apfs_num_files);
-			if (num_files > 0)
-				amp->am_sb.apfs_num_files = htole64(num_files - 1);
-		} else {
-			ino_val->nlink = htole32(nlink - 1);
-			apfs_btree_insert_record(&tx, omap_oid, &root_tree_oid,
-			    &ino_key, sizeof(ino_key), ino_val, ino_len);
-		}
-	}
-	kmem_free(ino_buf, amp->am_block_size);
 
 	amp->am_sb.apfs_root_tree_oid = htole64(root_tree_oid);
 	return apfs_tx_commit(&tx);
@@ -5689,6 +5688,7 @@ apfs_rename_file(struct apfsmount *amp, oid_t from_parent_oid, const char *from_
 	bool ci = (incompat_features & APFS_INCOMPAT_CASE_INSENSITIVE) != 0;
 	bool ni = (incompat_features & APFS_INCOMPAT_NORMALIZATION_INSENSITIVE) != 0;
 	uint32_t from_hash = 0, to_hash = 0;
+	uint64_t old_parent, old_change_time;
 	struct timespec ts;
 	uint64_t now_ns;
 	int error;
@@ -5704,21 +5704,22 @@ apfs_rename_file(struct apfsmount *amp, oid_t from_parent_oid, const char *from_
 	nanotime(&ts);
 	now_ns = (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
 
-	/* If destination exists, remove it first */
-	if (tnode != NULL) {
-		if (tnode->a_vnode && tnode->a_vnode->v_type == VDIR) {
-			error = apfs_remove_dir(amp, to_parent_oid, to_name, tnode->a_oid);
-		} else {
-			error = apfs_remove_file(amp, to_parent_oid, to_name, tnode->a_oid);
-		}
-		if (error != 0) return error;
-	}
-
 	error = apfs_tx_begin(amp, &tx);
 	if (error != 0) return error;
 
 	root_tree_oid = le64toh(amp->am_sb.apfs_root_tree_oid);
 	omap_oid = le64toh(amp->am_sb.apfs_omap_oid);
+
+	/* An existing destination is unlinked in this same transaction */
+	if (tnode != NULL) {
+		error = apfs_unlink_entry_tx(&tx, &root_tree_oid, to_parent_oid,
+		    to_name, tnode->a_oid,
+		    tnode->a_vnode && tnode->a_vnode->v_type == VDIR);
+		if (error != 0) {
+			apfs_tx_abort(&tx);
+			return error;
+		}
+	}
 
 	/* 1. Remove source DREC */
 	size_t from_drec_key_size = sizeof(j_drec_key_t) + from_len + 1;
@@ -5765,16 +5766,25 @@ apfs_rename_file(struct apfsmount *amp, oid_t from_parent_oid, const char *from_
 	}
 
 	/* 3. If parent changed, update inode parent_id */
+	old_parent = fnode->a_ino.parent_id;
+	old_change_time = fnode->a_ino.change_time;
 	if (from_parent_oid != to_parent_oid) {
 		fnode->a_ino.parent_id = to_parent_oid;
 		fnode->a_ino.change_time = now_ns;
 		error = apfs_update_inode(&tx, fnode);
 		if (error != 0) {
+			fnode->a_ino.parent_id = old_parent;
+			fnode->a_ino.change_time = old_change_time;
 			apfs_tx_abort(&tx);
 			return error;
 		}
 	}
 
 	amp->am_sb.apfs_root_tree_oid = htole64(root_tree_oid);
-	return apfs_tx_commit(&tx);
+	error = apfs_tx_commit(&tx);
+	if (error != 0 && from_parent_oid != to_parent_oid) {
+		fnode->a_ino.parent_id = old_parent;
+		fnode->a_ino.change_time = old_change_time;
+	}
+	return error;
 }
