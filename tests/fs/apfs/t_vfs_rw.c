@@ -3,6 +3,7 @@
 #include <sys/types.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 
 #include <atf-c.h>
 #include <dirent.h>
@@ -761,6 +762,193 @@ ATF_TC_BODY(apfs_partial_block_write_remount, tc)
 	FSTEST_DESTRUCTOR(tc, apfs, args);
 }
 
+#define APFS_NS_DIR2		"/mnt/testdir2"
+#define APFS_NS_MOVED		"/mnt/testdir2/moved.txt"
+#define APFS_NS_FINAL		"/mnt/testdir2/final.txt"
+
+ATF_TC(apfs_rename_across_dirs_remount);
+ATF_TC_HEAD(apfs_rename_across_dirs_remount, tc)
+{
+	atf_tc_set_md_var(tc, "descr",
+	    "Verify rename across and within directories persists after remount");
+}
+ATF_TC_BODY(apfs_rename_across_dirs_remount, tc)
+{
+	void *args;
+	struct stat sb;
+	char rbuf[16];
+	ssize_t n;
+	int fd, res;
+
+	FSTEST_CONSTRUCTOR(tc, apfs, args);
+
+	res = rump_sys_mkdir(TEST_DIR, 0755);
+	ATF_REQUIRE_EQ(res, 0);
+	res = rump_sys_mkdir(APFS_NS_DIR2, 0755);
+	ATF_REQUIRE_EQ(res, 0);
+
+	fd = rump_sys_open(TEST_DIR_FILE, O_CREAT | O_WRONLY, 0644);
+	ATF_REQUIRE(fd != -1);
+	n = rump_sys_write(fd, "CROSS", 5);
+	ATF_REQUIRE_EQ(n, 5);
+	rump_sys_close(fd);
+
+	/* Move across directories, then rename within the destination */
+	res = rump_sys_rename(TEST_DIR_FILE, APFS_NS_MOVED);
+	ATF_REQUIRE_EQ(res, 0);
+	res = rump_sys_rename(APFS_NS_MOVED, APFS_NS_FINAL);
+	ATF_REQUIRE_EQ(res, 0);
+
+	res = apfs_fstest_unmount(tc, FSTEST_MNTNAME, 0);
+	ATF_REQUIRE_EQ(res, 0);
+	res = apfs_fstest_mount(tc, args, FSTEST_MNTNAME, 0);
+	ATF_REQUIRE_EQ(res, 0);
+
+	/* Only the final name exists after remount */
+	res = rump_sys_stat(TEST_DIR_FILE, &sb);
+	ATF_REQUIRE_EQ(res, -1);
+	ATF_REQUIRE_EQ(errno, ENOENT);
+	res = rump_sys_stat(APFS_NS_MOVED, &sb);
+	ATF_REQUIRE_EQ(res, -1);
+	ATF_REQUIRE_EQ(errno, ENOENT);
+
+	fd = rump_sys_open(APFS_NS_FINAL, O_RDONLY, 0);
+	ATF_REQUIRE(fd != -1);
+	res = rump_sys_fstat(fd, &sb);
+	ATF_REQUIRE_EQ(res, 0);
+	ATF_REQUIRE_EQ(sb.st_size, 5);
+	n = rump_sys_read(fd, rbuf, sizeof(rbuf));
+	ATF_REQUIRE_EQ(n, 5);
+	ATF_REQUIRE_EQ(memcmp(rbuf, "CROSS", 5), 0);
+	rump_sys_close(fd);
+
+	/* Source directory must be empty: rmdir fails if a stale entry remains */
+	res = rump_sys_rmdir(TEST_DIR);
+	ATF_REQUIRE_EQ(res, 0);
+
+	res = rump_sys_unlink(APFS_NS_FINAL);
+	ATF_REQUIRE_EQ(res, 0);
+	res = rump_sys_rmdir(APFS_NS_DIR2);
+	ATF_REQUIRE_EQ(res, 0);
+
+	FSTEST_DESTRUCTOR(tc, apfs, args);
+}
+
+#define APFS_ATTR_FILE		"/mnt/attr-target"
+#define APFS_ATTR_SIZE		8192
+#define APFS_ATTR_TRUNC		5000
+#define APFS_ATTR_ATIME		1600000000
+#define APFS_ATTR_MTIME		1600000100
+
+ATF_TC(apfs_setattr_persists_remount);
+ATF_TC_HEAD(apfs_setattr_persists_remount, tc)
+{
+	atf_tc_set_md_var(tc, "descr",
+	    "Verify truncate, chmod, chown, and utimes persist after remount");
+}
+ATF_TC_BODY(apfs_setattr_persists_remount, tc)
+{
+	void *args;
+	struct stat sb;
+	struct timeval tv[2];
+	static char wbuf[APFS_ATTR_SIZE];
+	static char rbuf[APFS_ATTR_SIZE];
+	ssize_t n;
+	int fd, res;
+
+	FSTEST_CONSTRUCTOR(tc, apfs, args);
+
+	memset(wbuf, 'S', sizeof(wbuf));
+	fd = rump_sys_open(APFS_ATTR_FILE, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+	ATF_REQUIRE_MSG(fd != -1, "create failed: %d", errno);
+	n = rump_sys_write(fd, wbuf, sizeof(wbuf));
+	ATF_REQUIRE_EQ(n, (ssize_t)sizeof(wbuf));
+	rump_sys_close(fd);
+
+	/* Truncate first so the explicit utimes below is the final mtime */
+	fd = rump_sys_open(APFS_ATTR_FILE, O_WRONLY, 0);
+	ATF_REQUIRE(fd != -1);
+	res = rump_sys_ftruncate(fd, APFS_ATTR_TRUNC);
+	ATF_REQUIRE_EQ(res, 0);
+	rump_sys_close(fd);
+
+	res = rump_sys_chmod(APFS_ATTR_FILE, 0640);
+	ATF_REQUIRE_EQ(res, 0);
+	res = rump_sys_chown(APFS_ATTR_FILE, 1234, 5678);
+	ATF_REQUIRE_EQ(res, 0);
+
+	memset(tv, 0, sizeof(tv));
+	tv[0].tv_sec = APFS_ATTR_ATIME;
+	tv[1].tv_sec = APFS_ATTR_MTIME;
+	res = rump_sys_utimes(APFS_ATTR_FILE, tv);
+	ATF_REQUIRE_EQ(res, 0);
+
+	res = apfs_fstest_unmount(tc, FSTEST_MNTNAME, 0);
+	ATF_REQUIRE_EQ(res, 0);
+	res = apfs_fstest_mount(tc, args, FSTEST_MNTNAME, 0);
+	ATF_REQUIRE_EQ(res, 0);
+
+	res = rump_sys_stat(APFS_ATTR_FILE, &sb);
+	ATF_REQUIRE_EQ(res, 0);
+	ATF_REQUIRE_EQ(sb.st_size, (off_t)APFS_ATTR_TRUNC);
+	ATF_REQUIRE_EQ(sb.st_mode & 07777, 0640);
+	ATF_REQUIRE_EQ(sb.st_uid, 1234);
+	ATF_REQUIRE_EQ(sb.st_gid, 5678);
+	ATF_REQUIRE_EQ(sb.st_atime, (time_t)APFS_ATTR_ATIME);
+	ATF_REQUIRE_EQ(sb.st_mtime, (time_t)APFS_ATTR_MTIME);
+
+	fd = rump_sys_open(APFS_ATTR_FILE, O_RDONLY, 0);
+	ATF_REQUIRE(fd != -1);
+	n = rump_sys_read(fd, rbuf, sizeof(rbuf));
+	ATF_REQUIRE_EQ(n, (ssize_t)APFS_ATTR_TRUNC);
+	ATF_REQUIRE_EQ(memcmp(rbuf, wbuf, APFS_ATTR_TRUNC), 0);
+	rump_sys_close(fd);
+
+	res = rump_sys_unlink(APFS_ATTR_FILE);
+	ATF_REQUIRE_EQ(res, 0);
+
+	FSTEST_DESTRUCTOR(tc, apfs, args);
+}
+
+ATF_TC(apfs_symlink_persists_remount);
+ATF_TC_HEAD(apfs_symlink_persists_remount, tc)
+{
+	atf_tc_set_md_var(tc, "descr",
+	    "Verify a symlink and its target survive remount");
+}
+ATF_TC_BODY(apfs_symlink_persists_remount, tc)
+{
+	void *args;
+	struct stat sb;
+	char target[256];
+	ssize_t n;
+	int res;
+
+	FSTEST_CONSTRUCTOR(tc, apfs, args);
+
+	res = rump_sys_symlink("target_destination_file", TEST_SYMLINK);
+	ATF_REQUIRE_EQ(res, 0);
+
+	res = apfs_fstest_unmount(tc, FSTEST_MNTNAME, 0);
+	ATF_REQUIRE_EQ(res, 0);
+	res = apfs_fstest_mount(tc, args, FSTEST_MNTNAME, 0);
+	ATF_REQUIRE_EQ(res, 0);
+
+	res = rump_sys_lstat(TEST_SYMLINK, &sb);
+	ATF_REQUIRE_EQ(res, 0);
+	ATF_REQUIRE(S_ISLNK(sb.st_mode));
+
+	memset(target, 0, sizeof(target));
+	n = rump_sys_readlink(TEST_SYMLINK, target, sizeof(target) - 1);
+	ATF_REQUIRE_EQ(n, (ssize_t)strlen("target_destination_file"));
+	ATF_REQUIRE_STREQ(target, "target_destination_file");
+
+	res = rump_sys_unlink(TEST_SYMLINK);
+	ATF_REQUIRE_EQ(res, 0);
+
+	FSTEST_DESTRUCTOR(tc, apfs, args);
+}
+
 ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, apfs_open_write_read);
@@ -775,6 +963,9 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, apfs_read_only_rejection);
 	ATF_TP_ADD_TC(tp, apfs_overwrite_frees_old_run);
 	ATF_TP_ADD_TC(tp, apfs_partial_block_write_remount);
+	ATF_TP_ADD_TC(tp, apfs_rename_across_dirs_remount);
+	ATF_TP_ADD_TC(tp, apfs_setattr_persists_remount);
+	ATF_TP_ADD_TC(tp, apfs_symlink_persists_remount);
 
 	return atf_no_error();
 }

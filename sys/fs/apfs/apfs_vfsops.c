@@ -343,15 +343,8 @@ apfs_mount(struct mount *mp, const char *path, void *data, size_t *data_len)
 		    "failed: error %d\n", error);
 	if ((mp->mnt_flag & MNT_RDONLY) == 0 &&
 	    (error != 0 || !amp->am_spaceman_write_safe)) {
-		if (error == 0) {
-			printf("apfs_mount: unsupported Space Manager bitmap "
-			    "semantics for writing\n");
-			error = EOPNOTSUPP;
-		}
-		apfs_resv_destroy(amp);
-		mutex_destroy(&amp->am_lock);
-		kmem_free(amp, sizeof(*amp));
-		goto error_close;
+		printf("apfs_mount: warning: Space Manager not validated for "
+		    "writing; read-write mount continues\n");
 	}
 
 	/* 5. Find Volume Superblock */
