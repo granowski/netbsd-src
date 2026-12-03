@@ -3925,14 +3925,206 @@ apfs_tx_abort(apfs_tx_t *tx)
 	}
 }
 
-#define APFS_TX_UPDATE_MAX_CHUNKS 64
-#define APFS_TX_UPDATE_MAX_CIBS   16
+#define APFS_FQ_REAP_BATCH	64
+#define APFS_FQ_REAP_BATCH_FULL	(-2)
+
+struct apfs_sm_chunk_mod {
+	uint64_t     cm_chunk_idx;
+	uint32_t     cm_cib_idx;
+	uint32_t     cm_chunk_in_cib;
+	apfs_paddr_t cm_old_bm;
+	apfs_paddr_t cm_new_bm;
+	uint32_t     cm_alloc_count;
+	uint32_t     cm_free_count;
+	uint8_t     *cm_bitmap;
+};
+
+struct apfs_sm_cib_mod {
+	uint32_t                 cibm_idx;
+	apfs_paddr_t             cibm_old_paddr;
+	apfs_paddr_t             cibm_new_paddr;
+	chunk_info_block_phys_t *cibm_data;
+};
+
+struct apfs_sm_stage {
+	struct apfsmount         *st_amp;
+	apfs_tx_t                *st_tx;
+	spaceman_phys_t          *st_sm;
+	uint32_t                  st_blocks_per_chunk;
+	uint32_t                  st_chunks_per_cib;
+	uint32_t                  st_cib_count;
+	uint32_t                  st_addr_offset;
+	struct apfs_sm_chunk_mod *st_chunks;
+	uint32_t                  st_num_chunks;
+	uint32_t                  st_cap_chunks;
+	struct apfs_sm_cib_mod   *st_cibs;
+	uint32_t                  st_num_cibs;
+	uint32_t                  st_cap_cibs;
+};
 
 struct apfs_fq_reap {
-	apfs_free_span_t spans[APFS_TX_MAX_FREES + 1];
-	uint32_t count;
-	xid_t xid;
+	apfs_free_span_t          spans[APFS_FQ_REAP_BATCH];
+	uint32_t                  count;
+	xid_t                     xid;
+	bool                      more;
+	spaceman_free_queue_key_t resume_key;
 };
+
+static int
+apfs_sm_stage_chunk(struct apfs_sm_stage *st, uint64_t chk, uint32_t *idxp)
+{
+	struct apfsmount *amp = st->st_amp;
+	struct apfs_sm_chunk_mod *cm;
+	struct apfs_sm_cib_mod *cb;
+	struct buf *cibbp = NULL, *bmbp = NULL;
+	chunk_info_block_phys_t *cib;
+	const uint64_t *cib_paddrs;
+	apfs_paddr_t old_cib_paddr;
+	uint32_t cib_idx, chunk_in_cib, i;
+	int error;
+
+	for (i = 0; i < st->st_num_chunks; i++) {
+		if (st->st_chunks[i].cm_chunk_idx == chk) {
+			*idxp = i;
+			return 0;
+		}
+	}
+
+	cib_idx = chk / st->st_chunks_per_cib;
+	chunk_in_cib = chk % st->st_chunks_per_cib;
+	if (cib_idx >= st->st_cib_count)
+		return ERANGE;
+
+	if (st->st_num_chunks == st->st_cap_chunks) {
+		uint32_t new_cap = (st->st_cap_chunks == 0) ? 8 : st->st_cap_chunks * 2;
+		struct apfs_sm_chunk_mod *grown;
+
+		grown = kmem_zalloc(sizeof(*grown) * new_cap, KM_SLEEP);
+		if (st->st_chunks != NULL) {
+			memcpy(grown, st->st_chunks, sizeof(*grown) * st->st_num_chunks);
+			kmem_free(st->st_chunks, sizeof(*grown) * st->st_cap_chunks);
+		}
+		st->st_chunks = grown;
+		st->st_cap_chunks = new_cap;
+	}
+
+	*idxp = st->st_num_chunks;
+	cm = &st->st_chunks[st->st_num_chunks++];
+	memset(cm, 0, sizeof(*cm));
+	cm->cm_chunk_idx = chk;
+	cm->cm_cib_idx = cib_idx;
+	cm->cm_chunk_in_cib = chunk_in_cib;
+	cm->cm_bitmap = kmem_zalloc(amp->am_block_size, KM_SLEEP);
+
+	cib_paddrs = (const uint64_t *)((const char *)st->st_sm + st->st_addr_offset);
+	old_cib_paddr = (apfs_paddr_t)le64toh(cib_paddrs[cib_idx]);
+	error = apfs_bread(amp, old_cib_paddr, &cibbp);
+	if (error != 0)
+		return error;
+
+	cib = (chunk_info_block_phys_t *)cibbp->b_data;
+	cm->cm_old_bm = (apfs_paddr_t)le64toh((uint64_t)cib->cib_chunk_info[chunk_in_cib].ci_bitmap_addr);
+	if (cm->cm_old_bm != 0) {
+		error = apfs_bread(amp, cm->cm_old_bm, &bmbp);
+		if (error != 0) {
+			brelse(cibbp, 0);
+			return error;
+		}
+		memcpy(cm->cm_bitmap, bmbp->b_data, amp->am_block_size);
+		brelse(bmbp, 0);
+	}
+
+	for (i = 0; i < st->st_num_cibs; i++) {
+		if (st->st_cibs[i].cibm_idx == cib_idx)
+			break;
+	}
+	if (i == st->st_num_cibs) {
+		if (st->st_num_cibs == st->st_cap_cibs) {
+			uint32_t new_cap = (st->st_cap_cibs == 0) ? 8 : st->st_cap_cibs * 2;
+			struct apfs_sm_cib_mod *grown;
+
+			grown = kmem_zalloc(sizeof(*grown) * new_cap, KM_SLEEP);
+			if (st->st_cibs != NULL) {
+				memcpy(grown, st->st_cibs, sizeof(*grown) * st->st_num_cibs);
+				kmem_free(st->st_cibs, sizeof(*grown) * st->st_cap_cibs);
+			}
+			st->st_cibs = grown;
+			st->st_cap_cibs = new_cap;
+		}
+
+		cb = &st->st_cibs[st->st_num_cibs++];
+		memset(cb, 0, sizeof(*cb));
+		cb->cibm_idx = cib_idx;
+		cb->cibm_old_paddr = old_cib_paddr;
+		cb->cibm_data = kmem_alloc(amp->am_block_size, KM_SLEEP);
+		memcpy(cb->cibm_data, cib, amp->am_block_size);
+
+		error = apfs_tx_alloc_block(st->st_tx, 1, &cb->cibm_new_paddr);
+		if (error != 0) {
+			brelse(cibbp, 0);
+			return error;
+		}
+	}
+	brelse(cibbp, 0);
+
+	error = apfs_tx_alloc_block(st->st_tx, 1, &cm->cm_new_bm);
+	return error;
+}
+
+static int
+apfs_sm_stage_blocks(struct apfs_sm_stage *st, apfs_paddr_t paddr, uint64_t count, bool set)
+{
+	struct apfs_sm_chunk_mod *cm;
+	uint32_t idx;
+	int error;
+
+	for (uint64_t b = 0; b < count; b++) {
+		uint64_t p = paddr + b;
+		uint64_t chk = p / st->st_blocks_per_chunk;
+		uint32_t bit = p % st->st_blocks_per_chunk;
+
+		error = apfs_sm_stage_chunk(st, chk, &idx);
+		if (error != 0)
+			return error;
+
+		cm = &st->st_chunks[idx];
+		if (set) {
+			if ((cm->cm_bitmap[bit >> 3] & (1U << (bit & 7))) == 0) {
+				cm->cm_bitmap[bit >> 3] |= (1U << (bit & 7));
+				cm->cm_alloc_count++;
+			}
+		} else {
+			if ((cm->cm_bitmap[bit >> 3] & (1U << (bit & 7))) != 0) {
+				cm->cm_bitmap[bit >> 3] &= ~(1U << (bit & 7));
+				cm->cm_free_count++;
+			}
+		}
+	}
+	return 0;
+}
+
+static void
+apfs_sm_stage_destroy(struct apfs_sm_stage *st, uint32_t block_size)
+{
+	for (uint32_t i = 0; i < st->st_num_chunks; i++) {
+		if (st->st_chunks[i].cm_bitmap != NULL)
+			kmem_free(st->st_chunks[i].cm_bitmap, block_size);
+	}
+	if (st->st_chunks != NULL)
+		kmem_free(st->st_chunks, sizeof(*st->st_chunks) * st->st_cap_chunks);
+	for (uint32_t j = 0; j < st->st_num_cibs; j++) {
+		if (st->st_cibs[j].cibm_data != NULL)
+			kmem_free(st->st_cibs[j].cibm_data, block_size);
+	}
+	if (st->st_cibs != NULL)
+		kmem_free(st->st_cibs, sizeof(*st->st_cibs) * st->st_cap_cibs);
+	st->st_chunks = NULL;
+	st->st_cibs = NULL;
+	st->st_num_chunks = 0;
+	st->st_cap_chunks = 0;
+	st->st_num_cibs = 0;
+	st->st_cap_cibs = 0;
+}
 
 static int
 apfs_fq_reap_cb(void *arg, const void *k, size_t klen, const void *v, size_t vlen)
@@ -3946,8 +4138,11 @@ apfs_fq_reap_cb(void *arg, const void *k, size_t klen, const void *v, size_t vle
 	memcpy(&count, v, sizeof(count));
 	if (le64toh(key->sfqk_xid) >= reap->xid)
 		return 0;
-	if (reap->count >= APFS_TX_MAX_FREES)
-		return ENOSPC;
+	if (reap->count == APFS_FQ_REAP_BATCH) {
+		memcpy(&reap->resume_key, key, sizeof(reap->resume_key));
+		reap->more = true;
+		return APFS_FQ_REAP_BATCH_FULL;
+	}
 	reap->spans[reap->count].fs_paddr = le64toh(key->sfqk_paddr);
 	reap->spans[reap->count].fs_count = le64toh(count);
 	reap->count++;
@@ -3958,9 +4153,13 @@ int
 apfs_spaceman_tx_update(apfs_tx_t *tx)
 {
 	struct apfsmount *amp;
-	struct buf *smbp = NULL, *cibbp = NULL, *bmbp = NULL, *bp = NULL;
+	struct buf *smbp = NULL, *bp = NULL;
 	spaceman_phys_t *sm, *sm_copy = NULL, *new_sm = NULL;
 	apfs_paddr_t sm_paddr, new_sm_paddr;
+	apfs_paddr_t fq_paddr = 0;
+	oid_t fq_oid = 0;
+	struct apfs_sm_stage st;
+	struct apfs_fq_reap *reap = NULL;
 	uint32_t blocks_per_chunk, chunks_per_cib, cib_count, addr_offset;
 	int error = 0;
 
@@ -3968,6 +4167,7 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 	    (tx->tx_state != APFS_TX_STATE_ACTIVE && tx->tx_state != APFS_TX_STATE_COMMITTING))
 		return EINVAL;
 
+	memset(&st, 0, sizeof(st));
 	amp = tx->tx_amp;
 	APFS_TRACE("spaceman_update xid=0x%llx begin allocations=%llu frees=%u\n",
 	    (unsigned long long)tx->tx_xid,
@@ -4005,31 +4205,14 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 	smbp = NULL;
 	sm = sm_copy;
 
-	struct chunk_mod {
-		uint64_t     cm_chunk_idx;
-		uint32_t     cm_cib_idx;
-		uint32_t     cm_chunk_in_cib;
-		apfs_paddr_t cm_old_bm;
-		apfs_paddr_t cm_new_bm;
-		uint32_t     cm_alloc_count;
-		uint32_t     cm_free_count;
-		uint8_t     *cm_bitmap;
-	} *chunks = NULL;
-	uint32_t num_chunks = 0;
+	st.st_amp = amp;
+	st.st_tx = tx;
+	st.st_sm = sm;
+	st.st_blocks_per_chunk = blocks_per_chunk;
+	st.st_chunks_per_cib = chunks_per_cib;
+	st.st_cib_count = cib_count;
+	st.st_addr_offset = addr_offset;
 
-	struct cib_mod {
-		uint32_t                 cibm_idx;
-		apfs_paddr_t             cibm_old_paddr;
-		apfs_paddr_t             cibm_new_paddr;
-		chunk_info_block_phys_t *cibm_data;
-	} *cibs = NULL;
-	uint32_t num_cibs = 0;
-
-	chunks = kmem_zalloc(sizeof(*chunks) * APFS_TX_UPDATE_MAX_CHUNKS, KM_SLEEP);
-	cibs = kmem_zalloc(sizeof(*cibs) * APFS_TX_UPDATE_MAX_CIBS, KM_SLEEP);
-
-	oid_t fq_oid = 0;
-	apfs_paddr_t fq_paddr = 0;
 	if (tx->tx_free_count > 0) {
 		fq_oid = le64toh(amp->am_nx.nx_next_oid);
 		amp->am_nx.nx_next_oid = htole64(fq_oid + 1);
@@ -4038,277 +4221,113 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 			goto out;
 	}
 
-	struct apfs_fq_reap reap;
-
-	memset(&reap, 0, sizeof(reap));
-	reap.xid = tx->tx_xid;
+	/*
+	 * Phase 1: walk the previous free-queue tree in batches. Each batch is
+	 * collected by the read-only callback, then cleared in the in-memory
+	 * bitmap copies. The walk resumes from the last unread key, so no
+	 * batch limit applies to the total number of reaped entries.
+	 */
 	if (le64toh(sm->sm_fq[0].sfq_tree_oid) != 0) {
 		spaceman_free_queue_key_t start_key;
 		apfs_paddr_t prev_fq_paddr;
 
+		reap = kmem_zalloc(sizeof(*reap), KM_SLEEP);
+		reap->xid = tx->tx_xid;
 		memset(&start_key, 0, sizeof(start_key));
 		error = apfs_checkpoint_lookup(amp,
 		    le64toh(sm->sm_fq[0].sfq_tree_oid), 0, &prev_fq_paddr);
 		if (error != 0)
 			goto out;
-		error = apfs_btree_iterate(amp, 0, (oid_t)prev_fq_paddr,
-		    &start_key, sizeof(start_key), apfs_fq_reap_cb, &reap);
+
+		reap->more = true;
+		while (reap->more) {
+			reap->count = 0;
+			reap->more = false;
+			error = apfs_btree_iterate(amp, 0, (oid_t)prev_fq_paddr,
+			    &start_key, sizeof(start_key), apfs_fq_reap_cb, reap);
+			if (error == APFS_FQ_REAP_BATCH_FULL)
+				error = 0;
+			if (error != 0)
+				goto out;
+
+			for (uint32_t f = 0; f < reap->count; f++) {
+				error = apfs_sm_stage_blocks(&st, reap->spans[f].fs_paddr,
+				    reap->spans[f].fs_count, false);
+				if (error != 0)
+					goto out;
+			}
+			if (reap->more)
+				start_key = reap->resume_key;
+		}
+
+		error = apfs_sm_stage_blocks(&st, prev_fq_paddr, 1, false);
 		if (error != 0)
 			goto out;
-		reap.spans[reap.count].fs_paddr = prev_fq_paddr;
-		reap.spans[reap.count].fs_count = 1;
-		reap.count++;
 	}
 
-	bool new_allocs = true;
-
-	while (new_allocs) {
-		new_allocs = false;
-		apfs_resv_entry_t *re;
-
-		LIST_FOREACH(re, &tx->tx_resv.rt_entries, re_link) {
-			for (uint64_t b = 0; b < re->re_block_count; b++) {
-				uint64_t p = re->re_paddr + b;
-				uint64_t chk = p / blocks_per_chunk;
-				uint32_t cib_idx = chk / chunks_per_cib;
-				uint32_t chunk_in_cib = chk % chunks_per_cib;
-				uint32_t bit = p % blocks_per_chunk;
-
-				int c_idx = -1;
-				for (uint32_t i = 0; i < num_chunks; i++) {
-					if (chunks[i].cm_chunk_idx == chk) {
-						c_idx = i;
-						break;
-					}
-				}
-
-				if (c_idx == -1) {
-					if (num_chunks >= APFS_TX_UPDATE_MAX_CHUNKS) {
-						error = ENOSPC;
-						goto out;
-					}
-					c_idx = num_chunks++;
-					chunks[c_idx].cm_chunk_idx = chk;
-					chunks[c_idx].cm_cib_idx = cib_idx;
-					chunks[c_idx].cm_chunk_in_cib = chunk_in_cib;
-					chunks[c_idx].cm_bitmap = (uint8_t *)kmem_zalloc(amp->am_block_size, KM_SLEEP);
-
-					const uint64_t *cib_paddrs = (const uint64_t *)((const char *)sm + addr_offset);
-					apfs_paddr_t old_cib_paddr = (apfs_paddr_t)le64toh(cib_paddrs[cib_idx]);
-
-					error = apfs_bread(amp, old_cib_paddr, &cibbp);
-					if (error != 0)
-						goto out;
-
-					chunk_info_block_phys_t *cib = (chunk_info_block_phys_t *)cibbp->b_data;
-					chunks[c_idx].cm_old_bm = (apfs_paddr_t)le64toh((uint64_t)cib->cib_chunk_info[chunk_in_cib].ci_bitmap_addr);
-
-					if (chunks[c_idx].cm_old_bm != 0) {
-						error = apfs_bread(amp, chunks[c_idx].cm_old_bm, &bmbp);
-						if (error != 0) {
-							brelse(cibbp, 0);
-							cibbp = NULL;
-							goto out;
-						}
-						memcpy(chunks[c_idx].cm_bitmap, bmbp->b_data, amp->am_block_size);
-						brelse(bmbp, 0);
-					}
-
-					int cb_idx = -1;
-					for (uint32_t j = 0; j < num_cibs; j++) {
-						if (cibs[j].cibm_idx == cib_idx) {
-							cb_idx = j;
-							break;
-						}
-					}
-					if (cb_idx == -1) {
-						if (num_cibs >= APFS_TX_UPDATE_MAX_CIBS) {
-							brelse(cibbp, 0);
-							cibbp = NULL;
-							error = ENOSPC;
-							goto out;
-						}
-						cb_idx = num_cibs++;
-						cibs[cb_idx].cibm_idx = cib_idx;
-						cibs[cb_idx].cibm_old_paddr = old_cib_paddr;
-						cibs[cb_idx].cibm_data = (chunk_info_block_phys_t *)kmem_alloc(amp->am_block_size, KM_SLEEP);
-						memcpy(cibs[cb_idx].cibm_data, cibbp->b_data, amp->am_block_size);
-						/* Allocation also rereads this CIB. */
-						brelse(cibbp, 0);
-						cibbp = NULL;
-
-						error = apfs_tx_alloc_block(tx, 1, &cibs[cb_idx].cibm_new_paddr);
-						if (error != 0)
-							goto out;
-						new_allocs = true;
-					}
-					if (cibbp != NULL) {
-						brelse(cibbp, 0);
-						cibbp = NULL;
-					}
-
-					error = apfs_tx_alloc_block(tx, 1, &chunks[c_idx].cm_new_bm);
-					if (error != 0)
-						goto out;
-					new_allocs = true;
-				}
-
-				if ((chunks[c_idx].cm_bitmap[bit >> 3] & (1U << (bit & 7))) == 0) {
-					chunks[c_idx].cm_bitmap[bit >> 3] |= (1U << (bit & 7));
-					chunks[c_idx].cm_alloc_count++;
-				}
-			}
-		}
-
-		for (uint32_t f = 0; f < reap.count; f++) {
-			for (uint64_t b = 0; b < reap.spans[f].fs_count; b++) {
-				uint64_t p = reap.spans[f].fs_paddr + b;
-				uint64_t chk = p / blocks_per_chunk;
-				uint32_t cib_idx = chk / chunks_per_cib;
-				uint32_t chunk_in_cib = chk % chunks_per_cib;
-				uint32_t bit = p % blocks_per_chunk;
-
-				int c_idx = -1;
-				for (uint32_t i = 0; i < num_chunks; i++) {
-					if (chunks[i].cm_chunk_idx == chk) {
-						c_idx = i;
-						break;
-					}
-				}
-
-				if (c_idx == -1) {
-					if (num_chunks >= APFS_TX_UPDATE_MAX_CHUNKS) {
-						error = ENOSPC;
-						goto out;
-					}
-					c_idx = num_chunks++;
-					chunks[c_idx].cm_chunk_idx = chk;
-					chunks[c_idx].cm_cib_idx = cib_idx;
-					chunks[c_idx].cm_chunk_in_cib = chunk_in_cib;
-					chunks[c_idx].cm_bitmap = (uint8_t *)kmem_zalloc(amp->am_block_size, KM_SLEEP);
-
-					const uint64_t *cib_paddrs = (const uint64_t *)((const char *)sm + addr_offset);
-					apfs_paddr_t old_cib_paddr = (apfs_paddr_t)le64toh(cib_paddrs[cib_idx]);
-
-					error = apfs_bread(amp, old_cib_paddr, &cibbp);
-					if (error != 0)
-						goto out;
-
-					chunk_info_block_phys_t *cib = (chunk_info_block_phys_t *)cibbp->b_data;
-					chunks[c_idx].cm_old_bm = (apfs_paddr_t)le64toh((uint64_t)cib->cib_chunk_info[chunk_in_cib].ci_bitmap_addr);
-
-					if (chunks[c_idx].cm_old_bm != 0) {
-						error = apfs_bread(amp, chunks[c_idx].cm_old_bm, &bmbp);
-						if (error != 0) {
-							brelse(cibbp, 0);
-							goto out;
-						}
-						memcpy(chunks[c_idx].cm_bitmap, bmbp->b_data, amp->am_block_size);
-						brelse(bmbp, 0);
-					}
-
-					int cb_idx = -1;
-					for (uint32_t j = 0; j < num_cibs; j++) {
-						if (cibs[j].cibm_idx == cib_idx) {
-							cb_idx = j;
-							break;
-						}
-					}
-					if (cb_idx == -1) {
-						if (num_cibs >= APFS_TX_UPDATE_MAX_CIBS) {
-							brelse(cibbp, 0);
-							error = ENOSPC;
-							goto out;
-						}
-						cb_idx = num_cibs++;
-						cibs[cb_idx].cibm_idx = cib_idx;
-						cibs[cb_idx].cibm_old_paddr = old_cib_paddr;
-						cibs[cb_idx].cibm_data = (chunk_info_block_phys_t *)kmem_alloc(amp->am_block_size, KM_SLEEP);
-						memcpy(cibs[cb_idx].cibm_data, cibbp->b_data, amp->am_block_size);
-						brelse(cibbp, 0);
-						cibbp = NULL;
-
-						error = apfs_tx_alloc_block(tx, 1, &cibs[cb_idx].cibm_new_paddr);
-						if (error != 0)
-							goto out;
-						new_allocs = true;
-					}
-					if (cibbp != NULL) {
-						brelse(cibbp, 0);
-						cibbp = NULL;
-					}
-
-					error = apfs_tx_alloc_block(tx, 1, &chunks[c_idx].cm_new_bm);
-					if (error != 0)
-						goto out;
-					new_allocs = true;
-				}
-
-				if ((chunks[c_idx].cm_bitmap[bit >> 3] & (1U << (bit & 7))) != 0) {
-					chunks[c_idx].cm_bitmap[bit >> 3] &= ~(1U << (bit & 7));
-					chunks[c_idx].cm_free_count++;
-				}
-			}
-		}
-	}
-
+	/* Allocated blocks, including the new Space Manager, get their bits set. */
 	error = apfs_tx_alloc_block(tx, 1, &new_sm_paddr);
 	if (error != 0)
 		goto out;
 
-	{
-		uint64_t p = new_sm_paddr;
-		uint64_t chk = p / blocks_per_chunk;
-		uint32_t bit = p % blocks_per_chunk;
-		for (uint32_t i = 0; i < num_chunks; i++) {
-			if (chunks[i].cm_chunk_idx == chk) {
-				if ((chunks[i].cm_bitmap[bit >> 3] & (1U << (bit & 7))) == 0) {
-					chunks[i].cm_bitmap[bit >> 3] |= (1U << (bit & 7));
-					chunks[i].cm_alloc_count++;
-				}
-				break;
-			}
+	/*
+	 * Phase 2: set the bits of every reservation. Staging a chunk may add
+	 * new reservations for its bitmap and CIB, so repeat until a pass
+	 * creates no new chunk or CIB.
+	 */
+	bool new_allocs = true;
+	while (new_allocs) {
+		apfs_resv_entry_t *re;
+		uint32_t before = st.st_num_chunks + st.st_num_cibs;
+
+		LIST_FOREACH(re, &tx->tx_resv.rt_entries, re_link) {
+			error = apfs_sm_stage_blocks(&st, re->re_paddr, re->re_block_count, true);
+			if (error != 0)
+				goto out;
 		}
+		new_allocs = (st.st_num_chunks + st.st_num_cibs) != before;
 	}
 
+	/* Writes start only after the walk and all staging have completed. */
+
 	/* 1. Write all modified bitmap blocks */
-	for (uint32_t i = 0; i < num_chunks; i++) {
-		error = apfs_getblk(amp, chunks[i].cm_new_bm, &bp);
+	for (uint32_t i = 0; i < st.st_num_chunks; i++) {
+		error = apfs_getblk(amp, st.st_chunks[i].cm_new_bm, &bp);
 		if (error != 0)
 			goto out;
-		memcpy(bp->b_data, chunks[i].cm_bitmap, amp->am_block_size);
-		error = apfs_bwrite(amp, chunks[i].cm_new_bm, bp);
+		memcpy(bp->b_data, st.st_chunks[i].cm_bitmap, amp->am_block_size);
+		error = apfs_bwrite(amp, st.st_chunks[i].cm_new_bm, bp);
 		if (error != 0)
 			goto out;
 	}
 
 	/* 2. Write all modified CIB blocks */
-	for (uint32_t j = 0; j < num_cibs; j++) {
-		chunk_info_block_phys_t *cib = cibs[j].cibm_data;
-		apfs_obj_init(cib, (oid_t)cibs[j].cibm_new_paddr, tx->tx_xid,
+	for (uint32_t j = 0; j < st.st_num_cibs; j++) {
+		chunk_info_block_phys_t *cib = st.st_cibs[j].cibm_data;
+		apfs_obj_init(cib, (oid_t)st.st_cibs[j].cibm_new_paddr, tx->tx_xid,
 		    OBJ_SPACEMAN_CIB | OBJ_PHYSICAL, 0);
 
-		for (uint32_t i = 0; i < num_chunks; i++) {
-			if (chunks[i].cm_cib_idx == cibs[j].cibm_idx) {
-				chunk_info_phys_t *ci = &cib->cib_chunk_info[chunks[i].cm_chunk_in_cib];
+		for (uint32_t i = 0; i < st.st_num_chunks; i++) {
+			if (st.st_chunks[i].cm_cib_idx == st.st_cibs[j].cibm_idx) {
+				chunk_info_phys_t *ci = &cib->cib_chunk_info[st.st_chunks[i].cm_chunk_in_cib];
 				uint32_t old_free = le32toh(ci->ci_free_count);
-				uint32_t new_ci_free = old_free + chunks[i].cm_free_count;
-				if (new_ci_free >= chunks[i].cm_alloc_count)
-					new_ci_free -= chunks[i].cm_alloc_count;
+				uint32_t new_ci_free = old_free + st.st_chunks[i].cm_free_count;
+				if (new_ci_free >= st.st_chunks[i].cm_alloc_count)
+					new_ci_free -= st.st_chunks[i].cm_alloc_count;
 				else
 					new_ci_free = 0;
 				ci->ci_xid = htole64(tx->tx_xid);
 				ci->ci_free_count = htole32(new_ci_free);
-				ci->ci_bitmap_addr = (apfs_paddr_t)htole64((uint64_t)chunks[i].cm_new_bm);
+				ci->ci_bitmap_addr = (apfs_paddr_t)htole64((uint64_t)st.st_chunks[i].cm_new_bm);
 			}
 		}
 		apfs_obj_set_cksum(amp, cib);
 
-		error = apfs_getblk(amp, cibs[j].cibm_new_paddr, &bp);
+		error = apfs_getblk(amp, st.st_cibs[j].cibm_new_paddr, &bp);
 		if (error != 0)
 			goto out;
 		memcpy(bp->b_data, cib, amp->am_block_size);
-		error = apfs_bwrite(amp, cibs[j].cibm_new_paddr, bp);
+		error = apfs_bwrite(amp, st.st_cibs[j].cibm_new_paddr, bp);
 		if (error != 0)
 			goto out;
 	}
@@ -4320,8 +4339,8 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 	    OBJ_SPACEMAN | OBJ_EPHEMERAL, 0);
 
 	uint64_t total_freed = 0;
-	for (uint32_t i = 0; i < num_chunks; i++)
-		total_freed += chunks[i].cm_free_count;
+	for (uint32_t i = 0; i < st.st_num_chunks; i++)
+		total_freed += st.st_chunks[i].cm_free_count;
 
 	uint64_t old_sm_free = le64toh(new_sm->sm_dev[0].sm_free_count);
 	uint64_t total_allocated = tx->tx_resv.rt_count;
@@ -4344,8 +4363,8 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 	}
 
 	uint64_t *sm_cib_paddrs = (uint64_t *)((char *)new_sm + addr_offset);
-	for (uint32_t j = 0; j < num_cibs; j++) {
-		sm_cib_paddrs[cibs[j].cibm_idx] = htole64((uint64_t)cibs[j].cibm_new_paddr);
+	for (uint32_t j = 0; j < st.st_num_cibs; j++) {
+		sm_cib_paddrs[st.st_cibs[j].cibm_idx] = htole64((uint64_t)st.st_cibs[j].cibm_new_paddr);
 	}
 
 	apfs_obj_set_cksum(amp, new_sm);
@@ -4429,31 +4448,18 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 	}
 
 out:
-	if (cibbp != NULL)
-		brelse(cibbp, 0);
 	if (smbp != NULL)
 		brelse(smbp, 0);
 	if (sm_copy != NULL)
 		kmem_free(sm_copy, amp->am_block_size);
 	if (new_sm != NULL)
 		kmem_free(new_sm, amp->am_block_size);
-	if (chunks != NULL) {
-		for (uint32_t i = 0; i < num_chunks; i++) {
-			if (chunks[i].cm_bitmap != NULL)
-				kmem_free(chunks[i].cm_bitmap, amp->am_block_size);
-		}
-		kmem_free(chunks, sizeof(*chunks) * APFS_TX_UPDATE_MAX_CHUNKS);
-	}
-	if (cibs != NULL) {
-		for (uint32_t j = 0; j < num_cibs; j++) {
-			if (cibs[j].cibm_data != NULL)
-				kmem_free(cibs[j].cibm_data, amp->am_block_size);
-		}
-		kmem_free(cibs, sizeof(*cibs) * APFS_TX_UPDATE_MAX_CIBS);
-	}
+	if (reap != NULL)
+		kmem_free(reap, sizeof(*reap));
+	apfs_sm_stage_destroy(&st, amp->am_block_size);
 
 	APFS_TRACE("spaceman_update xid=0x%llx complete error=%d chunks=%u cibs=%u\n",
-	    (unsigned long long)tx->tx_xid, error, num_chunks, num_cibs);
+	    (unsigned long long)tx->tx_xid, error, st.st_num_chunks, st.st_num_cibs);
 	return error;
 }
 
