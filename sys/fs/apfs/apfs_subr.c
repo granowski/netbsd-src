@@ -4058,14 +4058,15 @@ apfs_sm_stage_chunk(struct apfs_sm_stage *st, uint64_t chk, uint32_t *idxp)
 		cb->cibm_old_paddr = old_cib_paddr;
 		cb->cibm_data = kmem_alloc(amp->am_block_size, KM_SLEEP);
 		memcpy(cb->cibm_data, cib, amp->am_block_size);
+		brelse(cibbp, 0);
+		cibbp = NULL;
 
 		error = apfs_tx_alloc_block(st->st_tx, 1, &cb->cibm_new_paddr);
-		if (error != 0) {
-			brelse(cibbp, 0);
+		if (error != 0)
 			return error;
-		}
 	}
-	brelse(cibbp, 0);
+	if (cibbp != NULL)
+		brelse(cibbp, 0);
 
 	error = apfs_tx_alloc_block(st->st_tx, 1, &cm->cm_new_bm);
 	return error;
