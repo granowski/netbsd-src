@@ -7,6 +7,7 @@
 #include <sys/kmem.h>
 #include <sys/sha2.h>
 #include <sys/dirent.h>
+#include <sys/dkio.h>
 #include <fs/apfs/apfs.h>
 #include <fs/apfs/apfs_unicode.h>
 
@@ -168,6 +169,21 @@ apfs_bwrite_cow(apfs_tx_t *tx, apfs_paddr_t paddr, struct buf *bp)
 		return EINVAL;
 
 	return apfs_bwrite(tx->tx_amp, paddr, bp);
+}
+
+int
+apfs_cache_flush(struct apfsmount *amp)
+{
+	int error, force = 0;
+
+	if (amp == NULL || amp->am_devvp == NULL)
+		return EINVAL;
+
+	error = VOP_IOCTL(amp->am_devvp, DIOCCACHESYNC, &force, FWRITE,
+	    curlwp->l_cred);
+	if (error != 0)
+		printf("apfs_cache_flush: DIOCCACHESYNC error=%d\n", error);
+	return error;
 }
 
 void
@@ -4672,6 +4688,16 @@ apfs_tx_commit(apfs_tx_t *tx)
 	error = apfs_bwrite(amp, sb_paddr, bp);
 	APFS_TRACE("tx_commit xid=0x%llx container superblock write slot=%u error=%d\n",
 	    (unsigned long long)tx->tx_xid, sb_slot, error);
+	if (error != 0) {
+		apfs_tx_abort(tx);
+		return error;
+	}
+
+	APFS_TRACE("tx_commit xid=0x%llx cache flush begin\n",
+	    (unsigned long long)tx->tx_xid);
+	error = apfs_cache_flush(amp);
+	APFS_TRACE("tx_commit xid=0x%llx cache flush error=%d\n",
+	    (unsigned long long)tx->tx_xid, error);
 	if (error != 0) {
 		apfs_tx_abort(tx);
 		return error;
