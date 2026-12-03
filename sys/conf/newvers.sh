@@ -228,8 +228,8 @@ cwd=$(dirname "$0")
 copyright="$(cat "${cwd}/copyright")"
 osrelcmd=${cwd}/osrelease.sh
 
-ost="NetBSD"
-osr=$(sh $osrelcmd)
+ost="BlueberryBSD"
+osr="0.1.0"
 
 fullversion="${ost} ${osr} (${id})${reproversion}\n"
 
