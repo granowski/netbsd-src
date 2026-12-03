@@ -640,6 +640,7 @@ int apfs_bread(struct apfsmount *, apfs_paddr_t, struct buf **);
 int apfs_getblk(struct apfsmount *, apfs_paddr_t, struct buf **);
 int apfs_bwrite(struct apfsmount *, apfs_paddr_t, struct buf *);
 int apfs_bwrite_cow(apfs_tx_t *, apfs_paddr_t, struct buf *);
+int apfs_cache_flush(struct apfsmount *);
 bool apfs_checksum_valid(struct apfsmount *, const void *);
 int apfs_select_checkpoint(struct apfsmount *);
 int apfs_checkpoint_lookup(struct apfsmount *, oid_t, oid_t,
