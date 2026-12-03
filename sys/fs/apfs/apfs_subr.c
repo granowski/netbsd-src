@@ -4734,6 +4734,9 @@ apfs_create_file(struct apfsmount *amp, oid_t parent_oid, const char *name,
 	uint64_t now_ns;
 	int error;
 
+	if (uid == (uid_t)VNOVAL || gid == (gid_t)VNOVAL)
+		return EINVAL;
+
 	error = apfs_name_hash(name, name_len,
 	    (incompat_features & APFS_INCOMPAT_CASE_INSENSITIVE) != 0,
 	    (incompat_features & APFS_INCOMPAT_NORMALIZATION_INSENSITIVE) != 0,
