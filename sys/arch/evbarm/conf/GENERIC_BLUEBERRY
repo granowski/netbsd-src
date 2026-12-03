@@ -5,7 +5,7 @@
 #	Le Potato (S905X, Amlogic GXL), Raspberry Pi Zero 2 W (BCM2837).
 #	Scope: memory and process management, EXT2FS, MSDOSFS, FFS and APFS
 #	root filesystems, SD/MMC, AHCI SATA, NVMe and USB mass storage.
-#	Based on GENERIC64; networking, compatibility layers, graphics,
+#	Based on GENERIC64; networking, compatibility layers, GPU drivers,
 #	audio, ACPI, EFI and other SoC families are left out.
 #
 
@@ -100,3 +100,24 @@ wskbd*		at ukbd? console ? mux 1
 ums*		at uhidev? reportid ?
 wsmouse*	at ums? mux 0
 pseudo-device	wsmux
+
+# Console display (copied from GENERIC64)
+genfb*		at fdt?			# Simple Framebuffer
+wsdisplay*	at wsemuldisplaydev?
+options 	VCONS_DRAW_INTR
+options 	WSEMUL_VT100
+options 	WSDISPLAY_CUSTOM_OUTPUT
+options 	WS_DEFAULT_FG=WSCOL_WHITE
+options 	WS_DEFAULT_BG=WSCOL_BLACK
+options 	WS_KERNEL_FG=WSCOL_LIGHT_BLUE
+options 	WS_KERNEL_BG=WSCOL_BLACK
+options 	WSDISPLAY_COMPAT_PCVT
+options 	WSDISPLAY_COMPAT_SYSCONS
+options 	WSDISPLAY_COMPAT_USL
+options 	WSDISPLAY_COMPAT_RAWKBD
+options 	WSDISPLAY_DEFAULTSCREENS=4
+options 	WSDISPLAY_MULTICONS
+options 	WSDISPLAY_SCROLLSUPPORT
+pseudo-device	wsfont
+options 	FONT_BOLD8x16
+options 	FONT_BOLD16x32
