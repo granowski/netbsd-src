@@ -48,6 +48,11 @@ gicvthree*	at fdt? pass 1		# ARM GICv3
 com*		at fdt? pass 4		# UART
 plcom*		at fdt? pass 4		# ARM PL011 UART
 
+# Firmware devices (VideoCore mailbox; bcm283x_platform needs bcmmbox_request
+# and rpi_fb_set_video, which are only compiled when bcmmbox is attached)
+bcmmbox*	at fdt?			# Broadcom VideoCore IV mailbox
+vcmbox*		at bcmmbox?
+
 # GPIO and DMA (needed by the SD host and SPI/I2C controllers)
 bcmdmac*	at fdt?			# Broadcom BCM283x DMA controller
 bcmgpio*	at fdt? pass 3		# Broadcom BCM283x GPIO
