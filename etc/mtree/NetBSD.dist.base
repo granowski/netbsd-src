@@ -23,6 +23,7 @@
 ./etc/X11/ctwm
 ./etc/X11/xdm
 ./etc/X11/xinit
+./etc/X11/xinit/xinitrc.d
 ./etc/X11/xserver
 ./etc/X11/xsm
 ./etc/atf

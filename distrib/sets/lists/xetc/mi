@@ -23,6 +23,7 @@
 ./etc/X11/xdm/xorg-bw.xpm				xetc-obsolete	obsolete
 ./etc/X11/xdm/xorg.xpm					xetc-obsolete	obsolete
 ./etc/X11/xinit/xinitrc					xetc-xinit-etc	xorg
+./etc/X11/xinit/xinitrc.d/openbox.sh			xetc-xinit-etc	xorg
 ./etc/X11/xsm/system.xsm				xetc-xfm-etc	xorg
 ./etc/drirc						xetc-dri-etc	xorg
 ./etc/fonts/conf.avail/05-reset-dirs-sample.conf	xetc-fontconfig-etc	xorg

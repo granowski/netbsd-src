@@ -7,9 +7,9 @@
 console	"/usr/libexec/getty default"	vt100	off secure
 constty	"/usr/libexec/getty default"	vt100	on secure
 ttyE0	"/usr/libexec/getty Pc"		wsvt25	off secure
-ttyE1	"/usr/libexec/getty Pc"		wsvt25	off secure
-ttyE2	"/usr/libexec/getty Pc"		wsvt25	off secure
-ttyE3	"/usr/libexec/getty Pc"		wsvt25	off secure
+ttyE1	"/usr/libexec/getty Pc"		wsvt25	on secure
+ttyE2	"/usr/libexec/getty Pc"		wsvt25	on secure
+ttyE3	"/usr/libexec/getty Pc"		wsvt25	on secure
 tty00	"/usr/libexec/getty default"	unknown off secure
 tty01	"/usr/libexec/getty default"	unknown off secure
 tty02	"/usr/libexec/getty default"	unknown off secure
