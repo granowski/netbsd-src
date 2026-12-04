@@ -91,6 +91,8 @@
 ./etc/X11/twm					base-x11-root
 ./etc/X11/xdm					base-x11-root
 ./etc/X11/xinit					base-x11-root
+./etc/X11/xinit/xinitrc.d				base-x11-root
+./etc/X11/xinit/xinitrc.d/openbox.sh			base-x11-root
 ./etc/X11/xserver				base-x11-root
 ./etc/X11/xsm					base-x11-root
 ./etc/atf					base-atf-bin
