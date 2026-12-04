@@ -130,10 +130,6 @@ BIN1+=	etc.${MACHINE}/ld.so.conf
 BIN1+=	etc.${MACHINE}/ttyaction
 .endif
 
-# -rw-rw-r--
-BIN2+=	motd
-FILESBUILD_motd=	YES
-
 # -rw-------
 BIN3+=	hosts.equiv wpa_supplicant.conf
 
@@ -170,21 +166,6 @@ distribution: .PHONY .MAKE check_DESTDIR distrib-dirs
 .endif	# !DISTRIBUTION_DONE
 
 
-# motd is copied from a different ${MOTD_SOURCE} depending on DISTRIBVER
-#
-.if !empty(DISTRIBVER:M*.99.*)
-MOTD_SOURCE=	motd.current
-.elif !empty(DISTRIBVER:M*BETA*)
-MOTD_SOURCE=	motd.beta
-.elif !empty(DISTRIBVER:M*RC*)
-MOTD_SOURCE=	motd.rc
-.else
-MOTD_SOURCE=	motd.default
-.endif
-CLEANFILES+= motd
-motd: ${.CURDIR}/${MOTD_SOURCE} ${_NETBSD_VERSION_DEPENDS}
-	${_MKTARGET_CREATE}
-	${HOST_INSTALL_FILE} ${.CURDIR}/${MOTD_SOURCE} ${.TARGET}
 
 CLEANFILES+=	MAKEDEV
 MAKEDEV_MACHINE=${"${MACHINE_CPU}" == "aarch64":?${MACHINE_CPU}:${MACHINE}}

@@ -5,8 +5,8 @@
 #	Le Potato (S905X, Amlogic GXL), Raspberry Pi Zero 2 W (BCM2837).
 #	Scope: memory and process management, EXT2FS, MSDOSFS, FFS and APFS
 #	root filesystems, SD/MMC, AHCI SATA, NVMe and USB mass storage.
-#	Based on GENERIC64; networking, compatibility layers, GPU drivers,
-#	audio, ACPI, EFI and other SoC families are left out.
+#	Based on GENERIC64; compatibility layers, GPU drivers, audio, ACPI,
+#	EFI and other SoC families are left out.
 #
 
 include	"arch/evbarm/conf/std.generic64"
@@ -100,6 +100,40 @@ wskbd*		at ukbd? console ? mux 1
 ums*		at uhidev? reportid ?
 wsmouse*	at ums? mux 0
 pseudo-device	wsmux
+
+# Networking
+options 	INET		# IP + ICMP + TCP + UDP
+options 	INET6		# IPv6
+pseudo-device	bpfilter	# Berkeley packet filter
+pseudo-device	loop		# network loopback
+
+# Ethernet MACs (each MAC creates an mii bus for its PHY)
+awge*		at fdt?			# DesignWare Gigabit Ethernet (GXL, RK3399)
+eqos*		at fdt?			# DesignWare Ethernet QoS (RK3399)
+
+# MII PHYs (attach to the mii bus created by the MAC)
+gxlphy*		at mii? phy ?		# Amlogic Meson GX internal PHY (Le Potato)
+rgephy*		at mii? phy ?		# Realtek gigabit PHYs (RTL8211 family)
+ukphy*		at mii? phy ?		# generic unknown PHYs
+
+# USB Ethernet (Pi Zero 2 W uses the on-board LAN9514, which is usmsc)
+axe*		at uhub? port ?		# ASIX AX88172 based adapters
+axen*		at uhub? port ?		# ASIX AX88178a/AX88179 based adapters
+cdce*		at uhub? port ?		# CDC Ethernet
+ure*		at uhub? port ?		# Realtek RTL8152/RTL8153 based adapters
+usmsc*		at uhub? port ?		# SMSC95xx based adapters (LAN9514)
+
+# Wi-Fi (BCM43436 on SDIO for Pi Zero 2 W, plus USB adapters)
+bwfm*		at sdmmc?		# Broadcom FullMAC over SDIO
+bwfm*		at uhub? port ?		# Broadcom FullMAC over USB
+athn*		at uhub? port ?		# Atheros AR9002U
+rum*		at uhub? port ?		# Ralink RT2501/RT2601 802.11b/g
+run*		at uhub? port ?		# Ralink RT2700/RT3000 family 802.11a/b/g/n
+urtwn*		at uhub? port ?		# Realtek RTL8188CU/RTL8192CU 802.11b/g/n
+
+# Bluetooth (USB dongles only; no UART or SDIO HCI driver is enabled)
+ubt*		at uhub? port ?		# USB Bluetooth controllers
+bthub*		at ubt?
 
 # Console display (copied from GENERIC64)
 genfb*		at fdt?			# Simple Framebuffer

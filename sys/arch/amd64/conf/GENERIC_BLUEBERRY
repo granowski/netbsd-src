@@ -1,0 +1,191 @@
+#
+#	GENERIC_BLUEBERRY: minimal amd64 kernel
+#
+#	Target: Intel and AMD x86_64 desktops and laptops, matching the
+#	evbarm GENERIC_BLUEBERRY feature set.
+#	Scope: memory and process management, EXT2FS, MSDOSFS, FFS and APFS
+#	root filesystems, SATA (AHCI), NVMe, SD/MMC and USB mass storage.
+#	Networking: Intel and Realtek Ethernet, common Wi-Fi and USB adapters,
+#	and USB Bluetooth.
+#	Based on the amd64 GENERIC and std.amd64; ACPI and PCI are kept because
+#	x86 hardware needs them. Xen, GPU drivers, audio, and other
+#	architectures are left out.
+#
+
+include	"arch/amd64/conf/std.amd64"
+
+maxusers	8
+
+options 	INSECURE	# disable kernel security levels - X needs this
+options 	RTC_OFFSET=0	# hardware clock is this many mins. west of GMT
+options 	NTP		# NTP phase/frequency locked loop
+options 	KTRACE		# system call tracing via ktrace(1)
+options 	CPU_UCODE	# cpu ucode loading support
+options 	MODULAR		# new style module(7) framework
+options 	MODULAR_DEFAULT_AUTOLOAD
+options 	USERCONF	# userconf(4) support
+
+options 	SYSVMSG		# System V-like message queues
+options 	SYSVSEM		# System V-like semaphores
+options 	SYSVSHM		# System V-like memory sharing
+
+# CPU-related options
+options 	USER_LDT	# User-settable LDT, used by Wine
+options 	SVS		# Separate Virtual Space
+options 	PCPU_IDT	# Per CPU IDTs
+
+config		netbsd		root on ? type ?
+
+# Filesystems
+file-system	EXT2FS
+file-system	MSDOSFS
+file-system	FFS
+file-system	APFS		# Apple File System
+
+# Wedge (GPT/MBR partition) discovery for disk roots
+options 	DKWEDGE_AUTODISCOVER
+options 	DKWEDGE_METHOD_GPT
+options 	DKWEDGE_METHOD_MBR
+
+# Diagnostics
+options 	DIAGNOSTIC	# inexpensive kernel consistency checks
+options 	DDB		# in-kernel debugger
+options 	DDB_HISTORY_SIZE=512	# enable history editing in DDB
+makeoptions	DEBUG="-g"	# compile full symbol table for CTF
+options 	KDTRACE_HOOKS	# kernel DTrace hooks
+
+# Platform bus and firmware (x86 needs ACPI and PCI)
+acpi0		at mainbus0
+acpiacad*	at acpi?		# ACPI AC Adapter
+acpibat*	at acpi?		# ACPI Battery
+acpibut*	at acpi?		# ACPI Button
+acpiec*		at acpi?		# ACPI Embedded Controller (late)
+acpiecdt*	at acpi?		# ACPI Embedded Controller (early)
+acpilid*	at acpi?		# ACPI Lid Switch
+acpitz*		at acpi?		# ACPI Thermal Zone
+hpet*		at acpihpetbus?		# High Precision Event Timer (table)
+hpet*		at acpinodebus?		# High Precision Event Timer (device)
+attimer*	at acpi?		# AT Timer
+pckbc*		at acpi?		# PC keyboard controller
+pcppi*		at acpi?		# AT-style speaker sound
+sdhc*		at acpi?		# SD Host Controller
+
+coretemp*	at cpu?			# Intel on-die thermal sensor
+acpicpu*	at cpu?			# ACPI CPU (including frequency scaling)
+
+pci*		at mainbus? bus ?
+pci*		at ppb? bus ?
+ppb*		at pci? dev ? function ?	# PCI-PCI bridges
+pcib*		at pci? dev ? function ?	# PCI-ISA bridges
+
+# SD/MMC
+sdhc*		at pci? dev ? function ?	# SD Host Controller
+sdmmc*		at sdhc?			# SD/MMC bus
+ld*		at sdmmc?
+
+# SATA (AHCI, PCI) disks
+ahcisata*	at pci? dev ? function ?	# AHCI SATA controllers
+atabus*		at ata?
+wd*		at atabus? drive ? flags 0x0000
+sd*		at atapibus? drive ? flags 0x0000	# ATAPI disk drives
+
+# NVMe
+nvme*		at pci? dev ? function ?
+ld*		at nvme? nsid ?
+
+# USB host controllers
+xhci*		at pci? dev ? function ?	# eXtensible Host Controller
+ehci*		at pci? dev ? function ?	# Enhanced Host Controller
+ohci*		at pci? dev ? function ?	# Open Host Controller
+uhci*		at pci? dev ? function ?	# Universal Host Controller (Intel)
+usb*		at ehci?
+usb*		at ohci?
+usb*		at uhci?
+usb*		at xhci?
+uhub*		at usb?
+uhub*		at uhub? port ? configuration ? interface ?
+
+# USB mass storage (USB disks and card readers)
+umass*		at uhub? port ? configuration ? interface ?
+scsibus*	at umass?
+sd*		at scsibus? target ? lun ?
+
+# USB HID, keyboard and mouse
+uhidev*		at uhub? port ? configuration ? interface ?
+ukbd*		at uhidev? reportid ?
+wskbd*		at ukbd? mux 1
+ums*		at uhidev? reportid ?
+wsmouse*	at ums? mux 0
+
+# PS/2 keyboard and mouse
+pckbd*		at pckbc?
+pms*		at pckbc?
+wskbd*		at pckbd? console ? mux 1
+wsmouse*	at pms? mux 0
+pseudo-device	wsmux
+
+# Networking
+options 	INET		# IP + ICMP + TCP + UDP
+options 	INET6		# IPv6
+pseudo-device	bpfilter	# Berkeley packet filter
+pseudo-device	loop		# network loopback
+
+# Intel and Realtek Ethernet (PCI)
+wm*		at pci? dev ? function ?	# Intel 8254x/8257x gigabit Ethernet
+ixg*		at pci? dev ? function ?	# Intel 8259x 10 gigabit Ethernet
+ixl*		at pci? dev ? function ?	# Intel Ethernet 700 Series
+re*		at pci? dev ? function ?	# Realtek 8139C+/8169/8169S/8110S
+bge*		at pci? dev ? function ?	# Broadcom 570x gigabit Ethernet
+
+# MII PHYs (attach to the mii bus created by the MAC)
+rgephy*		at mii? phy ?		# Realtek gigabit PHYs
+ukphy*		at mii? phy ?		# generic unknown PHYs
+
+# USB Ethernet
+axe*		at uhub? port ?		# ASIX AX88172 based adapters
+axen*		at uhub? port ?		# ASIX AX88178a/AX88179 based adapters
+cdce*		at uhub? port ?		# CDC Ethernet
+ure*		at uhub? port ?		# Realtek RTL8152/RTL8153 based adapters
+usmsc*		at uhub? port ?		# SMSC95xx based adapters
+
+# Wi-Fi (PCI and USB)
+iwm*		at pci? dev ? function ?	# Intel Centrino 7260
+iwn*		at pci? dev ? function ?	# Intel PRO/Wireless 4965AGN
+athn*		at pci? dev ? function ?	# Atheros AR9k (802.11a/g/n)
+bwfm*		at pci? dev ? function ?	# Broadcom FullMAC
+rtwn*		at pci? dev ? function ?	# Realtek 8188CE/8192CE 802.11b/g/n
+athn*		at uhub? port ?		# Atheros AR9002U
+rum*		at uhub? port ?		# Ralink RT2501/RT2601 802.11b/g
+run*		at uhub? port ?		# Ralink RT2700/RT3000 family 802.11a/b/g/n
+urtwn*		at uhub? port ?		# Realtek RTL8188CU/RTL8192CU 802.11b/g/n
+
+# Bluetooth (USB dongles)
+ubt*		at uhub? port ?		# USB Bluetooth controllers
+bthub*		at ubt?
+
+# Video and display
+vga*		at pci? dev ? function ?
+genfb*		at pci? dev ? function ?
+wsdisplay*	at vga? console ?
+wsdisplay*	at wsemuldisplaydev?
+pseudo-device	wsfont
+options 	VCONS_DRAW_INTR
+options 	WSEMUL_VT100
+options 	WSDISPLAY_CUSTOM_OUTPUT
+options 	WS_DEFAULT_FG=WSCOL_WHITE
+options 	WS_DEFAULT_BG=WSCOL_BLACK
+options 	WS_KERNEL_FG=WSCOL_LIGHT_BLUE
+options 	WS_KERNEL_BG=WSCOL_BLACK
+options 	WSDISPLAY_COMPAT_PCVT
+options 	WSDISPLAY_COMPAT_SYSCONS
+options 	WSDISPLAY_COMPAT_USL
+options 	WSDISPLAY_COMPAT_RAWKBD
+options 	WSDISPLAY_DEFAULTSCREENS=4
+options 	WSDISPLAY_MULTICONS
+options 	WSDISPLAY_SCROLLSUPPORT
+options 	FONT_BOLD8x16
+options 	FONT_BOLD16x32
+
+# Pseudo-devices for disks
+pseudo-device	md		# memory disk device (ramdisk)
+pseudo-device	vnd		# disk-like interface to files

@@ -2419,7 +2419,6 @@
 ./usr/share/man/cat5/moduli.0			man-secsh-catman	ssh,.cat
 ./usr/share/man/cat5/monthly.0			man-sys-catman		.cat
 ./usr/share/man/cat5/monthly.conf.0		man-sys-catman		.cat
-./usr/share/man/cat5/motd.0			man-sys-catman		.cat
 ./usr/share/man/cat5/named.conf.0		man-bind-catman		bind,.cat
 ./usr/share/man/cat5/netconfig.0		man-net-catman		.cat
 ./usr/share/man/cat5/netgroup.0			man-nis-catman		.cat
@@ -6030,7 +6029,6 @@
 ./usr/share/man/man5/moduli.5			man-secsh-man		ssh,.man
 ./usr/share/man/man5/monthly.5			man-sys-man		.man
 ./usr/share/man/man5/monthly.conf.5		man-sys-man		.man
-./usr/share/man/man5/motd.5			man-sys-man		.man
 ./usr/share/man/man5/named.conf.5		man-bind-man		bind,.man
 ./usr/share/man/man5/netconfig.5		man-net-man		.man
 ./usr/share/man/man5/netgroup.5			man-nis-man		.man

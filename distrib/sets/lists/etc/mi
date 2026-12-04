@@ -97,7 +97,6 @@
 ./etc/moduli					etc-secsh-etc
 ./etc/monthly					etc-sys-etc
 ./etc/monthly.conf				etc-sys-etc
-./etc/motd					etc-sys-etc
 ./etc/mrouted.conf				etc-router-etc
 ./etc/mtree/NetBSD.dist				etc-sys-etc
 ./etc/mtree/set.etc				etc-sys-etc

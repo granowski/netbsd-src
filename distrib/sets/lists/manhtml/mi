@@ -2209,7 +2209,6 @@
 ./usr/share/man/html5/moduli.html		man-secsh-htmlman	ssh,html
 ./usr/share/man/html5/monthly.conf.html		man-sys-htmlman		html
 ./usr/share/man/html5/monthly.html		man-sys-htmlman		html
-./usr/share/man/html5/motd.html			man-sys-htmlman		html
 ./usr/share/man/html5/named.conf.html		man-bind-htmlman	bind,html
 ./usr/share/man/html5/netconfig.html		man-net-htmlman		html
 ./usr/share/man/html5/netgroup.html		man-nis-htmlman		html

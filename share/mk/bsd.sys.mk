@@ -15,7 +15,9 @@ error2:
 .endif
 
 # XXX: LLVM does not support -iremap and -fdebug-*
-.if ${MKREPRO:Uno} == "yes" && ${MKLLVM:Uno} != "yes"
+# XXX: Apple clang on Darwin hosts rejects -Wp,-iremap and -Wp,-fno-canonical-system-headers
+_SYS_MK_HOST_OSNAME!=	uname -s
+.if ${MKREPRO:Uno} == "yes" && ${MKLLVM:Uno} != "yes" && ${_SYS_MK_HOST_OSNAME} != "Darwin"
 .export NETBSDSRCDIR DESTDIR X11SRCDIR
 
 .if !empty(DESTDIR)
