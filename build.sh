@@ -628,10 +628,10 @@ initdefaults()
 	#
 	DISTRIBVER="$(${HOST_SH} ${TOP}/sys/conf/osrelease.sh)"
 
-	# Set the BUILDSEED to NetBSD-"N"
+	# Set the BUILDSEED to BlueberryBSD-"N"
 	#
 	setmakeenv BUILDSEED \
-		"NetBSD-$(${HOST_SH} ${TOP}/sys/conf/osrelease.sh -m)"
+		"BlueberryBSD-$(${HOST_SH} ${TOP}/sys/conf/osrelease.sh -m)"
 
 	# Set MKARZERO to "yes"
 	#
@@ -1200,7 +1200,7 @@ help()
                    CVS timestamp for reproducible builds.
     -R RELEASE     Set RELEASEDIR=RELEASE.  [Default: releasedir]
     -r             Remove contents of TOOLDIR and DESTDIR before building.
-    -S SEED        Set BUILDSEED=SEED.  [Default: NetBSD-majorversion]
+    -S SEED        Set BUILDSEED=SEED.  [Default: BlueberryBSD-majorversion]
     -T TOOLS       Set TOOLDIR=TOOLS.  If unset, and TOOLDIR is not set
                    in the environment, ${toolprefix}make will be (re)built
                    unconditionally.
@@ -2499,7 +2499,7 @@ buildmodules()
 		buildmoduleswarned=true
 	fi
 
-	statusmsg "Building kernel modules for NetBSD/${MACHINE} ${DISTRIBVER}"
+	statusmsg "Building kernel modules for BlueberryBSD/${MACHINE} ${DISTRIBVER}"
 	if [ "${MKOBJDIRS}" != no ]
 	then
 		make_in_dir sys/modules obj
@@ -2918,7 +2918,7 @@ main()
 	build_start=$(date)
 	statusmsg2 "${progname} command:" "$0 $*"
 	statusmsg2 "${progname} started:" "${build_start}"
-	statusmsg2 "NetBSD version:"   "${DISTRIBVER}"
+	statusmsg2 "BlueberryBSD version:" "${DISTRIBVER}"
 	statusmsg2 "MACHINE:"          "${MACHINE}"
 	statusmsg2 "MACHINE_ARCH:"     "${MACHINE_ARCH}"
 	statusmsg2 "Build platform:"   "${uname_s} ${uname_r} ${uname_m}"

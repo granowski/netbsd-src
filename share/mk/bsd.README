@@ -1,12 +1,12 @@
 #	$NetBSD: bsd.README,v 1.466 2026/08/01 20:48:03 thorpej Exp $
 #	@(#)bsd.README	8.2 (Berkeley) 4/2/94
 
-This is the README file for the make "include" files for the NetBSD
-source tree.  The files are installed in /usr/share/mk, and are,
+This is the README file for the make "include" files for the BlueberryBSD
+source tree, a fork of NetBSD.  The files are installed in /usr/share/mk, and are,
 by convention, named with the suffix ".mk".
 
 Other sources of relevant documentation are BUILDING in the top
-level of the NetBSD source tree, and the mk.conf(5) man page.
+level of the BlueberryBSD source tree, and the mk.conf(5) man page.
 
 Note: this README file is not intended to replace reading through the .mk
 files for anything tricky.
@@ -100,7 +100,7 @@ TOOL_<tool>	A tool that is provided as part of the USETOOLS
 		TOOL_<tool> variables should refer to tools that are
 		already installed on the host system.
 
-Various mk.conf(5) variables control the NetBSD system build.
+Various mk.conf(5) variables control the BlueberryBSD system build.
 These should not be set by Makefiles; they're for the user to define
 in MAKECONF (see mk.conf(5) or <bsd.own.mk> documented below) or on
 the make(1) command line.
@@ -1863,7 +1863,7 @@ AFLAGS		Options to ${CC} when compiling or linking .s or .S
 BUILDSEED	g++(1) uses random numbers when compiling C++ code.  This
 		variable seeds the g++(1) random number generator using
 		-frandom-seed with this value.  By default, this variable is
-		set to "NetBSD-(majorversion)".  Using a fixed value causes
+		set to "BlueberryBSD-(majorversion)".  Using a fixed value causes
 		C++ binaries to be the same when built from the same sources,
 		resulting in identical (reproducible) builds.  Additional
 		information is available in the g++(1) documentation of
