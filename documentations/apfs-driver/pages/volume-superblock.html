@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>APFS Driver: Volume Superblock</title>
+  <link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<header>
+  <h1>Volume Superblock</h1>
+  <p>NetBSD APFS driver: <code>apfs_superblock_t</code> and how the volume superblock is copied into and staged from <code>am_sb</code>.</p>
+  <nav>
+    <a href="../index.html">Back to APFS driver index</a>
+  </nav>
+</header>
+
+<main>
+
+<section id="apple-reference">
+  <h2>Apple reference concept</h2>
+  <p>
+    The Apple File System Reference (<code>apfs_ref.txt</code>) defines the volume superblock as <strong>apfs_superblock_t</strong> (table of contents p. 51; struct definition at <code>apfs_ref.txt:1718</code>). Related headings are <strong>Volume Roles</strong> (table of contents p. 63), <strong>Optional Volume Feature Flags</strong> (p. 67), and <strong>Incompatible Volume Feature Flags</strong> (p. 68). The page numbers are the table of contents values, not verified against the printed pages.
+  </p>
+  <p>
+    The spec's struct definition (line 1718) was located, but the field-by-field comparison below is not complete. The incompatible flag names <code>APFS_INCOMPAT_CASE_INSENSITIVE</code> and <code>APFS_INCOMPAT_NORMALIZATION_INSENSITIVE</code> were not confirmed against the spec text in this pass, because the grep result was capped at 12 matches.
+  </p>
+</section>
+
+<section id="on-disk-structures">
+  <h2>On-disk structures</h2>
+  <p>
+    The struct is <code>apfs_superblock_t</code>, defined in <code>sys/fs/apfs/apfs.h</code> at lines 169-222 (tag <code>apfs_superblock</code>). It is declared without <code>__attribute__((packed))</code>. The sizes below are the declared C types; the byte offsets are not computed in this pass.
+  </p>
+  <table>
+    <thead>
+      <tr><th>Field</th><th>Declared type</th><th>Driver use (where seen)</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>apfs_o</code></td><td><code>obj_phys_t</code></td><td>Object header; <code>o_oid</code>, <code>o_type</code>, and <code>o_subtype</code> are read in <code>apfs_tx_stage_superblock</code> (<code>apfs_subr.c:4500-4503</code>)</td></tr>
+      <tr><td><code>apfs_magic</code>, <code>apfs_fs_index</code></td><td><code>uint32_t</code></td><td>Not read in the paths reviewed</td></tr>
+      <tr><td><code>apfs_features</code>, <code>apfs_readonly_compatible_features</code>, <code>apfs_incompatible_features</code></td><td><code>uint64_t</code></td><td><code>apfs_incompatible_features</code> is tested for <code>APFS_INCOMPAT_CASE_INSENSITIVE</code> and <code>APFS_INCOMPAT_NORMALIZATION_INSENSITIVE</code> in <code>apfs_create_file</code> (<code>apfs_subr.c:4758-4769</code>) and <code>apfs_create_symlink</code> (<code>:5585-5595</code>)</td></tr>
+      <tr><td><code>apfs_fs_reserve_block_count</code>, <code>apfs_fs_quota_block_count</code>, <code>apfs_fs_alloc_count</code></td><td><code>uint64_t</code></td><td>Not read in the paths reviewed</td></tr>
+      <tr><td><code>apfs_omap_oid</code></td><td><code>oid_t</code></td><td>Volume object map; read in <code>apfs_create_file</code> (<code>apfs_subr.c:4809</code>) and passed as <code>omap_oid</code> to <code>apfs_btree_insert_record</code></td></tr>
+      <tr><td><code>apfs_root_tree_oid</code></td><td><code>oid_t</code></td><td>Root of the fs-tree; read in <code>apfs_create_file</code> (<code>:4808</code>) and <code>apfs_truncate_file</code> (<code>apfs_subr.c:5551</code>), stored back in <code>apfs_create_file</code> (<code>:4845</code>) and in the unlink wrapper (<code>:5533</code>)</td></tr>
+      <tr><td><code>apfs_next_obj_id</code></td><td><code>uint64_t</code></td><td>Read and incremented in <code>apfs_create_file</code> (<code>:4784-4785</code>) and <code>apfs_create_symlink</code> (<code>:5607-5608</code>)</td></tr>
+      <tr><td><code>apfs_num_files</code></td><td><code>uint64_t</code></td><td>Incremented in <code>apfs_create_file</code> (<code>:4843-4844</code>)</td></tr>
+      <tr><td><code>apfs_fs_flags</code>, <code>apfs_role</code></td><td><code>uint64_t</code>, <code>uint16_t</code></td><td>Declared; not read in the paths reviewed</td></tr>
+      <tr><td><code>apfs_extentref_tree_oid</code>, <code>apfs_snap_meta_tree_oid</code>, <code>apfs_fext_tree_oid</code>, <code>apfs_integrity_meta_oid</code></td><td><code>oid_t</code></td><td>Declared; not read in the paths reviewed</td></tr>
+    </tbody>
+  </table>
+  <p>
+    The in-memory copy lives in <code>struct apfsmount</code> as <code>am_sb</code> (<code>apfs.h</code>, the <code>struct apfsmount</code> definition). Mutations are made to <code>am_sb</code> in memory; the on-disk copy is produced only by <code>apfs_tx_stage_superblock</code>.
+  </p>
+</section>
+
+<section id="netbsd-implementation">
+  <h2>NetBSD implementation</h2>
+
+  <h3>Where <code>am_sb</code> is changed</h3>
+  <ul>
+    <li><strong>Create file.</strong> <code>apfs_create_file</code> (<code>apfs_subr.c:4752</code>) advances <code>apfs_next_obj_id</code> (line 4785) and <code>apfs_num_files</code> (line 4844), stores the new root at line 4845, then calls <code>apfs_tx_commit</code> (line 4847).</li>
+    <li><strong>Create symlink.</strong> <code>apfs_create_symlink</code> (<code>apfs_subr.c:5577</code>) advances <code>apfs_next_obj_id</code> at lines 5607-5608 and allocates a block for the target string.</li>
+    <li><strong>Unlink.</strong> The unlink wrapper (<code>apfs_subr.c</code> around line 5520) reads the root at line 5525 and stores it back at line 5533 before committing at line 5534.</li>
+    <li><strong>Truncate.</strong> <code>apfs_truncate_file</code> (<code>apfs_subr.c:5537</code>) reads the root at line 5551 but does not store it back to <code>am_sb</code>. See the limitations below.</li>
+  </ul>
+
+  <h3>Commit-time staging: <code>apfs_tx_stage_superblock</code> (<code>apfs_subr.c:4484-4530</code>)</h3>
+  <ol>
+    <li>Returns 0 without writing when <code>tx_sb_snapshot</code> is byte-identical to <code>am_sb</code> (lines 4496-4498).</li>
+    <li>Reads <code>o_oid</code>, <code>o_type</code>, and <code>o_subtype</code> from <code>am_sb.apfs_o</code> and <code>nx_omap_oid</code> from <code>am_nx</code> (lines 4500-4503). Returns <code>EINVAL</code> if the volume oid or container omap is zero, or if the type is not <code>OBJ_FS</code> (lines 4504-4506).</li>
+    <li>Allocates one block with <code>apfs_tx_alloc_block</code> (line 4508) and gets its buffer with <code>apfs_getblk</code> (line 4511).</li>
+    <li>Copies <code>am_sb</code> into a local <code>new_sb</code>, sets its object header with <code>apfs_obj_init</code> (line 4517), clears the buffer, copies the struct in, and sets the checksum with <code>apfs_obj_set_cksum</code> (lines 4518-4521).</li>
+    <li>Writes the block with <code>apfs_bwrite</code> (line 4524).</li>
+    <li>Copies <code>new_sb</code> over <code>amp-&gt;am_sb</code> at line 4528, then calls <code>apfs_omap_update</code> at line 4529 to point the volume's object-map entry at the new block.</li>
+  </ol>
+
+  <h3>Call order in <code>apfs_tx_commit</code> (<code>apfs_subr.c:4532</code>)</h3>
+  <ol>
+    <li>Requires <code>tx_state == APFS_TX_STATE_ACTIVE</code> (line 4543).</li>
+    <li>Calls <code>apfs_tx_stage_superblock</code> first (line 4559) and aborts on error (line 4563).</li>
+    <li>Calls <code>apfs_spaceman_tx_update</code> (line 4568), which writes the Space Manager and the free-queue tree for <code>tx_frees</code>.</li>
+    <li>Sizes the checkpoint map from <code>tx_map_count</code> (lines 4576-4585) and returns <code>ENOSPC</code> if the descriptor ring is full (lines 4587-4591).</li>
+    <li>Checks ring slots against <code>am_fq_oldest_xid</code> (lines 4595-4600) before writing.</li>
+  </ol>
+
+  <h3>Locking and buffers</h3>
+  <ul>
+    <li>The commit path releases <code>am_lock</code> at line 4746 at the end of <code>apfs_tx_commit</code>. The lock acquisition earlier in the function was not read in this pass.</li>
+    <li>The new superblock is written through <code>apfs_getblk</code> and <code>apfs_bwrite</code> into a block allocated for this transaction.</li>
+  </ul>
+</section>
+
+<section id="read-only-vs-read-write">
+  <h2>Read-only vs read-write behavior</h2>
+  <table>
+    <thead>
+      <tr><th>Aspect</th><th>Read-only mount</th><th>Read-write mount</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Mutating vnode operations</td><td><code>apfs_vop_setattr</code> returns <code>EROFS</code> when <code>MNT_RDONLY</code> is set (<code>apfs_vnops.c:428-429</code>)</td><td>Mutating operations reach the transaction code</td></tr>
+      <tr><td><code>apfs_tx_stage_superblock</code></td><td>Not reached by the read paths reviewed</td><td>Runs on every commit whose <code>am_sb</code> differs from the snapshot</td></tr>
+    </tbody>
+  </table>
+  <p>The mount path and <code>vfs_sync</code> were not read in this pass, so the read-only behavior of those functions is not described here.</p>
+</section>
+
+<section id="known-limitations">
+  <h2>Known limitations and open questions</h2>
+  <ul>
+    <li><strong>Early <code>am_sb</code> update.</strong> <code>apfs_tx_stage_superblock</code> copies the new superblock into <code>am_sb</code> at line 4528, before <code>apfs_spaceman_tx_update</code> (line 4568) and the checkpoint write run. If a later commit stage fails, <code>apfs_tx_abort</code> restores <code>am_sb</code> from <code>tx_sb_snapshot</code> (<code>apfs_subr.c:3927-3928</code>), so the in-memory superblock is rolled back. The on-disk superblock block written at line 4524 is not reclaimed by the abort path that was read.</li>
+    <li><strong>Root updates outside a commit.</strong> <code>apfs_create_file</code> stores the new <code>apfs_root_tree_oid</code> into <code>am_sb</code> at line 4845 and then commits. <code>apfs_truncate_file_extents</code> (<code>apfs_subr.c:5040-5092</code>) works on a local <code>root_tree_oid</code> and does not write <code>am_sb</code>; the file-extents page describes this in full.</li>
+    <li><strong>Counters before commit.</strong> <code>apfs_create_file</code> increments <code>apfs_next_obj_id</code> (line 4785) and <code>apfs_num_files</code> (line 4844) in <code>am_sb</code>. Its insert-failure paths call <code>apfs_tx_abort</code>, which restores the snapshot, so these counters are rolled back on those errors. Failure after <code>apfs_tx_commit</code> is not covered by this rollback.</li>
+    <li><strong>Unverified against the spec heading.</strong> The spec's own <code>apfs_superblock_t</code> entry was not located, so per-field comparison with the Apple text is still open.</li>
+  </ul>
+</section>
+
+<section id="related">
+  <h2>Related pages</h2>
+  <ul>
+    <li><a href="filesystem-tree.html">File-system tree</a></li>
+    <li><a href="btree-nodes.html">B-tree nodes</a></li>
+    <li><a href="transactions-and-reservations.html">Transactions and reservations</a></li>
+    <li><a href="../index.html">Index</a></li>
+  </ul>
+</section>
+
+</main>
+
+<footer>
+  <p><a href="../index.html">Back to APFS driver index</a></p>
+</footer>
+</body>
+</html>

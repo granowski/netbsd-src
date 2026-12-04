@@ -9,6 +9,7 @@
 #include <sys/dirent.h>
 #include <sys/kmem.h>
 #include <sys/endian.h>
+#include <sys/kauth.h>
 
 #include <miscfs/genfs/genfs.h>
 #include <miscfs/genfs/genfs_node.h>
@@ -322,7 +323,8 @@ apfs_vop_create(void *v)
 	APFS_TRACE("vop_create begin dir=0x%llx name=%s\n",
 	    (unsigned long long)dnode->a_oid, name_buf);
 	error = apfs_create_file(amp, dnode->a_oid, name_buf, vap->va_mode,
-	    vap->va_uid, vap->va_gid, &new_ino_oid);
+	    kauth_cred_geteuid(cnp->cn_cred), kauth_cred_getegid(cnp->cn_cred),
+	    &new_ino_oid);
 	if (error != 0) {
 		APFS_TRACE("vop_create failed name=%s error=%d\n", name_buf,
 		    error);
@@ -425,6 +427,29 @@ apfs_vop_setattr(void *v)
 
 	if (vp->v_mount->mnt_flag & MNT_RDONLY)
 		return EROFS;
+
+	if (kauth_cred_geteuid(ap->a_cred) != 0) {
+		if (vap->va_uid != (uid_t)VNOVAL || vap->va_gid != (gid_t)VNOVAL) {
+			uid_t new_uid = vap->va_uid != (uid_t)VNOVAL ?
+			    vap->va_uid : (uid_t)apnode->a_ino.owner;
+			gid_t new_gid = vap->va_gid != (gid_t)VNOVAL ?
+			    vap->va_gid : (gid_t)apnode->a_ino.group;
+
+			error = genfs_can_chown(vp, ap->a_cred,
+			    (uid_t)apnode->a_ino.owner,
+			    (gid_t)apnode->a_ino.group, new_uid, new_gid);
+			if (error != 0)
+				return error;
+		}
+
+		if (vap->va_mode != (mode_t)VNOVAL) {
+			error = genfs_can_chmod(vp, ap->a_cred,
+			    (uid_t)apnode->a_ino.owner,
+			    (gid_t)apnode->a_ino.group, vap->va_mode);
+			if (error != 0)
+				return error;
+		}
+	}
 
 	if (vap->va_size != VNOVAL) {
 		if (vp->v_type == VDIR)

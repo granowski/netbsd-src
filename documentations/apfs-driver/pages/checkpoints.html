@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>APFS Driver: Checkpoints</title>
+  <link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<header>
+  <h1>Checkpoints</h1>
+  <p>NetBSD APFS driver: the checkpoint descriptor ring, checkpoint mapping blocks, and how the driver selects and searches them.</p>
+  <nav>
+    <a href="../index.html">Back to APFS driver index</a>
+  </nav>
+</header>
+
+<main>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <p>
+    The Apple File System Reference (p. 26) describes a checkpoint as a set of blocks that together hold one consistent
+    state of the container. A checkpoint is made of a container superblock, zero or more checkpoint mapping blocks
+    (<code>checkpoint_map_phys_t</code>), and the ephemeral objects they list. The superblock and mapping blocks sit in a
+    checkpoint descriptor area, a ring buffer stored as an array. The ephemeral objects sit in a separate checkpoint data area.
+  </p>
+  <p>
+    Each checkpoint mapping lists one ephemeral or physical object by its type, subtype, size, OID, optional
+    volume OID (<code>cpm_fs_oid</code>), and physical address. The reference's mount procedure walks the ring, selects the
+    superblock with the largest transaction identifier that passes its checks, and uses the mapping blocks that belong to that
+    superblock (p. 26, step 4). Walking backward from the latest superblock can wrap from the last ring block to the first.
+  </p>
+</section>
+
+<section id="netbsd-implementation">
+  <h2>Implementation in NetBSD</h2>
+
+  <h3>On-disk structures (<code>sys/fs/apfs/apfs.h</code>)</h3>
+  <ul>
+    <li><code>checkpoint_mapping_t</code> is defined at apfs.h lines 255 to 263. Its fields are <code>cpm_type</code>, <code>cpm_subtype</code>, <code>cpm_size</code>, <code>cpm_pad</code> (four <code>uint32_t</code> values, 16 bytes), then <code>cpm_fs_oid</code>, <code>cpm_oid</code>, and <code>cpm_paddr</code> (three 8-byte values). The size is 40 bytes, computed from the declaration and not checked with <code>sizeof</code>.</li>
+    <li><code>checkpoint_map_phys_t</code> is defined at apfs.h lines 265 to 270. It starts with the 32-byte <code>cpm_o</code> header, then <code>cpm_flags</code> and <code>cpm_count</code>, then the flexible array <code>cpm_map[0]</code>. The first mapping therefore starts at byte 40 of the block.</li>
+    <li>The superblock fields that describe the ring are <code>nx_xp_desc_blocks</code>, <code>nx_xp_desc_base</code>, <code>nx_xp_desc_index</code>, and <code>nx_xp_desc_len</code>. See the <a href="container-superblock.html">container superblock page</a> for the offsets.</li>
+  </ul>
+
+  <h3>Selection at mount (<code>sys/fs/apfs/apfs_subr.c</code>, <code>apfs_select_checkpoint</code>, lines 418 to 569)</h3>
+  <ul>
+    <li>Lines 428 to 444 copy <code>amp-&gt;am_nx</code>, check that the ring is non-empty, and check that the base and ring lie inside the container. Line 443 returns <code>EINVAL</code> on failure.</li>
+    <li>Lines 446 to 559 read each slot of the ring with <code>apfs_bread</code>. A slot whose type is not <code>OBJ_CONTAINER_SUPERBLOCK</code> is skipped (lines 460 to 476). A read error is logged and the slot is skipped (lines 452 to 458).</li>
+    <li>For a superblock candidate, the driver checks, in order: magic (lines 477 to 485), block size against <code>am_block_size</code> (486 to 494), checksum (495 to 503), <code>nx_max_file_systems</code> (506 to 515), <code>nx_block_count</code> against block zero (516 to 524), <code>nx_xp_desc_base</code> against the base in use (525 to 533), and <code>nx_xp_desc_blocks</code> against <code>desc_blocks</code> (534 to 541).</li>
+    <li>Line 542 calls <code>apfs_checkpoint_maps_valid</code> with the candidate, the ring length, the slot index, the XID, and an out-parameter <code>candidate_degraded</code>. A candidate whose maps are invalid is rejected (lines 544 to 548).</li>
+    <li>A candidate that passes is kept if its XID is the largest so far. The message on lines 555 to 558 reports "degraded: missing ephemeral objects" for a candidate with <code>candidate_degraded</code> set.</li>
+    <li>Lines 561 to 568 store the winning superblock in <code>am_nx</code> and set <code>am_desc_blocks</code>, <code>am_checkpoint_xid</code>, and <code>am_checkpoint_degraded</code>. If no candidate passes, the function returns <code>EINVAL</code>, and <code>apfs_mount</code> fails (apfs_vfsops.c lines 313 to 320).</li>
+  </ul>
+
+  <h3>Lookup of mapped objects (<code>sys/fs/apfs/apfs_subr.c</code>, <code>apfs_checkpoint_lookup</code>, lines 571 to 626)</h3>
+  <ul>
+    <li>Lines 580 to 583 read <code>nx_xp_desc_base</code>, <code>nx_block_count</code>, <code>nx_xp_desc_index</code>, and <code>nx_xp_desc_len</code> from <code>am_nx</code>. Lines 584 to 587 reject an index or length outside the ring, or a ring that runs past the end of the container.</li>
+    <li>Line 589 computes <code>capacity</code> as the number of mappings that fit in one block after the 40-byte header.</li>
+    <li>The loop at lines 591 to 625 visits <code>desc_len</code> slots starting at <code>desc_index</code>. The index wraps at <code>am_desc_blocks</code> (lines 592 to 593), which matches the wrap rule in the spec.</li>
+    <li>Each slot is read with <code>apfs_bread</code>. A block whose type is not <code>OBJ_CHECKPOINT_MAP</code>, or whose XID is not <code>am_checkpoint_xid</code>, is skipped (lines 599 to 604). A block with a bad checksum returns <code>EINVAL</code> (lines 605 to 608). A count above <code>capacity</code> also returns <code>EINVAL</code> (lines 609 to 613).</li>
+    <li>Lines 614 to 623 match an entry when both <code>cpm_oid</code> and <code>cpm_fs_oid</code> equal the requested pair. The match returns <code>cpm_paddr</code>. If no match is found after the loop, the function returns <code>ENOENT</code> (line 626).</li>
+    <li>The caller <code>apfs_omap_object_paddr</code> (apfs_subr.c line 1620 onward) checks the transaction's staged mappings first, then calls this function with <code>fs_oid</code> set to 0. Its handling of <code>ENOENT</code> is covered on the <a href="object-maps.html">object maps page</a>.</li>
+  </ul>
+
+  <figure class="diagram">
+    <img src="../images/checkpoints.svg" alt="Checkpoint descriptor ring: slots holding superblocks and mapping blocks, the wrap from the last slot to the first, and the lookup that scans the mapping blocks of the selected checkpoint">
+    <figcaption>Checkpoint ring as the driver reads it. Selection picks the superblock with the largest valid XID; lookup scans the mapping blocks of that XID, wrapping at the ring length.</figcaption>
+  </figure>
+</section>
+
+<section id="read-only-vs-read-write">
+  <h2>Read-only vs read-write behavior</h2>
+  <p>
+    Selection and lookup do not read the mount flags. The degraded flag set by selection is checked only in <code>apfs_mount</code>
+    (apfs_vfsops.c lines 321 to 330): a read-write mount is refused with <code>EROFS</code>, and a read-only mount continues.
+    The driver does not write new checkpoints in the code read for this page. The write side of the checkpoint ring was not traced.
+  </p>
+</section>
+
+<section id="locking-and-ordering">
+  <h2>Locking and ordering</h2>
+  <ul>
+    <li>Selection runs in <code>apfs_mount</code> before the mount is published. It takes no lock. Each slot is read and released in turn.</li>
+    <li>Lookup takes no lock in the code read. It reads through <code>apfs_bread</code> and releases each buffer before the next iteration (lines 602, 606, 620, 624). Callers hold whatever lock they need.</li>
+    <li>Lookup returns the checkpoint in <code>am_nx</code> as it was after selection. It does not re-read the block-zero copy.</li>
+  </ul>
+</section>
+
+<section id="limits">
+  <h2>Limits and what is not implemented</h2>
+  <ul>
+    <li><strong>Non-contiguous descriptor area is not handled.</strong> The spec (p. 30) says that if the high bit of <code>nx_xp_desc_blocks</code> is set, <code>nx_xp_desc_base</code> holds the OID of a B-tree that maps the ring. Selection compares the raw field (apfs_subr.c line 534) and treats the base as a block address (line 525). Lookup uses the same contiguous arithmetic (lines 580 and 592 to 595).</li>
+    <li><strong>Non-contiguous data area is not handled.</strong> The spec (p. 30) gives the same rule for <code>nx_xp_data_blocks</code> and <code>nx_xp_data_base</code>. The driver does not read those fields in the code examined.</li>
+    <li><strong>Checkpoint data area is not read here.</strong> Lookup returns a physical address from the mapping block. Reading the ephemeral object at that address is not covered by the code examined for this page.</li>
+    <li><strong>Malformed ephemeral objects are not traced.</strong> The spec (p. 26, step 5) says a malformed ephemeral object makes the checkpoint malformed, and the reader should fall back to an older checkpoint. The driver's degraded flag is set for missing ephemeral objects (apfs_subr.c lines 555 to 558). The body of <code>apfs_checkpoint_maps_valid</code> was not located, so the handling of a malformed object is not verified.</li>
+    <li><strong>Mapping flags are not checked.</strong> <code>cpm_flags</code> and the per-mapping type and subtype are not checked by lookup. Lookup matches only OID and volume OID.</li>
+    <li><strong>No fallback to an older checkpoint after a lookup failure.</strong> Once selection picks a superblock, lookup uses only that checkpoint. A later malformed mapping block returns <code>EINVAL</code>, and no older checkpoint is tried.</li>
+  </ul>
+</section>
+
+<section id="open-questions">
+  <h2>Open questions</h2>
+  <ul>
+    <li>Where <code>desc_blocks</code> in <code>apfs_select_checkpoint</code> is assigned from <code>nx_xp_desc_blocks</code>, and whether the high bit is masked there, was not traced. The comparison at line 534 uses the same variable, so the masked or unmasked value matters for every candidate.</li>
+    <li>The body of <code>apfs_checkpoint_maps_valid</code> was not read. Its checks on each mapping, and what sets <code>candidate_degraded</code>, are not verified.</li>
+    <li>The driver's read of the checkpoint data area, and the path that turns a checkpoint mapping into an in-memory object, were not traced.</li>
+    <li>The lookup loop checks <code>o_xid</code> of each mapping block against <code>am_checkpoint_xid</code>. The spec's rule for which mapping blocks belong to the superblock (p. 26, note) was not compared line by line with this check.</li>
+  </ul>
+</section>
+
+<section id="related">
+  <h2>Related pages</h2>
+  <ul>
+    <li><a href="container-superblock.html">Container superblock</a></li>
+    <li><a href="object-model.html">Object model</a></li>
+    <li><a href="object-maps.html">Object maps</a></li>
+    <li><a href="commit-path.html">Commit path</a></li>
+    <li><a href="mount-and-unmount.html">Mount and unmount lifecycle</a></li>
+  </ul>
+</section>
+
+</main>
+
+<footer>
+  <p><a href="../index.html">Back to APFS driver index</a></p>
+</footer>
+</body>
+</html>

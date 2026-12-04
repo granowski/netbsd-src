@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 620" width="1000" height="620" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arr" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#2f58a8"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1000" height="620" fill="#ffffff"/>
+  <text x="500" y="36" text-anchor="middle" font-size="22" font-weight="bold" fill="#22386e">Inode record and drec record: how a name reaches an inode</text>
+
+  <g class="uml">
+    <rect x="40" y="70" width="280" height="200" rx="6" fill="#e6f1fb" stroke="#a9c9ea" stroke-width="2"/>
+    <text x="180" y="100" text-anchor="middle" font-size="17" font-weight="bold" fill="#22386e">Directory inode D</text>
+    <text x="180" y="128" text-anchor="middle" font-size="13" fill="#1c2a4a">key: (D, TYPE_INODE)</text>
+    <text x="180" y="150" text-anchor="middle" font-size="13" fill="#1c2a4a">j_inode_val_t</text>
+    <text x="180" y="172" text-anchor="middle" font-size="13" fill="#1c2a4a">parent_id, private_id</text>
+    <text x="180" y="194" text-anchor="middle" font-size="13" fill="#1c2a4a">nchildren, mode (S_IFDIR)</text>
+    <text x="180" y="216" text-anchor="middle" font-size="13" fill="#1c2a4a">owner, group, times</text>
+    <text x="180" y="248" text-anchor="middle" font-size="12" fill="#3f5a8a">apfs.h lines 393 to 414</text>
+  </g>
+
+  <g class="uml">
+    <rect x="360" y="70" width="280" height="200" rx="6" fill="#e6f1fb" stroke="#a9c9ea" stroke-width="2"/>
+    <text x="500" y="100" text-anchor="middle" font-size="17" font-weight="bold" fill="#22386e">drec record in D</text>
+    <text x="500" y="128" text-anchor="middle" font-size="13" fill="#1c2a4a">key: (D, TYPE_DIR_REC)</text>
+    <text x="500" y="150" text-anchor="middle" font-size="13" fill="#1c2a4a">name_len_and_hash, name</text>
+    <text x="500" y="172" text-anchor="middle" font-size="13" fill="#1c2a4a">value: j_drec_val_t</text>
+    <text x="500" y="194" text-anchor="middle" font-size="13" fill="#1c2a4a">file_id = F, flags (DT_REG)</text>
+    <text x="500" y="248" text-anchor="middle" font-size="12" fill="#3f5a8a">apfs.h lines 442 to 457</text>
+  </g>
+
+  <g class="uml">
+    <rect x="680" y="70" width="280" height="200" rx="6" fill="#e6f1fb" stroke="#a9c9ea" stroke-width="2"/>
+    <text x="820" y="100" text-anchor="middle" font-size="17" font-weight="bold" fill="#22386e">File inode F</text>
+    <text x="820" y="128" text-anchor="middle" font-size="13" fill="#1c2a4a">key: (F, TYPE_INODE)</text>
+    <text x="820" y="150" text-anchor="middle" font-size="13" fill="#1c2a4a">j_inode_val_t</text>
+    <text x="820" y="172" text-anchor="middle" font-size="13" fill="#1c2a4a">parent_id = D, private_id = F</text>
+    <text x="820" y="194" text-anchor="middle" font-size="13" fill="#1c2a4a">mode (S_IFREG), owner, group</text>
+    <text x="820" y="216" text-anchor="middle" font-size="13" fill="#1c2a4a">nlink = 1, uncompressed_size</text>
+    <text x="820" y="248" text-anchor="middle" font-size="12" fill="#3f5a8a">apfs_subr.c lines 4787 to 4816</text>
+  </g>
+
+  <path d="M320,170 L358,170" fill="none" stroke="#2f58a8" stroke-width="2" marker-end="url(#arr)"/>
+  <text x="339" y="160" text-anchor="middle" font-size="12" fill="#2f58a8">dir entry</text>
+  <path d="M640,170 L678,170" fill="none" stroke="#2f58a8" stroke-width="2" marker-end="url(#arr)"/>
+  <text x="659" y="160" text-anchor="middle" font-size="12" fill="#2f58a8">file_id</text>
+
+  <path d="M820,272 L820,320 L180,320 L180,272" fill="none" stroke="#2f58a8" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arr)"/>
+  <text x="500" y="312" text-anchor="middle" font-size="13" fill="#2f58a8">parent_id points back to D; the drec key carries the name, not the inode</text>
+
+  <rect x="40" y="370" width="920" height="200" rx="6" fill="#ffffff" stroke="#4a6fb0" stroke-width="1.5"/>
+  <text x="60" y="400" font-size="15" font-weight="bold" fill="#22386e">Lookup of name N in directory D</text>
+  <text x="60" y="430" font-size="13" fill="#1c2a4a">1. Hash N with apfs_name_hash (apfs_vnops.c lines 149 to 206)</text>
+  <text x="60" y="454" font-size="13" fill="#1c2a4a">2. Build key (D, TYPE_DIR_REC) with name_len_and_hash and the NUL-terminated name (apfs_vnops.c lines 261 to 267)</text>
+  <text x="60" y="478" font-size="13" fill="#1c2a4a">3. apfs_btree_search over the volume fs-tree (apfs_vnops.c lines 269 to 273)</text>
+  <text x="60" y="502" font-size="13" fill="#1c2a4a">4. file_id from the drec value is passed to vcache_get, which loads inode F (apfs_vnops.c lines 285 to 287)</text>
+  <text x="60" y="540" font-size="12" fill="#3f5a8a">Diagram shows the on-disk records. Keys and values are stored in the fs-tree; the names of the drec key are part of the key.</text>
+</svg>

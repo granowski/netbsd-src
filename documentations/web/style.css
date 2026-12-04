@@ -2,8 +2,8 @@
   color-scheme: light;
   font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI",
     sans-serif;
-  color: #172033;
-  background: #f3f6fb;
+  color: #1c2a4a;
+  background: #e6f1fb;
 }
 
 body {
@@ -14,20 +14,57 @@ body {
 }
 
 header, main, footer {
-  background: #fff;
-  border: 1px solid #dce3ee;
+  background: #ffffff;
+  border: 1px solid #a9c9ea;
   border-radius: 0.75rem;
   padding: 1.25rem 1.5rem;
   margin-bottom: 1rem;
 }
 
-h1, h2, h3 {
-  line-height: 1.25;
-  color: #102a43;
+header {
+  position: relative;
+  overflow: hidden;
+  border-top: 6px solid #3f5fb0;
+  background-color: #ffffff;
+  background-image:
+    radial-gradient(circle at 92% 22%, rgba(63, 95, 176, 0.16) 0 26px, transparent 27px),
+    radial-gradient(circle at 84% 60%, rgba(63, 95, 176, 0.10) 0 18px, transparent 19px),
+    radial-gradient(circle at 97% 78%, rgba(63, 95, 176, 0.12) 0 12px, transparent 13px),
+    radial-gradient(circle at 76% 14%, rgba(92, 107, 192, 0.12) 0 9px, transparent 10px);
 }
 
-a { color: #0756a5; }
-a:focus, a:hover { color: #063b73; }
+header::after {
+  content: "";
+  position: absolute;
+  right: 1.5rem;
+  top: 1rem;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background:
+    radial-gradient(circle at 35% 30%, rgba(255, 255, 255, 0.55) 0 4px, transparent 5px),
+    radial-gradient(circle at 50% 50%, #5c7fd0 0%, #3f5fb0 60%, #22386e 100%);
+  box-shadow: 0 0 0 3px rgba(63, 95, 176, 0.12);
+}
+
+header::before {
+  content: "";
+  position: absolute;
+  right: 1.5rem;
+  top: 0.5rem;
+  width: 10px;
+  height: 6px;
+  border-radius: 0 0 50% 50%;
+  background: #22386e;
+}
+
+h1, h2, h3 {
+  line-height: 1.25;
+  color: #22386e;
+}
+
+a { color: #2f58a8; }
+a:focus, a:hover { color: #1a2f6a; }
 
 nav ul {
   display: flex;
@@ -41,15 +78,15 @@ code, pre {
 }
 
 code {
-  background: #edf2f8;
+  background: #d4e6f8;
   padding: 0.08rem 0.25rem;
   border-radius: 0.2rem;
 }
 
 pre {
   overflow-x: auto;
-  background: #102a43;
-  color: #f0f4f8;
+  background: #22386e;
+  color: #eef4ff;
   padding: 1rem;
   border-radius: 0.5rem;
 }
@@ -61,22 +98,22 @@ table {
 
 th, td {
   text-align: left;
-  border-bottom: 1px solid #dce3ee;
+  border-bottom: 1px solid #a9c9ea;
   padding: 0.55rem;
   vertical-align: top;
 }
 
-th { background: #f3f6fb; }
-.note { border-left: 4px solid #d28b00; padding-left: 1rem; }
-footer { color: #52606d; font-size: 0.9rem; }
+th { background: #d3e5f9; }
+.note { border-left: 4px solid #5c6bc0; padding-left: 1rem; }
+footer { color: #3f5a8a; font-size: 0.9rem; }
 
 .diagram {
   margin: 1.5rem 0;
   overflow-x: auto;
-  border: 1px solid #dce3ee;
+  border: 1px solid #a9c9ea;
   border-radius: 0.5rem;
   padding: 1rem;
-  background: #fbfcfe;
+  background: #f3f8fe;
 }
 
 .diagram svg {
@@ -88,61 +125,61 @@ footer { color: #52606d; font-size: 0.9rem; }
 
 .diagram figcaption {
   margin-top: 0.75rem;
-  color: #52606d;
+  color: #3f5a8a;
   font-size: 0.9rem;
 }
 
 .uml, .sequence {
-  fill: #172033;
+  fill: #1c2a4a;
   font: 14px system-ui, sans-serif;
 }
 
 .uml rect, .sequence .actor rect {
-  fill: #fff;
-  stroke: #44617d;
+  fill: #ffffff;
+  stroke: #4a6fb0;
   stroke-width: 2;
 }
 
 .uml line {
-  stroke: #9aabba;
+  stroke: #93b7e0;
   stroke-width: 1.5;
 }
 
 .uml path, .sequence path {
   fill: none;
-  stroke: #315a7d;
+  stroke: #2f58a8;
   stroke-width: 2;
 }
 
 .uml .arrowhead, .sequence .arrowhead {
-  fill: #315a7d;
+  fill: #2f58a8;
   stroke: none;
 }
 
 .uml .stereotype {
-  fill: #52606d;
+  fill: #3f5a8a;
   font-size: 12px;
 }
 
 .uml .class-name {
-  fill: #102a43;
+  fill: #22386e;
   font-size: 17px;
   font-weight: 700;
 }
 
 .uml .edge-label {
-  fill: #315a7d;
+  fill: #2f58a8;
   font-size: 12px;
 }
 
 .sequence .actor text {
-  fill: #102a43;
+  fill: #22386e;
   font-weight: 650;
   text-anchor: middle;
 }
 
 .sequence .actor line {
-  stroke: #9aabba;
+  stroke: #93b7e0;
   stroke-dasharray: 6 5;
   stroke-width: 1.5;
 }
@@ -152,57 +189,57 @@ footer { color: #52606d; font-size: 0.9rem; }
 }
 
 .sequence .note-box {
-  fill: #fff7db;
-  stroke: #d28b00;
+  fill: #e4ecfa;
+  stroke: #5c6bc0;
   stroke-width: 1.5;
 }
 
 .sequence .note-text {
-  fill: #6b4d00;
+  fill: #243a7a;
   font-size: 13px;
   text-anchor: middle;
 }
 
 .swimlane {
-  fill: #172033;
+  fill: #1c2a4a;
   font: 14px system-ui, sans-serif;
 }
 
 .swimlane .lane-bg {
-  fill: #fff;
-  stroke: #44617d;
+  fill: #ffffff;
+  stroke: #4a6fb0;
   stroke-width: 2;
 }
 
 .swimlane .lane-head {
-  fill: #edf2f8;
+  fill: #d4e6f8;
   stroke: none;
 }
 
 .swimlane .lane-sep {
-  stroke: #c3cfdd;
+  stroke: #a9c9ea;
   stroke-width: 1.5;
 }
 
 .swimlane .lane-label {
-  fill: #102a43;
+  fill: #22386e;
   font-weight: 650;
 }
 
 .swimlane .lane-step {
-  fill: #fff;
-  stroke: #44617d;
+  fill: #ffffff;
+  stroke: #4a6fb0;
   stroke-width: 1.5;
 }
 
 .swimlane path {
   fill: none;
-  stroke: #315a7d;
+  stroke: #2f58a8;
   stroke-width: 2;
 }
 
 .swimlane .arrowhead {
-  fill: #315a7d;
+  fill: #2f58a8;
   stroke: none;
 }
 
@@ -211,18 +248,18 @@ footer { color: #52606d; font-size: 0.9rem; }
 }
 
 .swimlane .lane-note {
-  fill: #52606d;
+  fill: #3f5a8a;
   font-size: 12px;
 }
 
 .swimlane .lane-callout {
-  fill: #fff7db;
-  stroke: #d28b00;
+  fill: #e4ecfa;
+  stroke: #5c6bc0;
   stroke-width: 1.5;
 }
 
 .swimlane .lane-callout-text {
-  fill: #6b4d00;
+  fill: #243a7a;
   font-size: 13px;
   text-anchor: middle;
 }
