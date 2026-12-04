@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000" viewBox="0 0 1000 1000" font-family="sans-serif">
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#3f5fb0"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1000" height="1000" fill="#ffffff"/>
+  <text x="500" y="60" text-anchor="middle" font-size="34" font-weight="bold" fill="#22386e">Transactions and reservations</text>
+
+  <rect x="230" y="100" width="540" height="100" rx="8" fill="#e6f1fb" stroke="#a9c9ea" stroke-width="2"/>
+  <text x="500" y="142" text-anchor="middle" font-size="24" font-weight="bold" fill="#1c2a4a">apfs_tx_begin (apfs_subr.c:3790)</text>
+  <text x="500" y="176" text-anchor="middle" font-size="20" fill="#1c2a4a">takes am_lock, sets xid = checkpoint xid + 1</text>
+
+  <rect x="230" y="250" width="540" height="100" rx="8" fill="#e6f1fb" stroke="#a9c9ea" stroke-width="2"/>
+  <text x="500" y="292" text-anchor="middle" font-size="24" font-weight="bold" fill="#1c2a4a">apfs_tx_alloc_block (apfs_subr.c:3863)</text>
+  <text x="500" y="326" text-anchor="middle" font-size="20" fill="#1c2a4a">calls apfs_resv_alloc (apfs_subr.c:820)</text>
+
+  <rect x="230" y="400" width="540" height="100" rx="8" fill="#3f5fb0" stroke="#22386e" stroke-width="2"/>
+  <text x="500" y="442" text-anchor="middle" font-size="24" font-weight="bold" fill="#ffffff">Per-transaction reservation list</text>
+  <text x="500" y="476" text-anchor="middle" font-size="20" fill="#ffffff">tx_resv.rt_entries mirrors global rp_entries</text>
+
+  <rect x="40" y="570" width="420" height="120" rx="8" fill="#ffffff" stroke="#22386e" stroke-width="2"/>
+  <text x="250" y="612" text-anchor="middle" font-size="22" font-weight="bold" fill="#22386e">apfs_tx_commit (4533)</text>
+  <text x="250" y="644" text-anchor="middle" font-size="19" fill="#1c2a4a">success: matching pool entries removed</text>
+  <text x="250" y="670" text-anchor="middle" font-size="19" fill="#1c2a4a">(lines 4715 to 4742)</text>
+
+  <rect x="540" y="570" width="420" height="120" rx="8" fill="#ffffff" stroke="#22386e" stroke-width="2"/>
+  <text x="750" y="612" text-anchor="middle" font-size="22" font-weight="bold" fill="#22386e">apfs_tx_abort (3917)</text>
+  <text x="750" y="644" text-anchor="middle" font-size="19" fill="#1c2a4a">calls apfs_resv_abort (1082)</text>
+  <text x="750" y="670" text-anchor="middle" font-size="19" fill="#1c2a4a">restores snapshots, then state ABORTED</text>
+
+  <rect x="230" y="760" width="540" height="110" rx="8" fill="#e6f1fb" stroke="#a9c9ea" stroke-width="2"/>
+  <text x="500" y="802" text-anchor="middle" font-size="24" font-weight="bold" fill="#1c2a4a">Global pool rp_entries, rp_total_reserved</text>
+  <text x="500" y="836" text-anchor="middle" font-size="20" fill="#1c2a4a">guarded by rp_lock; am_lock released at 4746 or 3941</text>
+
+  <line x1="500" y1="200" x2="500" y2="248" stroke="#3f5fb0" stroke-width="3" marker-end="url(#arrow)"/>
+  <line x1="500" y1="350" x2="500" y2="398" stroke="#3f5fb0" stroke-width="3" marker-end="url(#arrow)"/>
+  <line x1="420" y1="500" x2="250" y2="568" stroke="#3f5fb0" stroke-width="3" marker-end="url(#arrow)"/>
+  <line x1="580" y1="500" x2="750" y2="568" stroke="#3f5fb0" stroke-width="3" marker-end="url(#arrow)"/>
+  <line x1="250" y1="690" x2="400" y2="758" stroke="#3f5fb0" stroke-width="3" marker-end="url(#arrow)"/>
+  <line x1="750" y1="690" x2="600" y2="758" stroke="#3f5fb0" stroke-width="3" marker-end="url(#arrow)"/>
+
+  <text x="500" y="940" text-anchor="middle" font-size="20" fill="#22386e">Reservations are drawn from the pool and must be removed on commit or abort.</text>
+</svg>

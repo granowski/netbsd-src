@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 460" role="img" aria-labelledby="omap-title omap-desc">
+  <title id="omap-title">Object map resolution order</title>
+  <desc id="omap-desc">Resolution of a virtual OID: staged transaction entries, checkpoint mapping lookup, container object map B-tree search by OID and XID, value check, and the fallback that uses the OID as an address.</desc>
+  <g class="uml">
+    <rect x="20" y="30" width="200" height="60" rx="6"/>
+    <text class="class-name" x="120" y="55" text-anchor="middle">Staged entries</text>
+    <text x="120" y="75" text-anchor="middle" font-size="12">tx_omaps, tx_mappings</text>
+
+    <rect x="260" y="30" width="200" height="60" rx="6"/>
+    <text class="class-name" x="360" y="55" text-anchor="middle">Checkpoint lookup</text>
+    <text x="360" y="75" text-anchor="middle" font-size="12">apfs_checkpoint_lookup</text>
+
+    <rect x="500" y="30" width="200" height="60" rx="6"/>
+    <text class="class-name" x="600" y="55" text-anchor="middle">Container omap</text>
+    <text x="600" y="75" text-anchor="middle" font-size="12">B-tree by (OID, XID)</text>
+
+    <rect x="500" y="200" width="200" height="60" rx="6"/>
+    <text class="class-name" x="600" y="225" text-anchor="middle">Value check</text>
+    <text x="600" y="245" text-anchor="middle" font-size="12">deleted, encrypted, range</text>
+
+    <rect x="260" y="200" width="200" height="60" rx="6"/>
+    <text class="class-name" x="360" y="225" text-anchor="middle">OID as address</text>
+    <text x="360" y="245" text-anchor="middle" font-size="12">fallback, range-checked</text>
+
+    <rect x="260" y="340" width="200" height="60" rx="6"/>
+    <text class="class-name" x="360" y="365" text-anchor="middle">Result</text>
+    <text x="360" y="385" text-anchor="middle" font-size="12">paddr to caller</text>
+  </g>
+
+  <g class="uml">
+    <path d="M220 60 L256 60"/>
+    <path d="M460 60 L496 60"/>
+    <path d="M600 90 L600 196"/>
+    <path d="M600 260 L600 370 L464 370"/>
+    <path d="M330 90 L330 196"/>
+    <path d="M360 260 L360 336" stroke-dasharray="6 4"/>
+    <path d="M120 90 L120 370 L256 370" stroke-dasharray="6 4"/>
+  </g>
+
+  <g class="uml">
+    <text class="edge-label" x="226" y="52">miss</text>
+    <text class="edge-label" x="462" y="52">ENOENT</text>
+    <text class="edge-label" x="608" y="150">found</text>
+    <text class="edge-label" x="608" y="330">valid</text>
+    <text class="edge-label" x="336" y="150">no omap or search fails</text>
+    <text class="edge-label" x="366" y="300">fallback</text>
+    <text class="edge-label" x="126" y="230">hit</text>
+  </g>
+
+  <text x="20" y="438" font-size="13" fill="#3f5a8a">Staged entries are checked only when a transaction is passed. The public lookup passes no transaction.</text>
+</svg>

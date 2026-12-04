@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 800" width="800" height="800">
+  <rect x="0" y="0" width="800" height="800" fill="#ffffff"/>
+  <text x="400" y="50" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="26" font-weight="bold" fill="#1c2a4a">Snapshots, clones, encryption</text>
+  <text x="400" y="82" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="18" fill="#1c2a4a">NetBSD APFS driver: status as read from source</text>
+
+  <rect x="40" y="120" width="720" height="170" rx="12" fill="#e6f1fb" stroke="#3f5fb0" stroke-width="3"/>
+  <text x="70" y="160" font-family="Helvetica, Arial, sans-serif" font-size="22" font-weight="bold" fill="#22386e">Snapshots</text>
+  <text x="70" y="195" font-family="Helvetica, Arial, sans-serif" font-size="18" fill="#1c2a4a">vfs_snapshot = eopnotsupp (apfs_vfsops.c:47)</text>
+  <text x="70" y="225" font-family="Helvetica, Arial, sans-serif" font-size="18" fill="#1c2a4a">Snapshot counters declared (apfs.h:195), never read</text>
+  <rect x="580" y="140" width="160" height="40" rx="8" fill="#22386e"/>
+  <text x="660" y="166" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="16" font-weight="bold" fill="#ffffff">NOT IMPLEMENTED</text>
+
+  <rect x="40" y="320" width="720" height="170" rx="12" fill="#e6f1fb" stroke="#3f5fb0" stroke-width="3"/>
+  <text x="70" y="360" font-family="Helvetica, Arial, sans-serif" font-size="22" font-weight="bold" fill="#22386e">Clones</text>
+  <text x="70" y="395" font-family="Helvetica, Arial, sans-serif" font-size="18" fill="#1c2a4a">Clone fields in the volume superblock (apfs.h:213-214)</text>
+  <text x="70" y="425" font-family="Helvetica, Arial, sans-serif" font-size="18" fill="#1c2a4a">No clone code path in sys/fs/apfs</text>
+  <rect x="580" y="340" width="160" height="40" rx="8" fill="#22386e"/>
+  <text x="660" y="366" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="16" font-weight="bold" fill="#ffffff">NOT IMPLEMENTED</text>
+
+  <rect x="40" y="520" width="720" height="200" rx="12" fill="#e6f1fb" stroke="#3f5fb0" stroke-width="3"/>
+  <text x="70" y="560" font-family="Helvetica, Arial, sans-serif" font-size="22" font-weight="bold" fill="#22386e">Encryption</text>
+  <text x="70" y="595" font-family="Helvetica, Arial, sans-serif" font-size="18" fill="#1c2a4a">Mount refuses encrypted volumes (apfs_vfsops.c:401-408)</text>
+  <text x="70" y="625" font-family="Helvetica, Arial, sans-serif" font-size="18" fill="#1c2a4a">Encrypted omap values return EOPNOTSUPP (apfs_subr.c:1751)</text>
+  <rect x="580" y="540" width="160" height="40" rx="8" fill="#22386e"/>
+  <text x="660" y="566" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="16" font-weight="bold" fill="#ffffff">REFUSED</text>
+  <text x="70" y="675" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#3f5fb0">Driver accepts only volumes with the unencrypted flag set.</text>
+</svg>

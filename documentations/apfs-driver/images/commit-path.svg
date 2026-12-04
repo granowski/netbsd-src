@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000" viewBox="0 0 1000 1000" font-family="sans-serif">
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#3f5fb0"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1000" height="1000" fill="#ffffff"/>
+  <text x="500" y="56" text-anchor="middle" font-size="34" font-weight="bold" fill="#22386e">Commit path: apfs_tx_commit (apfs_subr.c:4533)</text>
+
+  <rect x="290" y="90" width="420" height="72" rx="8" fill="#e6f1fb" stroke="#a9c9ea" stroke-width="2"/>
+  <text x="500" y="124" text-anchor="middle" font-size="21" font-weight="bold" fill="#1c2a4a">1. Stage container superblock</text>
+  <text x="500" y="150" text-anchor="middle" font-size="18" fill="#1c2a4a">apfs_tx_stage_superblock (4559)</text>
+
+  <rect x="290" y="186" width="420" height="72" rx="8" fill="#e6f1fb" stroke="#a9c9ea" stroke-width="2"/>
+  <text x="500" y="220" text-anchor="middle" font-size="21" font-weight="bold" fill="#1c2a4a">2. Space manager update</text>
+  <text x="500" y="246" text-anchor="middle" font-size="18" fill="#1c2a4a">apfs_spaceman_tx_update (4568)</text>
+
+  <rect x="290" y="282" width="420" height="72" rx="8" fill="#ffffff" stroke="#22386e" stroke-width="2"/>
+  <text x="500" y="316" text-anchor="middle" font-size="21" font-weight="bold" fill="#22386e">3. Ring capacity and reclaim gate</text>
+  <text x="500" y="342" text-anchor="middle" font-size="18" fill="#1c2a4a">ENOSPC at 4590 and 4616 (abort)</text>
+
+  <rect x="290" y="378" width="420" height="72" rx="8" fill="#e6f1fb" stroke="#a9c9ea" stroke-width="2"/>
+  <text x="500" y="412" text-anchor="middle" font-size="21" font-weight="bold" fill="#1c2a4a">4. Write checkpoint map blocks</text>
+  <text x="500" y="438" text-anchor="middle" font-size="18" fill="#1c2a4a">apfs_bwrite at 4658, ring slots</text>
+
+  <rect x="290" y="474" width="420" height="72" rx="8" fill="#e6f1fb" stroke="#a9c9ea" stroke-width="2"/>
+  <text x="500" y="508" text-anchor="middle" font-size="21" font-weight="bold" fill="#1c2a4a">5. Write container superblock</text>
+  <text x="500" y="534" text-anchor="middle" font-size="18" fill="#1c2a4a">apfs_bwrite at 4689 (slot after maps)</text>
+
+  <rect x="290" y="570" width="420" height="72" rx="8" fill="#3f5fb0" stroke="#22386e" stroke-width="2"/>
+  <text x="500" y="604" text-anchor="middle" font-size="21" font-weight="bold" fill="#ffffff">6. Cache flush</text>
+  <text x="500" y="630" text-anchor="middle" font-size="18" fill="#ffffff">apfs_cache_flush at 4699</text>
+
+  <rect x="290" y="666" width="420" height="72" rx="8" fill="#e6f1fb" stroke="#a9c9ea" stroke-width="2"/>
+  <text x="500" y="700" text-anchor="middle" font-size="21" font-weight="bold" fill="#1c2a4a">7. Update in-memory state</text>
+  <text x="500" y="726" text-anchor="middle" font-size="18" fill="#1c2a4a">am_checkpoint_xid, am_fq_oldest_xid (4710)</text>
+
+  <rect x="290" y="762" width="420" height="72" rx="8" fill="#e6f1fb" stroke="#a9c9ea" stroke-width="2"/>
+  <text x="500" y="796" text-anchor="middle" font-size="21" font-weight="bold" fill="#1c2a4a">8. Release reservations, unlock</text>
+  <text x="500" y="822" text-anchor="middle" font-size="18" fill="#1c2a4a">rp_lock 4715 to 4742, am_lock 4746</text>
+
+  <line x1="500" y1="162" x2="500" y2="184" stroke="#3f5fb0" stroke-width="3" marker-end="url(#arrow)"/>
+  <line x1="500" y1="258" x2="500" y2="280" stroke="#3f5fb0" stroke-width="3" marker-end="url(#arrow)"/>
+  <line x1="500" y1="354" x2="500" y2="376" stroke="#3f5fb0" stroke-width="3" marker-end="url(#arrow)"/>
+  <line x1="500" y1="450" x2="500" y2="472" stroke="#3f5fb0" stroke-width="3" marker-end="url(#arrow)"/>
+  <line x1="500" y1="546" x2="500" y2="568" stroke="#3f5fb0" stroke-width="3" marker-end="url(#arrow)"/>
+  <line x1="500" y1="642" x2="500" y2="664" stroke="#3f5fb0" stroke-width="3" marker-end="url(#arrow)"/>
+  <line x1="500" y1="738" x2="500" y2="760" stroke="#3f5fb0" stroke-width="3" marker-end="url(#arrow)"/>
+
+  <rect x="740" y="282" width="230" height="72" rx="6" fill="#ffffff" stroke="#a9c9ea" stroke-width="2"/>
+  <text x="855" y="312" text-anchor="middle" font-size="16" fill="#1c2a4a">Failure at any step:</text>
+  <text x="855" y="336" text-anchor="middle" font-size="16" fill="#1c2a4a">apfs_tx_abort (3917)</text>
+
+  <text x="500" y="912" text-anchor="middle" font-size="19" fill="#22386e">Steps 2 to 4 write to ring slots and new blocks. The superblock write at 4689</text>
+  <text x="500" y="938" text-anchor="middle" font-size="19" fill="#22386e">is followed by a cache flush (4699) before in-memory state is updated.</text>
+</svg>

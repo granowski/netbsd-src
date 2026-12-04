@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>APFS write path: free queue and reaper</title>
+<style>
+body { font-family: -apple-system, Helvetica, Arial, sans-serif; max-width: 960px; margin: 2em auto; padding: 0 1em; line-height: 1.5; color: #222; }
+h1 { font-size: 1.8em; }
+h2 { font-size: 1.35em; border-bottom: 1px solid #ccc; padding-bottom: 0.2em; margin-top: 2em; }
+code { background: #f4f4f4; padding: 0 0.25em; border-radius: 3px; }
+pre { background: #f4f4f4; padding: 0.8em; overflow-x: auto; border-radius: 4px; }
+table { border-collapse: collapse; width: 100%; margin: 1em 0; }
+th, td { border: 1px solid #ccc; padding: 0.4em 0.6em; text-align: left; vertical-align: top; }
+th { background: #eee; }
+.note { background: #fff8e1; border-left: 4px solid #f0b400; padding: 0.6em 1em; margin: 1em 0; }
+figure { margin: 1.5em 0; }
+figcaption { font-size: 0.9em; color: #555; }
+</style>
+</head>
+<body>
+
+<h1>APFS write path: free queue and reaper</h1>
+
+<p>This page explains how the NetBSD APFS driver (<code>sys/fs/apfs/apfs_subr.c</code>) decides which blocks become reusable after a commit, how the reaper walks the previous free queue, and how a commit stays all-or-nothing.</p>
+
+<div class="note">
+<strong>Status.</strong> The batched reaper is implemented in <code>apfs_spaceman_tx_update()</code>. It has no chunk, CIB, or reap-span cap. The regression test <code>apfs_failed_commit_releases_space</code> was added to <code>tests/fs/apfs/t_vfs_rw.c</code>, but neither the kernel nor the tests have been built or run on a NetBSD host yet.
+</div>
+
+<h2>1. Terms</h2>
+
+<table>
+<tr><th>Term</th><th>Meaning</th></tr>
+<tr><td>Commit (transaction)</td><td>One atomic update of the volume. It gets an XID (transaction ID) that increases by one per commit.</td></tr>
+<tr><td>Checkpoint</td><td>The on-disk record of a commit: superblock, Space Manager, and checkpoint map. After a crash the driver falls back to the newest valid checkpoint.</td></tr>
+<tr><td>Space Manager (<code>spaceman</code>)</td><td>The structure that points to the chunk-info blocks (CIBs), the per-chunk bitmaps, and the free-queue slots. A set bit means the block is in use.</td></tr>
+<tr><td>Free queue</td><td>A B-tree keyed by <code>(xid, paddr)</code>. Each entry says "blocks starting at <code>paddr</code> were freed by commit <code>xid</code>".</td></tr>
+<tr><td>Pending entry</td><td>A free-queue entry whose blocks may still be referenced by the previous checkpoint, so they cannot be reused yet.</td></tr>
+<tr><td>Reaper</td><td>The step inside each commit that walks the previous free-queue tree and clears the bitmap bits of its entries, which makes those blocks allocatable again.</td></tr>
+</table>
+
+<h2>2. The rule the reaper enforces</h2>
+
+<p>A block freed by commit <em>X</em> may still be read by checkpoint <em>X-1</em>. If a crash happens and the driver falls back to <em>X-1</em>, that checkpoint must still find its data. So the block stays marked as in use until commit <em>X+1</em> is written, because by then <em>X-1</em> is no longer needed.</p>
+
+<ul>
+<li>Commit <em>X</em> records its frees in a new free-queue tree keyed by XID <em>X</em>. It does <strong>not</strong> clear their bitmap bits.</li>
+<li>Commit <em>X+1</em> walks the previous free-queue tree (XID <em>X</em>) and clears those bits in the same transaction.</li>
+</ul>
+
+<figure>
+<svg viewBox="0 0 760 200" xmlns="http://www.w3.org/2000/svg" font-family="Helvetica, Arial, sans-serif" font-size="13">
+  <rect x="10" y="20" width="160" height="60" fill="#e8f0fe" stroke="#333"/>
+  <text x="90" y="45" text-anchor="middle">Commit X</text>
+  <text x="90" y="65" text-anchor="middle">frees blocks B</text>
+  <rect x="300" y="20" width="160" height="60" fill="#e8f0fe" stroke="#333"/>
+  <text x="380" y="45" text-anchor="middle">Commit X+1</text>
+  <text x="380" y="65" text-anchor="middle">reaps entries with XID X</text>
+  <rect x="590" y="20" width="160" height="60" fill="#e6f4ea" stroke="#333"/>
+  <text x="670" y="45" text-anchor="middle">Bitmap</text>
+  <text x="670" y="65" text-anchor="middle">B becomes free</text>
+  <line x1="170" y1="50" x2="300" y2="50" stroke="#333" marker-end="url(#a)"/>
+  <line x1="460" y1="50" x2="590" y2="50" stroke="#333" marker-end="url(#a)"/>
+  <text x="235" y="42" text-anchor="middle" font-size="11">free-queue entry (X, B)</text>
+  <text x="525" y="42" text-anchor="middle" font-size="11">clear bits for B</text>
+  <defs><marker id="a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#333"/></marker></defs>
+  <rect x="10" y="120" width="740" height="60" fill="#fff8e1" stroke="#f0b400"/>
+  <text x="380" y="145" text-anchor="middle">Between X and X+1, B is still marked in use.</text>
+  <text x="380" y="167" text-anchor="middle">Checkpoint X-1 can still read B if a crash happens.</text>
+</svg>
+<figcaption>Figure 1. Blocks freed by commit X become reusable only after commit X+1 reaps them.</figcaption>
+</figure>
+
+<h2>3. What one commit does</h2>
+
+<ol>
+<li><strong>Stage frees.</strong> The write path calls <code>apfs_free_queue_add()</code> for each replaced block. The call stores the span in <code>tx->tx_frees[]</code>, which holds at most <code>APFS_TX_MAX_FREES</code> (16) spans per commit.</li>
+<li><strong>Reap the previous tree.</strong> <code>apfs_spaceman_tx_update()</code> looks up the previous free-queue tree through the checkpoint map and walks it in batches (section 4). Every entry with XID older than the current commit is staged for clearing.</li>
+<li><strong>Set new allocations.</strong> Blocks reserved by the transaction, including the new free-queue tree and the new Space Manager block, get their bits set.</li>
+<li><strong>Write.</strong> Only after the walk and all staging finish are the bitmap blocks, CIBs, free-queue tree, and Space Manager written to freshly allocated paddrs.</li>
+<li><strong>Publish.</strong> The checkpoint and superblock write makes the new state durable. If any step fails before that, the transaction aborts (section 5).</li>
+</ol>
+
+<figure>
+<svg viewBox="0 0 760 290" xmlns="http://www.w3.org/2000/svg" font-family="Helvetica, Arial, sans-serif" font-size="13">
+  <rect x="10" y="10" width="740" height="36" fill="#eee" stroke="#333"/>
+  <text x="380" y="33" text-anchor="middle">Stage frees: tx_frees[], at most APFS_TX_MAX_FREES (16) per commit</text>
+  <rect x="10" y="56" width="740" height="36" fill="#fde7e7" stroke="#333"/>
+  <text x="380" y="79" text-anchor="middle">Reap: walk previous tree in batches of APFS_FQ_REAP_BATCH (64), resume key between batches</text>
+  <rect x="10" y="102" width="740" height="36" fill="#fde7e7" stroke="#333"/>
+  <text x="380" y="125" text-anchor="middle">Stage bit clears for reaped spans, growable chunk and CIB arrays</text>
+  <rect x="10" y="148" width="740" height="36" fill="#e8f0fe" stroke="#333"/>
+  <text x="380" y="171" text-anchor="middle">Set bits for all transaction reservations (fixed-point loop)</text>
+  <rect x="10" y="194" width="740" height="36" fill="#e8f0fe" stroke="#333"/>
+  <text x="380" y="217" text-anchor="middle">Write bitmaps, CIBs, free-queue tree, Space Manager to new paddrs</text>
+  <rect x="10" y="240" width="740" height="36" fill="#e6f4ea" stroke="#333"/>
+  <text x="380" y="263" text-anchor="middle">Checkpoint and superblock write publish the commit</text>
+</svg>
+<figcaption>Figure 2. Order of operations in one commit. Nothing is written before the walk and all staging are complete.</figcaption>
+</figure>
+
+<h2>4. The batched reaper</h2>
+
+<p>The reaper no longer uses a single fixed buffer. The earlier design collected at most 17 spans into one array and failed with <code>ENOSPC</code> when the previous tree held more entries. The current design removes that limit:</p>
+
+<ul>
+<li><code>apfs_fq_reap_cb()</code> is the read-only tree-walk callback. It copies up to <code>APFS_FQ_REAP_BATCH</code> (64) spans whose XID is older than the commit. When the batch is full, it records the next unread key in <code>resume_key</code> and returns <code>APFS_FQ_REAP_BATCH_FULL</code> to stop the walk.</li>
+<li>The caller in <code>apfs_spaceman_tx_update()</code> stages each batch with <code>apfs_sm_stage_blocks()</code>, then restarts <code>apfs_btree_iterate()</code> from <code>resume_key</code>. The start key is inclusive, so no entry is skipped or read twice. The loop ends when a walk finishes without filling the batch.</li>
+<li>Bitmap copies and CIBs are held in growable arrays inside <code>struct apfs_sm_stage</code>. <code>apfs_sm_stage_chunk()</code> loads a chunk's bitmap on first use and grows the array as needed, so the number of chunks or CIBs a commit touches is not capped.</li>
+<li>A CIB index beyond <code>sm_cib_count</code> returns <code>ERANGE</code>. The old code did not check this, so a corrupt volume could previously read garbage.</li>
+</ul>
+
+<p>The batch size of 64 only bounds the memory used per pass. It does not limit how many old entries are reclaimed.</p>
+
+<div class="note">
+<strong>Remaining cap.</strong> The per-commit staging limit <code>APFS_TX_MAX_FREES</code> (16) still applies to frees made by a single commit. It is separate from the reaper, which has no limit on the entries it reclaims.
+</div>
+
+<h2>5. Atomicity and abort</h2>
+
+<ul>
+<li>The reaper never writes to disk while walking. Bitmap copies and CIBs are changed in memory, and all writes happen after the walk and staging have finished.</li>
+<li>Writes go to freshly allocated paddrs. Old bitmap, CIB, and Space Manager blocks are never overwritten, so the previous checkpoint stays valid until the new superblock is written.</li>
+<li><code>apfs_tx_abort()</code> calls <code>apfs_resv_abort()</code>, which releases every reservation the transaction made. Blocks allocated during a failed commit are therefore returned to the pool.</li>
+</ul>
+
+<h2>6. The earlier failure</h2>
+
+<p>Before the batched reaper, a read-write mount test produced this log at the point of failure:</p>
+
+<pre>
+[ 858.040051] apfs_trace: spaceman_update xid=0x21 begin allocations=14 frees=0
+[ 858.048755] apfs_btree_iterate: tree 0x195 visiting leaf 405 with 35 entries
+[ 858.058753] apfs_btree_iterate: tree 0x195 returning error 28
+[ 858.058753] apfs_trace: spaceman_update xid=0x21 complete error=28 chunks=0 cibs=0
+[ 858.078754] apfs_trace: tx_abort xid=0x21
+[ 858.088756] apfs_trace: vop_create failed name=rawr.txt error=28
+</pre>
+
+<table>
+<tr><th>Observation</th><th>What it means</th></tr>
+<tr><td><code>frees=0</code> in commit 0x21</td><td>The failure was in the reap of the previous tree (XID 0x20), not in staging.</td></tr>
+<tr><td>Leaf with <code>35 entries</code></td><td>More entries than the old 17-slot buffer could hold. The batched reaper handles this by resuming the walk.</td></tr>
+<tr><td><code>error 28</code> (ENOSPC)</td><td>The old callback hit its cap. The commit aborted and <code>vop_create</code> failed with the same error.</td></tr>
+</table>
+
+<div class="note">
+<strong>Open question.</strong> A single commit stages at most 16 frees, yet the previous tree held 35 entries. Either entries from more than one commit landed in one leaf, or the leaf was not written by this code. This has not been confirmed. The batched reaper does not depend on the answer, but the cause should still be checked.
+</div>
+
+<h2>7. What is in place and what is not</h2>
+
+<table>
+<tr><th>Item</th><th>State</th></tr>
+<tr><td>Freed blocks wait one commit before the bitmap clears them</td><td>Implemented in <code>apfs_spaceman_tx_update()</code>.</td></tr>
+<tr><td>Previous tree read through the on-disk checkpoint map</td><td>Implemented.</td></tr>
+<tr><td>Batched reaper with resume key (batch size 64)</td><td>Implemented. No cap on reclaimed entries.</td></tr>
+<tr><td>Growable chunk and CIB staging</td><td>Implemented. <code>APFS_TX_UPDATE_MAX_CHUNKS</code> and <code>APFS_TX_UPDATE_MAX_CIBS</code> are removed.</td></tr>
+<tr><td>Per-commit frees limit (16)</td><td>Still in place. It bounds staging, not reaping.</td></tr>
+<tr><td>Abort releases transaction reservations</td><td>Implemented through <code>apfs_tx_abort()</code> and <code>apfs_resv_abort()</code>.</td></tr>
+<tr><td>Kernel RUMP test <code>apfs_failed_commit_releases_space</code></td><td>Added to <code>tests/fs/apfs/t_vfs_rw.c</code>. Not run. It needs a NetBSD host.</td></tr>
+<tr><td>Test with more than 64 older entries</td><td>Not added. The write path stages at most 16 frees per commit, so building that free queue needs a test hook into the tree builder.</td></tr>
+<tr><td>macOS <code>fsck_apfs -n</code> after a write</td><td>Not run on the write path.</td></tr>
+</table>
+
+<h2>8. Next steps</h2>
+<ol>
+<li>Build the kernel and run <code>t_vfs_rw</code> on a NetBSD host, including the new abort test.</li>
+<li>Add a test hook to the free-queue tree builder so a test can create more than 64 older entries and exercise the resume path.</li>
+<li>Confirm the cause of the 35-entry leaf (tree build versus stale paddr reuse).</li>
+</ol>
+
+</body>
+</html>

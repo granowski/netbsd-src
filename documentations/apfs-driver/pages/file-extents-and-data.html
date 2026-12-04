@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>APFS Driver: File Extents and Data</title>
+  <link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<header>
+  <h1>File Extents and Data</h1>
+  <p>NetBSD APFS driver: file extent records, the data stream size, the read path (<code>apfs_vop_read</code>), and the write path (<code>apfs_vop_write</code>) with copy-on-write remapping.</p>
+  <nav>
+    <a href="../index.html">Back to APFS driver index</a>
+  </nav>
+</header>
+
+<main>
+
+<section id="apple-reference">
+  <h2>Apple reference concept</h2>
+  <p>
+    In the Apple File System Reference, the bytes of a regular file are described by file extent records, keyed by the file's object
+    identifier and a logical byte offset within the file. The spec's file-extent section is cited by name here; its PDF page number was not verified,
+    so none is given. The spec's data stream structure, <code>j_dstream_t</code>, holds the file size and allocated size of a file's data stream.
+    The driver stores that structure as an inode extended field (see below).
+  </p>
+</section>
+
+<section id="on-disk-structures">
+  <h2>On-disk structures in the driver</h2>
+  <p>
+    The driver's record definitions are in <code>sys/fs/apfs/apfs.h</code>. The driver defines <code>APFS_TYPE_EXTENT</code> as 0x8 (line 374), and the
+    extent key and value used by the read and write paths use that constant. The mapping between this constant and the spec's type names was not
+    verified against the PDF and is not stated here.
+  </p>
+
+  <h3>Extent records (<code>j_extent_key_t</code>, <code>j_phys_ext_key</code>, <code>j_phys_ext_val</code>)</h3>
+  <p>
+    The key used by the read and write paths is <code>j_extent_key_t</code> (<code>apfs.h</code> lines 381 to 384). It holds
+    <code>obj_id_and_type</code> and <code>logical_addr</code>. The "Extent Records" block is at
+    <code>apfs.h</code> lines 461 to 472. It also defines <code>j_phys_ext_key_t</code> (lines 462 to 464, holding only <code>logical_addr</code>)
+    and <code>j_phys_ext_val_t</code> (lines 466 to 469, holding <code>len_and_flags</code> and <code>phys_addr</code>). The length mask is
+    <code>EXTENT_LEN_MASK</code> (line 471, 0x00ffffffffffffff) and the kind mask is <code>EXTENT_KIND_MASK</code> (line 472).
+  </p>
+  <p>
+    The driver's value struct <code>j_phys_ext_val_t</code> is two 64-bit fields, 16 bytes in total. The driver does not decode any flag bits from
+    <code>len_and_flags</code> beyond the length mask. Whether a longer on-disk value can reach the driver's 16-byte buffer is covered under open questions.
+  </p>
+
+  <h3>Data stream size (<code>j_dstream_t</code>)</h3>
+  <p>
+    The data stream is stored as an extended field of the inode. <code>APFS_XFIELD_TYPE_DSTREAM</code> is 0x0008 (<code>apfs.h</code>
+    line 417), and <code>APFS_XFIELD_TYPE_MASK</code> is 0x00ff (line 416). <code>j_dstream_t</code> is at <code>apfs.h</code> lines 429 to 435
+    and has five 64-bit fields, <code>size</code> first. The xfield header and entry are <code>j_xfield_header_t</code> (lines 419 to 422) and
+    <code>j_xfield_t</code> (lines 424 to 427).
+  </p>
+  <ul>
+    <li><code>apfs_inode_dstream_size</code> (<code>sys/fs/apfs/apfs_vfsops.c</code> lines 651 to 711, <code>static</code>) walks the xfield area after
+      <code>j_inode_val_t</code>. It returns <code>dstream.size</code> from the first <code>APFS_XFIELD_TYPE_DSTREAM</code> field (lines 690 to 698)
+      and returns <code>ENOENT</code> if there is no such field (line 710).</li>
+    <li><code>apfs_loadvnode</code> (<code>apfs_vfsops.c</code>, starting at line 730) calls it at lines 765 to 769 and keeps the result as
+      <code>have_dstream_size</code> (declared at line 741, with <code>dstream_size</code> at line 740). The later lines that use it were not re-read in this pass.</li>
+    <li><code>apfs_update_inode</code> (<code>sys/fs/apfs/apfs_subr.c</code> lines 4860 to 4944) reads the inode record with
+      <code>apfs_btree_search</code> (lines 4881 to 4882). If the record is found and at least <code>sizeof(j_inode_val_t)</code> bytes, it updates in place
+      (lines 4884 to 4886). Otherwise it zeroes the header area and writes only a <code>j_inode_val_t</code> with no xfields (lines 4887 to 4891).
+      Either way the header is then filled from the in-memory inode (lines 4893 to 4905). The xfield walk at lines 4907 to 4934 updates
+      <code>ds-&gt;size</code> (line 4926) and <code>alloced_size</code>, rounded up to the block size (lines 4927 to 4928).
+      The record is written with <code>apfs_btree_insert_record</code> (lines 4936 to 4937).</li>
+  </ul>
+  <p>
+    The read path does not read the dstream record. It uses the in-memory <code>uncompressed_size</code> as its upper bound.
+  </p>
+</section>
+
+<section id="netbsd-implementation">
+  <h2>Implementation in NetBSD</h2>
+
+  <h3>Read path (<code>apfs_vop_read</code>, <code>sys/fs/apfs/apfs_vnops.c</code> lines 518 to 598)</h3>
+  <ul>
+    <li>Line 531 rejects anything other than <code>VREG</code> with <code>EISDIR</code>.</li>
+    <li>Line 534 loops while there is data left to copy and <code>uio_offset</code> is below <code>uncompressed_size</code>.</li>
+    <li>Lines 535 to 537 build the key with <code>APFS_KEY(oid, APFS_TYPE_EXTENT)</code> and the current file offset as <code>logical_addr</code>.</li>
+    <li>Lines 539 to 543 call <code>apfs_btree_search</code> with the omap and root tree from the superblock. The value buffer is <code>val</code>
+      (<code>sizeof(val)</code>, 16 bytes), the found key is returned into <code>found_key</code>, and the found-value-size argument is NULL.</li>
+    <li>Lines 546 to 559 zero-fill a hole when the search returns <code>ENOENT</code>. The zeros are written with <code>uiomove</code> in chunks of up to 512 bytes, up to the end of the current block.</li>
+    <li>Lines 561 to 579 handle a found record that does not cover the offset. The code writes zeros for that range, as if it were a hole. This check is needed because
+      <code>apfs_btree_search</code> can return an entry that starts before the offset (see the open questions).</li>
+    <li>Lines 582 to 587 compute the physical block (<code>phys_addr</code> plus the block offset inside the extent) and the byte count, capped by the block and by the end of the extent.</li>
+    <li>Line 589 reads the block with <code>apfs_bread</code>. Line 592 copies the bytes out with <code>uiomove</code>, and line 593 releases the buffer.</li>
+  </ul>
+  <p>
+    <code>apfs_bread</code> (<code>sys/fs/apfs/apfs_subr.c</code>) is called with the physical block. Its body was not re-read in this pass, so no line numbers are given. The read path does not verify a checksum or the seal at this call site.
+  </p>
+
+  <h3>Write path (<code>apfs_vop_write</code>, <code>sys/fs/apfs/apfs_vnops.c</code> lines 600 to 736)</h3>
+  <ul>
+    <li>Lines 614 to 615 reject read-only mounts with <code>EROFS</code>. Lines 617 to 618 reject non-regular files with <code>EISDIR</code>. Line 620 returns 0 for a zero-length write.</li>
+    <li>Lines 623 and 624 handle <code>IO_APPEND</code> by setting the offset to <code>uncompressed_size</code>.</li>
+    <li>Line 629 starts a transaction with <code>apfs_tx_begin</code>.</li>
+    <li>Lines 636 to 650 compute the block size, the head offset inside the first block, the first block, the end offset, the block count <code>nblocks</code> (rounded up to whole blocks, line 641), and the new size (the larger of the old size and the end of the write).</li>
+    <li>Line 652 allocates one contiguous run of <code>nblocks</code> blocks with <code>apfs_tx_alloc_block</code>. The run's first block is <code>run_paddr</code>. On failure, line 656 aborts the transaction.</li>
+    <li>Lines 660 to 703 write one block at a time into <code>run_paddr + i</code>. Line 670 gets the buffer with <code>apfs_getblk</code>.</li>
+    <li>Lines 674 to 691 read-modify-write. A head or tail block that is only partly covered first gets the old contents, found by <code>apfs_extent_lookup</code> (line 675). The old block is read with <code>apfs_bread</code> and copied in full (lines 678 to 680). If there is no old extent (<code>ENOENT</code>), the block is zeroed (lines 683 to 685).</li>
+    <li>Line 693 copies the caller's data into the block with <code>uiomove</code>. Line 700 writes the block with <code>apfs_bwrite</code>.</li>
+    <li>Lines 705 to 707 call <code>apfs_extent_replace</code> with the first block as the logical start, the length <code>nblocks * bs</code>, and the new run.</li>
+    <li>Lines 714 to 719 set <code>uncompressed_size</code> and the mod and change times in <code>apnode</code>. Line 721 writes the inode with <code>apfs_update_inode</code>. Line 730 commits with <code>apfs_tx_commit</code>.</li>
+  </ul>
+  <p>
+    On an error from <code>apfs_extent_replace</code> (line 709), the code aborts the transaction (line 710) and returns without changing the in-memory size.
+    If <code>apfs_update_inode</code> fails, lines 723 to 725 restore the old size and times and line 726 aborts. If <code>apfs_tx_commit</code> fails, lines 733 to 735 restore the old size and times.
+    The lines after 735 were not re-read in this pass, so the rest of the commit-failure path is not described here.
+  </p>
+
+  <h3>Extent replacement (<code>apfs_extent_replace</code>, <code>sys/fs/apfs/apfs_subr.c</code> lines 5144 to 5256)</h3>
+  <ul>
+    <li>Lines 5163 and 5164 iterate over the inode's extent records with <code>apfs_btree_iterate</code> and collect them into a list with <code>apfs_collect_extents_cb</code>.</li>
+    <li>Lines 5180 to 5183 skip records that do not overlap the range <code>[logical, logical + len)</code>.</li>
+    <li>Lines 5185 to 5193 compute the overlapping blocks (<code>ov_start</code>, <code>ov_end</code>, <code>ov_blocks</code>, <code>ov_phys</code>) and queue them with <code>apfs_free_queue_add</code>.</li>
+    <li>Lines 5194 to 5197 remove the old record with <code>apfs_btree_remove_record</code>.</li>
+    <li>Lines 5199 to 5211 keep the part of an overlapping extent before the write as a shortened record with the same start. Lines 5212 to 5230 keep the part after the write as a new record starting at the range end.</li>
+    <li>Lines 5235 to 5245 insert the new record: key <code>(ino, TYPE_EXTENT, logical)</code>, value length <code>len</code> and address <code>phys</code>.</li>
+    <li>Lines 5247 to 5251 free the list entries. Lines 5253 and 5254 store the new root tree identifier in the in-memory superblock.</li>
+  </ul>
+
+  <h3>Lookup helper (<code>apfs_extent_lookup</code>, <code>sys/fs/apfs/apfs_subr.c</code> lines 5095 to 5136)</h3>
+  <ul>
+    <li>Lines 5109 and 5110 collect the inode's extent records with <code>apfs_btree_iterate</code>.</li>
+    <li>Lines 5124 to 5127 pick the first record that covers <code>logical</code> and return its <code>phys_addr</code> plus the block offset inside the record.</li>
+    <li>Line 5135 returns 0 if a record was found, otherwise <code>ENOENT</code>.</li>
+  </ul>
+  <p>
+    <code>apfs_extent_lookup</code> is used only by the write path's read-modify-write (line 675). The read path does its own search (lines 539 to 543).
+  </p>
+
+  <h3>Copy-on-write behavior</h3>
+  <p>
+    A write does not overwrite the old blocks in place. It writes the new data to a freshly allocated run (lines 652 to 700), replaces the mapping (lines 705 to 707),
+    and queues the overlapped old blocks with <code>apfs_free_queue_add</code> (line 5192). The write path does this for the whole write range: one run per call.
+    The old data stays on disk until the queued frees are processed. The free queue and reaper are described on the free queue page.
+  </p>
+  <figure class="diagram">
+    <img src="../images/file-extents-and-data.svg" alt="File extents: inode F points to extent records keyed by logical offset; a write allocates a new run, queues the overlapped old blocks as frees, and inserts a new extent record">
+    <figcaption>File extent records map logical offsets to physical blocks. A read finds the record covering the offset. A write allocates a new run and queues the overlapped old blocks as frees.</figcaption>
+  </figure>
+</section>
+
+<section id="read-only-vs-read-write">
+  <h2>Read-only and read-write behavior</h2>
+  <ul>
+    <li>Reads work on any mount. <code>apfs_vop_read</code> does not check <code>MNT_RDONLY</code>.</li>
+    <li>On a read-only mount, the write path returns <code>EROFS</code> before anything else (lines 614 to 615).</li>
+    <li>The sealed-volume read-write check is in <code>apfs_mount</code> (<code>sys/fs/apfs/apfs_vfsops.c</code>). Its exact lines were not re-read in this pass, so the check is described but not cited by line.</li>
+  </ul>
+</section>
+
+<section id="locking-and-ordering">
+  <h2>Locking and ordering</h2>
+  <ul>
+    <li>The write path takes its transaction at line 629 and does all block writes and the extent replacement before the inode update (line 721) and the commit (line 730).</li>
+    <li>The transaction locking (<code>am_lock</code> in <code>apfs_tx_begin</code>, <code>apfs_tx_commit</code>, and <code>apfs_tx_abort</code> in <code>sys/fs/apfs/apfs_subr.c</code>) was not re-read in this pass, so no line numbers are given. The lock's acquire and release points must be checked before this page is final.</li>
+    <li>The data blocks are written before the extent record that points to them is inserted (lines 700 and 705 to 707). The inode record is updated last (line 721).</li>
+    <li>On a commit failure the in-memory size and times are restored, but the on-disk blocks already written stay allocated (see limits).</li>
+  </ul>
+</section>
+
+<section id="limits">
+  <h2>Limits and what is not implemented</h2>
+  <ul>
+    <li><strong>No seal check on read.</strong> <code>apfs_vop_read</code> does not look at <code>am_sealed</code> (lines 518 to 598). Data blocks of a sealed volume are returned without a hash check on that path.</li>
+    <li><strong>No data hash or checksum on read.</strong> The read path (lines 518 to 598) does not verify a checksum on the blocks it reads.</li>
+    <li><strong>No encryption.</strong> The value struct has no <code>crypto_id</code> field (<code>apfs.h</code> lines 466 to 469), and <code>apfs_vop_read</code> (lines 518 to 598) uses no crypto field. Encrypted file data is not decrypted on this path.</li>
+    <li><strong>Extents are not merged or split by reads.</strong> A write replaces the whole block-aligned range with one run. Extents are trimmed only by <code>apfs_extent_replace</code>.</li>
+    <li><strong>The write run may cover blocks past the old end of file.</strong> <code>nblocks</code> is rounded up to whole blocks (line 641). The extent length is set to <code>nblocks * bs</code> (line 707), which can be larger than <code>uncompressed_size</code>. The read path stops at <code>uncompressed_size</code> (line 534), so the extra bytes are stored but not returned.</li>
+    <li><strong>Failures after the commit are not rolled back on disk.</strong> If <code>apfs_tx_commit</code> fails, lines 733 to 735 restore only the in-memory size and times. Blocks already written by <code>apfs_bwrite</code> stay allocated.</li>
+    <li><strong>The driver's file-extent value is not the spec's.</strong> It has no <code>crypto_id</code> and does not decode the spec's flag bits.</li>
+  </ul>
+</section>
+
+<section id="open-questions">
+  <h2>Not implemented / open questions</h2>
+  <ul>
+    <li><strong>Possible overflow on the read path.</strong> <code>apfs_vop_read</code> passes a 16-byte <code>val</code> and a NULL found-value-size pointer to <code>apfs_btree_search</code> (lines 539 to 543).
+      With a NULL found-size pointer, <code>apfs_btree_search</code> skips the too-long check (<code>apfs_subr.c</code> lines 2184 to 2187), and then copies the full on-disk value length into the caller's buffer (lines 2188 to 2189).
+      If an on-disk file extent value is longer than 16 bytes (the spec's value includes a <code>crypto_id</code> field, so it may be longer than the driver's struct), that copy overflows <code>val</code>. Whether such records occur on disk was not verified, and no fix is made here.</li>
+    <li>With no exact match in a leaf, <code>apfs_btree_search</code> selects the entry just below the key (<code>apfs_subr.c</code> lines 2137 to 2139). For extent keys it returns <code>ENOENT</code> only when the requested key sorts before that entry (lines 2159 to 2165). Whether that entry always covers the offset is checked only by the coverage test at lines 561 to 579.</li>
+    <li><code>apfs_extent_lookup</code> and <code>apfs_extent_replace</code> both walk every extent of the inode. The cost on a large file was not measured.</li>
+    <li><code>apfs_write_file_extent</code> (<code>sys/fs/apfs/apfs_subr.c</code> lines 4947 to 4979) inserts one extent record without trimming overlapping records. Its callers were not checked in this pass.</li>
+    <li><code>apfs_tx_alloc_block</code> (<code>apfs_subr.c</code> lines 3863 to 3876) only forwards to <code>apfs_resv_alloc</code>. The reservation rules are not described on this page.</li>
+    <li>The write path's commit-failure return after line 735 was not re-read.</li>
+  </ul>
+</section>
+
+<section id="related">
+  <h2>Related pages</h2>
+  <ul>
+    <li><a href="inodes-and-directories.html">Inodes and directories</a></li>
+    <li><a href="ownership-and-permissions.html">Ownership and permissions</a></li>
+    <li><a href="free-queue-and-reaper.html">Free queue and reaper</a></li>
+    <li><a href="commit-path.html">Commit path</a></li>
+    <li><a href="checksums-and-object-types.html">Checksums and object types</a></li>
+    <li><a href="vfs-vnode-ops.html">VFS vnode operations</a></li>
+  </ul>
+</section>
+
+</main>
+
+<footer>
+  <p><a href="../index.html">APFS driver index</a></p>
+</footer>
+</body>
+</html>

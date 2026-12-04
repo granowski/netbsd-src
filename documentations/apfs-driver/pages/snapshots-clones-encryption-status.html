@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>APFS Driver: Snapshots, Clones, and Encryption Status</title>
+  <link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<header>
+  <h1>Snapshots, Clones, and Encryption Status</h1>
+  <p>NetBSD APFS driver: what the driver implements, refuses, or lacks for snapshots, clones, encryption, and sealed volumes.</p>
+  <nav>
+    <a href="../index.html">Back to APFS driver index</a>
+  </nav>
+</header>
+
+<main>
+
+<section id="apple-reference">
+  <h2>Apple reference concept</h2>
+  <p>
+    The Apple File System Reference (<code>apfs_ref.txt</code>) describes three features that this page covers. The line references to the reference text below were not re-checked for this revision.
+  </p>
+  <ul>
+    <li><strong>Snapshots.</strong> A volume keeps a snapshot metadata tree (<code>apfs_snap_meta_tree_oid</code>). The object map also keeps a snapshot tree and a count of snapshots (<code>omap_snap_count</code>, <code>omap_snapshot_tree_oid</code>, <code>omap_most_recent_snap_xid</code>).</li>
+    <li><strong>Clones.</strong> A clone shares its data with the original. The reference uses the <code>INODE_WAS_EVER_CLONED</code> inode flag and the volume fields <code>apfs_cloneinfo_id_epoch</code> and <code>apfs_cloneinfo_xid</code> to tell whether the clone information is valid.</li>
+    <li><strong>Encryption.</strong> A volume is either unencrypted or encrypted. The flag <code>APFS_FS_ONEKEY</code> means all files are encrypted with the volume encryption key (VEK). The key-handling sections of the reference were not read for this page.</li>
+  </ul>
+  <p>
+    The reference also describes sealed volumes: a read-only system volume whose tree nodes carry hashes up to a root hash stored in the integrity metadata object.
+  </p>
+</section>
+
+<section id="netbsd-implementation">
+  <h2>Implementation in NetBSD</h2>
+
+  <h3>Snapshots: refused at the VFS layer, no snapshot code</h3>
+  <ul>
+    <li><code>apfs_vfsops.c</code> line 47 sets <code>.vfs_snapshot = (void *)eopnotsupp</code>. A snapshot request through the VFS interface fails with <code>EOPNOTSUPP</code>.</li>
+    <li>The snapshot fields are declared in <code>apfs.h</code> (<code>apfs_snap_meta_tree_type</code>, <code>apfs_snap_meta_tree_oid</code>, <code>apfs_num_snapshots</code>, and in <code>omap_phys_t</code> the <code>omap_snap_count</code>, <code>omap_snapshot_tree_*</code>, and <code>omap_most_recent_snap_xid</code> fields). No code in <code>sys/fs/apfs/</code> reads them.</li>
+    <li>The transaction code keeps an in-memory copy of the superblock, <code>nx_next_oid</code>, and <code>am_checkpoint_xid</code> so that an abort can roll back an uncommitted transaction (<code>apfs_tx_begin</code> and <code>apfs_tx_abort</code> in <code>apfs_subr.c</code>). This is not a snapshot: it is discarded when the transaction ends.</li>
+  </ul>
+
+  <h3>Clones: no code path</h3>
+  <ul>
+    <li><code>apfs.h</code> lines 213 and 214 declare <code>apfs_cloneinfo_id_epoch</code> and <code>apfs_cloneinfo_xid</code>. A search of <code>sys/fs/apfs/*.c</code> and <code>*.h</code> for the word "clone" returns only these two lines. The inode clone flags are not defined in <code>apfs.h</code>.</li>
+    <li>No other clone-related field is read. <code>apfs_fext_tree_oid</code> is tested only for nonzero in <code>apfs_load_integrity</code> (<code>apfs_vfsops.c</code> line 96). <code>default_crypto_id</code> (<code>apfs.h</code> line 432, in <code>j_dstream_t</code>) is not read.</li>
+  </ul>
+
+  <h3>Encryption: encrypted volumes and objects are refused</h3>
+  <table>
+    <thead>
+      <tr><th>Check</th><th>Where</th><th>Result</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Volume flag <code>APFS_FS_UNENCRYPTED</code> (apfs.h:133)</td><td><code>apfs_mount</code>, <code>apfs_vfsops.c</code> lines 401 to 408</td><td>If the flag is clear, the filesystem OID is logged as "not supported yet", <code>error</code> is set to <code>EOPNOTSUPP</code>, and the loop moves on to the next filesystem OID.</td></tr>
+      <tr><td>Object flag <code>OMAP_VAL_ENCRYPTED</code> (apfs.h:250)</td><td><code>apfs_omap_lookup_internal</code>, <code>apfs_subr.c</code> lines 1747 to 1751</td><td>An object whose omap value has the flag set is refused with <code>EOPNOTSUPP</code>.</td></tr>
+    </tbody>
+  </table>
+  <p>
+    Defined in <code>apfs.h</code> but not read by any code in <code>sys/fs/apfs/*.c</code>: <code>APFS_FS_ONEKEY</code> (apfs.h:134), <code>OMAP_VAL_CRYPTO_GENERATION</code> (apfs.h:252), the <code>apfs_meta_crypto</code> field (apfs.h:180, type <code>apfs_crypto_state_t</code>), and <code>default_crypto_id</code> (apfs.h:432). The driver has no VEK handling, no key unwrapping, no class-key handling, and no per-file decryption.
+  </p>
+
+  <h3>Sealed volumes: root-hash checks on the root tree node</h3>
+  <ul>
+    <li>Sealed-volume constants are in <code>apfs.h</code>: <code>APFS_INCOMPAT_SEALED_VOLUME</code> (line 137), <code>APFS_SEAL_BROKEN</code> (line 138), the hash types <code>APFS_HASH_SHA256</code> through <code>APFS_HASH_SHA512</code> (lines 140 to 143), <code>APFS_VOL_ROLE_SYSTEM</code> (line 144), <code>INTEGRITY_META_VERSION_1</code> and <code>_2</code> (lines 145 to 146), and <code>OBJECT_TYPE_INTEGRITY_META</code> (line 147).</li>
+    <li><code>apfs_load_integrity</code> is defined in <code>apfs_vfsops.c</code> and called from <code>apfs_mount</code> at line 410. Its body was read only in summary for this revision. The points below come from that reading and should be re-checked against the function body before the page is final:
+      <ol>
+        <li>It returns 0 at once if the volume is not sealed.</li>
+        <li>It requires the system role, a nonzero <code>apfs_integrity_meta_oid</code>, and a nonzero <code>apfs_fext_tree_oid</code>, otherwise <code>EINVAL</code> (verified at <code>apfs_vfsops.c</code> lines 94 to 97).</li>
+        <li>It reads the integrity metadata object and checks its checksum, OID, and type <code>OBJECT_TYPE_INTEGRITY_META</code>.</li>
+        <li>It maps the hash type to a digest size, returns <code>EOPNOTSUPP</code> for an unknown type, and returns <code>EAUTH</code> for a broken seal (<code>APFS_SEAL_BROKEN</code>).</li>
+      </ol>
+    </li>
+    <li><code>apfs_mount</code> checks the root file-system tree (verified at <code>apfs_vfsops.c</code> lines 440 to 453). If the tree has the <code>BTREE_HASHED</code> flag, the code requires <code>am_sealed</code> and the matching <code>BTREE_NOHEADER</code> and <code>BTNODE_NOHEADER</code> flags, hashes the root node with <code>apfs_hash_data</code>, and compares the result to <code>am_root_hash</code>. A mismatch returns <code>EAUTH</code> (line 453).</li>
+    <li>On a sealed volume, a root tree that is not hashed is rejected with <code>EINVAL</code> (line 454 to 460).</li>
+    <li>A hashed tree on a volume that is not sealed is refused with <code>EOPNOTSUPP</code> (lines 475 to 477 check the condition, and line 484 sets the error).</li>
+    <li>Writes: <code>apfs_mount</code> refuses a sealed volume mounted read-write with <code>EROFS</code> (<code>apfs_vfsops.c</code> lines 506 to 508, and the same block returns after the cleanup at lines 509 to 510).</li>
+    <li>Non-root tree nodes: the hash check on each child node is part of the B-tree search and iterate code in <code>apfs_subr.c</code>. The line numbers for those checks were not re-verified for this revision, and they are not cited here.</li>
+    <li><code>apfs_hash_data</code> (<code>apfs_subr.c</code>) implements SHA-256 and SHA-512/256. The SHA-384 and SHA-512 cases were not read for this revision.</li>
+  </ul>
+
+  <figure class="diagram">
+    <img src="../images/snapshots-clones-encryption-status.svg" alt="Status of snapshots, clones, and encryption in the NetBSD APFS driver: snapshots not implemented, clones not implemented, encrypted volumes and objects refused">
+    <figcaption>Status of snapshots, clones, and encryption in the driver, as read from the source.</figcaption>
+  </figure>
+</section>
+
+<section id="read-only-vs-read-write">
+  <h2>Read-only vs read-write behavior</h2>
+  <ul>
+    <li>A sealed volume can be mounted only read-only. A read-write request fails with <code>EROFS</code> (<code>apfs_vfsops.c</code> lines 506 to 508).</li>
+    <li>An encrypted volume is refused for both read-only and read-write mounts, because the unencrypted-flag check at lines 401 to 408 runs before either mode is considered.</li>
+    <li>Snapshot requests fail with <code>EOPNOTSUPP</code> in either mode, because <code>vfs_snapshot</code> is always <code>eopnotsupp</code>.</li>
+  </ul>
+</section>
+
+<section id="file-data-not-verified">
+  <h2>What sealed-volume checks do not cover</h2>
+  <p>
+    The hash checks above cover tree nodes only. <code>apfs_vop_read</code> (<code>apfs_vnops.c</code> lines 519 to 598) looks up the extent for each offset and reads the physical block with <code>apfs_bread</code>. It does not test <code>am_sealed</code> and does not compare the data against any hash. Whether <code>apfs_bread</code> verifies data blocks was not read for this page. A sealed volume's file data is therefore not verified against the root hash by this code.
+  </p>
+</section>
+
+<section id="limits">
+  <h2>Limits and what is not implemented</h2>
+  <ul>
+    <li><strong>Snapshots.</strong> Not implemented. No snapshot is created, listed, mounted, or deleted, and the snapshot metadata tree is not read. A snapshot request returns <code>EOPNOTSUPP</code>.</li>
+    <li><strong>Clones.</strong> Not implemented. No clone is created, and the clone fields are not read.</li>
+    <li><strong>Encryption.</strong> Refused, not implemented. Encrypted volumes do not mount, and encrypted objects return <code>EOPNOTSUPP</code>. The VEK, class keys, per-file crypto IDs, and the <code>APFS_FS_ONEKEY</code> flag have no code.</li>
+    <li><strong>Sealed volumes: read-only only.</strong> A sealed volume can be mounted read-only, and its root tree node is hash-checked. File data is not checked (see above).</li>
+    <li><strong>Hash algorithms.</strong> Only SHA-256 and SHA-512/256 were read in <code>apfs_hash_data</code>. The other cases were not read for this revision.</li>
+    <li><strong>Mount loop.</strong> <code>apfs_mount</code> continues to the next filesystem OID when a volume is refused. <code>error</code> is reassigned on each pass, so after the loop it holds only the value from the last OID tried; earlier refusal codes are not kept.</li>
+  </ul>
+</section>
+
+<section id="open-questions">
+  <h2>Open questions</h2>
+  <ul>
+    <li>Whether <code>apfs_bread</code> checks data-block checksums or hashes on a sealed volume. It was not read.</li>
+    <li>Whether the SHA-384 and SHA-512 cases of <code>apfs_hash_data</code> are correct against the reference. They were not read.</li>
+    <li>Whether the child-node hash checks in the B-tree code match the root-node checks above. The line numbers were not re-verified.</li>
+    <li>Whether code outside <code>sys/fs/apfs/</code> reads the snapshot or encryption fields. Only <code>sys/fs/apfs/</code> was searched.</li>
+    <li>Whether <code>omap_snap_count</code> or <code>apfs_num_snapshots</code> being nonzero on a mounted volume is ever checked. None of the mount code read these fields.</li>
+  </ul>
+</section>
+
+<section id="related">
+  <h2>Related pages</h2>
+  <ul>
+    <li><a href="volume-superblock.html">Volume superblock</a></li>
+    <li><a href="object-model.html">Object model</a></li>
+    <li><a href="btrees.html">B-trees</a></li>
+    <li><a href="mount-and-unmount.html">Mount and unmount lifecycle</a></li>
+    <li><a href="read-only-vs-read-write.html">Read-only vs read-write</a></li>
+    <li><a href="transactions-and-reservations.html">Transactions and reservations</a></li>
+    <li><a href="glossary.html">Glossary</a></li>
+  </ul>
+</section>
+
+</main>
+
+<footer>
+  <p><a href="../index.html">Back to APFS driver index</a></p>
+</footer>
+</body>
+</html>

@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 380" role="img" aria-labelledby="t d">
+  <title id="t">Read-only vs read-write checks in the NetBSD APFS driver</title>
+  <desc id="d">Mount-time checks on the checkpoint and Space Manager, and the write-path check in apfs_vop_write. Read-only mounts return EROFS from the write path; read-write mounts refuse a degraded checkpoint.</desc>
+  <style>
+    .uml, .sequence { fill: #1c2a4a; font: 14px system-ui, sans-serif; }
+    .uml rect { fill: #ffffff; stroke: #4a6fb0; stroke-width: 2; }
+    .uml path { fill: none; stroke: #2f58a8; stroke-width: 2; }
+    .uml .arrowhead { fill: #2f58a8; stroke: none; }
+    .uml .class-name { fill: #22386e; font-size: 17px; font-weight: 700; }
+    .uml .stereotype { fill: #3f5a8a; font-size: 12px; }
+    .uml .edge-label { fill: #2f58a8; font-size: 12px; }
+  </style>
+  <rect x="0" y="0" width="800" height="380" fill="#f3f8fe"/>
+
+  <g class="uml">
+    <rect x="30" y="30" width="340" height="200" rx="6"/>
+    <text class="class-name" x="200" y="60" text-anchor="middle">Mount (apfs_mount)</text>
+    <line x1="30" y1="75" x2="370" y2="75" stroke="#93b7e0" stroke-width="1.5"/>
+    <text x="50" y="100">Degraded checkpoint, read-write</text>
+    <text x="50" y="125" class="stereotype">apfs_vfsops.c 322 to 330: EROFS</text>
+    <text x="50" y="160">Degraded checkpoint, read-only</text>
+    <text x="50" y="185" class="stereotype">apfs_vfsops.c 332 to 334: warning</text>
+    <text x="50" y="215">Space Manager not validated, read-write</text>
+    <text x="50" y="240" class="stereotype">apfs_vfsops.c 344 to 347: warning only</text>
+  </g>
+
+  <g class="uml">
+    <rect x="430" y="30" width="340" height="200" rx="6"/>
+    <text class="class-name" x="600" y="60" text-anchor="middle">Write (apfs_vop_write)</text>
+    <line x1="430" y1="75" x2="770" y2="75" stroke="#93b7e0" stroke-width="1.5"/>
+    <text x="450" y="100">MNT_RDONLY set</text>
+    <text x="450" y="125" class="stereotype">apfs_vnops.c 614 to 615: return EROFS</text>
+    <text x="450" y="160">MNT_RDONLY clear</text>
+    <text x="450" y="185" class="stereotype">apfs_vnops.c 629: apfs_tx_begin</text>
+    <text x="450" y="215">Commit writes ring slots</text>
+    <text x="450" y="240" class="stereotype">apfs_tx_commit, apfs_subr.c 4533</text>
+  </g>
+
+  <g class="uml">
+    <rect x="30" y="270" width="740" height="80" rx="6"/>
+    <text class="class-name" x="400" y="300" text-anchor="middle">Not verified in this pass</text>
+    <text x="50" y="330">Whether create, remove, mkdir, and setattr also check MNT_RDONLY, and whether apfs_tx_begin refuses read-only mounts.</text>
+  </g>
+
+</svg>

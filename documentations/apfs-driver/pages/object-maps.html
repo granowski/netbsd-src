@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>APFS Driver: Object Maps</title>
+  <link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<header>
+  <h1>Object Maps</h1>
+  <p>NetBSD APFS driver: the object map structs, the (OID, XID) key, and how a virtual object identifier is resolved to a physical address.</p>
+  <nav>
+    <a href="../index.html">Back to APFS driver index</a>
+  </nav>
+</header>
+
+<main>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <p>
+    The Apple File System Reference describes an object map (<code>omap_phys_t</code>) as the table that maps a virtual object
+    identifier to a physical address. A lookup takes an object identifier and a transaction identifier. The container has one object map, named by
+    <code>nx_omap_oid</code> in the container superblock, and each volume has its own object map, named by
+    <code>apfs_omap_oid</code>.
+  </p>
+  <p>
+    The spec's mount procedure reaches the container object map through the checkpoint, and the volume object map is reached
+    through the container object map. The spec page numbers for these steps were not recorded in this pass.
+  </p>
+</section>
+
+<section id="netbsd-implementation">
+  <h2>Implementation in NetBSD</h2>
+
+  <h3>Structs and constants (<code>sys/fs/apfs/apfs.h</code>)</h3>
+  <ul>
+    <li><code>omap_phys_t</code> is defined in apfs.h lines 226 to 235. Its fields are <code>omap_o</code> (the object header),
+    <code>omap_flags</code>, <code>omap_snap_count</code>, <code>omap_tree_type</code>, <code>omap_snapshot_tree_type</code>,
+    <code>omap_tree_oid</code>, <code>omap_snapshot_tree_oid</code>, <code>omap_most_recent_snap_xid</code>, and
+    <code>omap_pending_revert_xid</code>.</li>
+    <li><code>omap_key_t</code> is at apfs.h lines 237 to 240: <code>ok_oid</code> followed by <code>ok_xid</code>. Both are 8-byte
+    values, so the key is 16 bytes.</li>
+    <li><code>omap_val_t</code> is at apfs.h lines 242 to 246: <code>ov_flags</code> and <code>ov_size</code> (4 bytes each) followed by
+    <code>ov_paddr</code>. The value is 16 bytes, assuming <code>apfs_paddr_t</code> is 8 bytes. The size was computed from the
+    declarations and not checked with <code>sizeof</code>.</li>
+    <li>Value flags are at apfs.h lines 248 to 252: <code>OMAP_VAL_DELETED</code> (0x1), <code>OMAP_VAL_SAVED</code> (0x2),
+    <code>OMAP_VAL_ENCRYPTED</code> (0x4), <code>OMAP_VAL_NOHEADER</code> (0x8), and <code>OMAP_VAL_CRYPTO_GENERATION</code> (0x10).</li>
+  </ul>
+
+  <h3>Key ordering (<code>sys/fs/apfs/apfs_subr.c</code>, <code>apfs_key_compare</code>, lines 1790 to 1808)</h3>
+  <ul>
+    <li>For a key of type <code>OBJ_OMAP</code>, the comparison orders by <code>ok_oid</code> first (lines 1800 to 1803) and then by
+    <code>ok_xid</code> (lines 1804 to 1807). Keys that are shorter than <code>omap_key_t</code> compare as equal (line 1798).</li>
+    <li>Other key types take a different branch (from line 1811) that reads a packed type-and-OID key. That branch is not covered by this page.</li>
+  </ul>
+
+  <h3>Resolution entry points (<code>sys/fs/apfs/apfs_subr.c</code>)</h3>
+  <ul>
+    <li><code>apfs_omap_object_paddr</code>, lines 1619 to 1664, resolves the omap object itself. It first checks the transaction's staged
+    omaps (lines 1626 to 1632) and staged mappings (lines 1633 to 1641). If neither matches, it calls
+    <code>apfs_checkpoint_lookup</code> with <code>fs_oid</code> set to 0 (line 1644).</li>
+    <li>If the checkpoint lookup returns <code>ENOENT</code> (line 1645), and the omap OID differs from <code>nx_omap_oid</code> and
+    <code>nx_omap_oid</code> is not zero, the function resolves the container omap by a recursive call (lines 1646 to 1649). If that
+    call fails, the OID itself is used as the physical address (lines 1650 to 1651).</li>
+    <li>If the omap OID is the container omap, or <code>nx_omap_oid</code> is zero, the OID itself is used as the physical address
+    (lines 1652 to 1654). A checkpoint error other than <code>ENOENT</code> is returned unchanged (line 1655 to 1656).</li>
+    <li>The result is checked against <code>nx_block_count</code> (lines 1658 to 1661). A value that is negative, too large, or above
+    <code>INT64_MAX</code> returns <code>EINVAL</code>.</li>
+    <li><code>apfs_omap_lookup_internal</code>, lines 1666 to 1781, reads the omap block and then searches its tree. It is called with
+    <code>tx</code> set in the recursive path and with <code>tx</code> set to <code>NULL</code> from the public entry point
+    <code>apfs_omap_lookup</code> (lines 1783 to 1788).</li>
+  </ul>
+
+  <h3>Steps inside <code>apfs_omap_lookup_internal</code></h3>
+  <ul>
+    <li>Lines 1681 to 1684 return <code>EINVAL</code> when the arguments are NULL or an OID is zero. Lines 1686 to 1691 resolve the
+    omap block address and read it with <code>apfs_bread</code>.</li>
+    <li>Lines 1694 to 1705 compare the Fletcher 64 checksum of <code>am_block_size</code> bytes with the stored value and return
+    <code>EINVAL</code> on mismatch. Lines 1706 to 1716 return <code>EINVAL</code> if the object's OID differs from
+    <code>omap_oid</code>, its XID is above the requested XID, or its type is not <code>OBJ_OMAP</code>.</li>
+    <li>Lines 1718 to 1725 read <code>omap_tree_oid</code> and return <code>EINVAL</code> if it is zero. <code>omap_tree_type</code> is
+    read (line 1719) but not checked.</li>
+    <li>Lines 1727 to 1734 build the key from the requested OID and XID, and call <code>apfs_btree_search(amp, 0, tree_oid, &amp;key, ...)</code>.</li>
+    <li>On success, lines 1745 to 1746 return <code>ENOENT</code> for a value with <code>OMAP_VAL_DELETED</code>. Lines 1747 to 1752 return
+    <code>EOPNOTSUPP</code> for a value with <code>OMAP_VAL_ENCRYPTED</code>, and print that the key-based decryption is not available.</li>
+    <li>Lines 1763 to 1772 return <code>EINVAL</code> if <code>ov_paddr</code> is zero or not below <code>nx_block_count</code>. Line 1773
+    stores the address in <code>*paddrp</code>.</li>
+    <li>If the search fails, lines 1774 to 1779 print the error and return it.</li>
+  </ul>
+
+  <figure class="diagram">
+    <img src="../images/object-maps.svg" alt="Object map resolution order: staged transaction entries, the checkpoint mapping lookup, the container object map B-tree search by OID and XID, and the value read, with the identifier fallback path">
+    <figcaption>Object map resolution as the driver performs it. A miss in the checkpoint falls through to the container object map; a failure there uses the OID as the address.</figcaption>
+  </figure>
+</section>
+
+<section id="read-only-vs-read-write">
+  <h2>Read-only vs read-write behavior</h2>
+  <p>
+    The resolution functions do not read the mount flags. The transaction argument <code>tx</code> decides whether staged entries are
+    checked first (apfs_subr.c lines 1626 to 1641). The public entry point <code>apfs_omap_lookup</code> passes <code>NULL</code>, so it
+    reads only committed state. The write side that creates omap entries was not traced.
+  </p>
+</section>
+
+<section id="locking-and-ordering">
+  <h2>Locking and ordering</h2>
+  <ul>
+    <li>No lock call appears in lines 1619 to 1781. The resolution path relies on the caller's locking, and on the block buffers from <code>apfs_bread</code>.</li>
+    <li>The omap block buffer is released at line 1720 before the tree search starts, so the search does not hold it.</li>
+    <li>The tree search result is copied out of <code>val</code> and <code>found_key</code> on the stack (lines 1735 to 1744). The buffer is not held across the value check.</li>
+  </ul>
+</section>
+
+<section id="limits">
+  <h2>Limits and what is not implemented</h2>
+  <ul>
+    <li><strong>The found key is not compared with the requested OID.</strong> After <code>apfs_btree_search</code> returns success, the code reads <code>ov_flags</code> and <code>ov_paddr</code> (lines 1736 to 1737) and never checks <code>found_key.ok_oid</code> against <code>oid</code>. Whether this matters depends on the search returning an exact or a nearest match, which was not traced.</li>
+    <li><strong>Encrypted mappings are refused.</strong> A value with <code>OMAP_VAL_ENCRYPTED</code> returns <code>EOPNOTSUPP</code> (lines 1747 to 1752).</li>
+    <li><strong>Identifier fallback.</strong> When the lookup fails with <code>ENOENT</code> and no container omap is available, the OID is used as the physical address (apfs_subr.c lines 1650 to 1654). The range check at 1658 to 1661 bounds the result but does not confirm that the block holds the object.</li>
+    <li><strong>Identifier fallback also hides errors.</strong> When the recursive container lookup fails, its error is discarded and the OID is used as the address (lines 1650 to 1651).</li>
+    <li><strong>The snapshot omap tree is not used.</strong> The lookup reads <code>omap_tree_oid</code> only. <code>omap_snapshot_tree_oid</code>, <code>omap_snap_count</code>, and <code>omap_most_recent_snap_xid</code> are not read in these functions.</li>
+    <li><strong>The tree type is not checked.</strong> <code>omap_tree_type</code> is read at line 1719 and not validated.</li>
+    <li><strong>Logging is unconditional.</strong> Each call to <code>apfs_omap_lookup_internal</code> prints a search line (lines 1729 to 1732), a result line on success (lines 1739 to 1744), and an error line on failure (lines 1775 to 1778). The messages are not gated by a debug flag in the code read.</li>
+  </ul>
+</section>
+
+<section id="open-questions">
+  <h2>Open questions</h2>
+  <ul>
+    <li>The body of <code>apfs_btree_search</code> was not read. Whether it returns an exact match or the nearest lower key is needed to confirm the XID selection rule, and it determines whether the missing OID check at lines 1735 to 1737 is a bug.</li>
+    <li>The spec's rule for choosing the mapping at or below the requested XID, and for deleted entries, was not compared line by line with the search and the flag checks.</li>
+    <li>The spec's rule for the snapshot omap tree was not read, and the driver's use of <code>omap_snapshot_tree_oid</code> was not traced beyond the fact that these functions do not read it.</li>
+    <li>The spec's page numbers for <code>omap_phys_t</code>, <code>omap_key_t</code>, and <code>omap_val_t</code> were not recorded.</li>
+  </ul>
+</section>
+
+<section id="related">
+  <h2>Related pages</h2>
+  <ul>
+    <li><a href="object-model.html">Object model</a></li>
+    <li><a href="checkpoints.html">Checkpoints</a></li>
+    <li><a href="container-superblock.html">Container superblock</a></li>
+    <li><a href="space-manager.html">Space manager</a></li>
+    <li><a href="commit-path.html">Commit path</a></li>
+  </ul>
+</section>
+
+</main>
+
+<footer>
+  <p><a href="../index.html">Back to APFS driver index</a></p>
+</footer>
+</body>
+</html>

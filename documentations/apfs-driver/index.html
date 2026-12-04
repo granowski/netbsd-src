@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NetBSD APFS driver: implementation reference</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1>NetBSD APFS driver: implementation reference</h1>
+    <p>An implementation-specific guide to the NetBSD APFS driver in
+      <code>sys/fs/apfs</code>. Each page pairs a concept from the Apple File
+      System Reference with the structures, functions, and locking rules that
+      implement it, and states what is not implemented.</p>
+    <nav aria-label="Driver reference pages">
+      <ul>
+        <li><a href="#start">Start here</a></li>
+        <li><a href="#container">Container layer</a></li>
+        <li><a href="#volume">Volume layer</a></li>
+        <li><a href="#lifecycle">Lifecycle and reference</a></li>
+      </ul>
+    </nav>
+  </header>
+  <main>
+    <h2 id="start">Start here</h2>
+    <p>A request from the VFS layer becomes a transaction. The transaction
+      copies the metadata it changes to new physical blocks, stages the
+      allocator state, and publishes everything with a checkpoint and a
+      container superblock write. Nothing becomes visible to a later mount
+      until that last write succeeds.</p>
+    <pre aria-label="Request path through the driver">VFS operation (create, write, setattr, ...)
+  -> apfs_tx_begin          hold am_lock, reserve blocks
+  -> copy-on-write updates  fs-tree, omap, file extents (new paddrs)
+  -> apfs_tx_stage_superblock
+  -> apfs_spaceman_tx_update  bitmaps, CIBs, Space Manager, reaper walk
+  -> checkpoint map write   descriptor ring
+  -> container superblock write
+  -> apfs_cache_flush       DIOCCACHESYNC
+  -> am_checkpoint_xid advances</pre>
+    <p>Pages are grouped below by layer. Read the container layer first, since
+      the volume layer depends on its transaction and allocation rules.</p>
+
+    <h2 id="container">Container layer</h2>
+    <table>
+      <thead><tr><th>Page</th><th>What it covers</th></tr></thead>
+      <tbody>
+        <tr><td><a href="pages/container-superblock.html">Container superblock</a></td>
+          <td>nx_superblock_t, block and container sizes, and the fields the driver reads at mount.</td></tr>
+        <tr><td><a href="pages/checkpoints.html">Checkpoints</a></td>
+          <td>Descriptor ring, checkpoint map, and how mount selects the newest valid checkpoint.</td></tr>
+        <tr><td><a href="pages/object-maps.html">Object maps</a></td>
+          <td>omap_phys_t, the omap B-tree, and apfs_omap_lookup.</td></tr>
+        <tr><td><a href="pages/space-manager.html">Space Manager</a></td>
+          <td>Chunks, chunk info blocks (CIBs), bitmaps, and the allocator.</td></tr>
+        <tr><td><a href="pages/free-queue-and-reaper.html">Free queues and reaper</a></td>
+          <td>Delayed frees, the batched reaper walk, and its resume-key design.</td></tr>
+        <tr><td><a href="pages/commit-path.html">Commit path</a></td>
+          <td>apfs_tx_commit step by step, copy-on-write publication, and the cache flush.</td></tr>
+      </tbody>
+    </table>
+
+    <h2 id="volume">Volume layer</h2>
+    <table>
+      <thead><tr><th>Page</th><th>What it covers</th></tr></thead>
+      <tbody>
+        <tr><td><a href="pages/volume-superblock.html">Volume superblock</a></td>
+          <td>APSB fields, the volume omap, and the root tree pointer.</td></tr>
+        <tr><td><a href="pages/filesystem-tree.html">Filesystem tree</a></td>
+          <td>Key types, the fs-tree B-tree, and how records are looked up.</td></tr>
+        <tr><td><a href="pages/inodes-and-directories.html">Inodes and directories</a></td>
+          <td>Inode records, directory records, and name hashing.</td></tr>
+        <tr><td><a href="pages/file-extents-and-data.html">File extents and data</a></td>
+          <td>File extent records and how regular file data is allocated.</td></tr>
+        <tr><td><a href="pages/btrees.html">B-trees</a></td>
+          <td>Node layout, key and value offsets, and apfs_btree_iterate.</td></tr>
+        <tr><td><a href="pages/btree-nodes.html">B-tree nodes</a></td>
+          <td>Per-node layout, key and value offsets, and how the driver walks a node.</td></tr>
+        <tr><td><a href="pages/vfs-vnode-ops.html">VFS vnode operations</a></td>
+          <td>lookup, readdir, create, read, write, and setattr in apfs_vnops.c.</td></tr>
+        <tr><td><a href="pages/ownership-and-permissions.html">Ownership and permissions</a></td>
+          <td>VNOVAL handling, creator credentials, and chown and chmod checks.</td></tr>
+        <tr><td><a href="pages/transactions-and-reservations.html">Transactions and reservations</a></td>
+          <td>apfs_tx_begin, block reservations, and abort behavior.</td></tr>
+        <tr><td><a href="pages/sealed-volumes-and-integrity.html">Sealed volumes and integrity</a></td>
+          <td>integrity_meta_phys_t, the root hash check at mount, and per-node hash checks during B-tree walks.</td></tr>
+      </tbody>
+    </table>
+
+    <h2 id="lifecycle">Lifecycle and reference</h2>
+    <table>
+      <thead><tr><th>Page</th><th>What it covers</th></tr></thead>
+      <tbody>
+        <tr><td><a href="pages/mount-and-unmount.html">Mount and unmount</a></td>
+          <td>Mount-time checkpoint selection, unmount sync, and the final cache flush.</td></tr>
+        <tr><td><a href="pages/read-only-vs-read-write.html">Read-only vs read-write</a></td>
+          <td>Which paths are allowed in each mode and where EROFS is returned.</td></tr>
+        <tr><td><a href="pages/object-model.html">Object model</a></td>
+          <td>Object headers, object classes (ephemeral, physical, virtual), and object IDs.</td></tr>
+        <tr><td><a href="pages/checksums-and-object-types.html">Checksums and object types</a></td>
+          <td>Fletcher-64 validation and the object type codes the driver accepts.</td></tr>
+        <tr><td><a href="pages/name-hashing-and-unicode.html">Name hashing and Unicode</a></td>
+          <td>Directory name hashes, case-insensitive and normalization-insensitive lookup.</td></tr>
+        <tr><td><a href="pages/snapshots-clones-encryption-status.html">Snapshots, clones, and encryption status</a></td>
+          <td>What is implemented, what is read-only, and what is absent.</td></tr>
+        <tr><td><a href="pages/testing.html">Testing</a></td>
+          <td>What the RUMP and kernel tests cover and how to run them on NetBSD.</td></tr>
+        <tr><td><a href="pages/glossary.html">Glossary</a></td>
+          <td>APFS terms used in the driver, each linked to the page that describes it.</td></tr>
+      </tbody>
+    </table>
+
+    <h2 id="not-implemented">Not implemented</h2>
+    <p>These concepts appear in the Apple File System Reference, and some of their structures are declared in <code>sys/fs/apfs/apfs.h</code>, but the driver has no code that reads or writes them. No page is written for them. Each entry says what the source does instead.</p>
+    <table>
+      <thead><tr><th>Concept</th><th>What the source has</th></tr></thead>
+      <tbody>
+        <tr><td>Extended attributes (xattr records)</td><td>No <code>APFS_TYPE_XATTR</code> handling in <code>apfs_vnops.c</code> or <code>apfs_subr.c</code>. <code>vfs_stdextattrctl</code> is the generic VFS stub in <code>apfs_vfsops.c</code>.</td></tr>
+        <tr><td>Sibling links and sibling maps</td><td>No sibling record type is read or written. The <code>vop_link_desc</code> entry in <code>apfs_vnops.c</code> line 49 is <code>genfs_eopnotsupp</code>, so hard links are refused.</td></tr>
+        <tr><td>Snapshot metadata and the snapshot tree</td><td><code>apfs_snap_meta_tree_oid</code> and <code>apfs_num_snapshots</code> are declared in <code>apfs.h</code> but not read. <code>.vfs_snapshot</code> is set to <code>eopnotsupp</code> in <code>apfs_vfsops.c</code> line 47.</td></tr>
+        <tr><td>Extent reference tree (extentref)</td><td><code>apfs_extentref_tree_oid</code> is declared but not used. Block reference counts are not tracked, so clones and shared extents are not created or recognized.</td></tr>
+        <tr><td>Omap snapshot tree</td><td><code>omap_snapshot_tree_oid</code> is declared (<code>apfs.h</code> line 232) and not read. The omap reader uses only the main omap tree.</td></tr>
+        <tr><td>Clone info and clone IDs</td><td><code>apfs_cloneinfo_id_epoch</code> and <code>apfs_cloneinfo_xid</code> are declared but not used.</td></tr>
+        <tr><td>Fext tree (extent-of-extent records)</td><td>Only the OID is read, and only as a non-zero check in the sealed-volume load (<code>apfs_vfsops.c</code> line 96). No fext record is parsed.</td></tr>
+        <tr><td>Encryption and crypto state</td><td><code>apfs_crypto_state_t</code> is declared (<code>apfs.h</code> lines 159 to 167). Encrypted volumes are refused at mount (<code>apfs_vfsops.c</code> lines 401 to 408, <code>EOPNOTSUPP</code>). No key handling exists.</td></tr>
+        <tr><td>Keybag and keylocker</td><td><code>nx_keylocker</code> and <code>nx_mkb_locker</code> are declared. They are not read.</td></tr>
+        <tr><td>Fusion drives</td><td><code>nx_fusion_uuid</code>, <code>nx_fusion_mt_oid</code>, <code>nx_fusion_wbc_oid</code>, and <code>nx_fusion_wbc</code> are declared. No tier logic exists.</td></tr>
+        <tr><td>Compression (decmpfs)</td><td>The inode field <code>uncompressed_size</code> is used as the plain file size. No compressed-data path exists.</td></tr>
+        <tr><td>Directory statistics</td><td>No directory-stats record is read or written.</td></tr>
+      </tbody>
+    </table>
+
+    <p class="note"><strong>Scope and status:</strong> these pages describe
+      the current source, not a complete APFS implementation. Several features
+      are read-only or absent, and the pages say so. Known open questions are
+      listed at the end of each page. Use a disk image for experiments.</p>
+  </main>
+  <footer>
+    <p>Related guides:
+      <a href="../web/index.html">APFS implementation guide (web)</a>,
+      <a href="../netbsd-vfs.md">NetBSD VFS integration</a>,
+      <a href="../write-path.md">create and write paths</a>,
+      <a href="../locking-and-stalls.md">locking and stall diagnosis</a>.</p>
+  </footer>
+</body>
+</html>

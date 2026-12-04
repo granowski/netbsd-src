@@ -8,6 +8,7 @@
 #include <sys/sha2.h>
 #include <sys/dirent.h>
 #include <sys/dkio.h>
+#include <sys/file.h>
 #include <fs/apfs/apfs.h>
 #include <fs/apfs/apfs_unicode.h>
 

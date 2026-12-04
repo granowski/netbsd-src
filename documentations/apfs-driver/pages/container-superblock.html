@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>APFS Driver: Container Superblock</title>
+  <link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<header>
+  <h1>Container Superblock</h1>
+  <p>NetBSD APFS driver: <code>nx_superblock_t</code>, the block-zero copy, and the fields the mount path reads.</p>
+  <nav>
+    <a href="../index.html">Back to APFS driver index</a>
+  </nav>
+</header>
+
+<main>
+
+<section id="apple-reference">
+  <h2>Apple reference concept</h2>
+  <p>
+    The Apple File System Reference describes the container superblock, <code>nx_superblock_t</code>, on pp. 27 to 28, with
+    field descriptions on pp. 29 to 35. Block zero holds a copy that "might be a copy of the latest version or an old version,
+    depending on whether the drive was unmounted cleanly" (p. 26). The spec's mount procedure uses that copy only to find
+    <code>nx_xp_desc_base</code>. It then reads the checkpoint descriptor area and takes the container superblock with the
+    largest transaction identifier that is not malformed (p. 26, step 4).
+  </p>
+  <p>
+    The spec gives rules for the three feature fields (p. 29). Unknown optional features in <code>nx_features</code> are
+    ignored. If a read-only compatible feature in <code>nx_readonly_compatible_features</code> is not implemented, the volumes
+    are mounted read-only. If a feature in <code>nx_incompatible_features</code> is not implemented, the volumes must not be
+    mounted. The text of the incompatible-feature rule says "read-only feature"; this is noted under open questions.
+  </p>
+</section>
+
+<section id="on-disk-structures">
+  <h2>On-disk structures</h2>
+  <p>
+    <code>nx_superblock_t</code> is declared at <code>sys/fs/apfs/apfs.h</code> lines 88 to 129. The field order matches the spec
+    declaration on pp. 27 to 28. Offsets below are computed from the C declarations with natural alignment; they were not checked
+    with <code>offsetof</code> or against a dump of a real container.
+  </p>
+  <table>
+    <thead>
+      <tr><th>Field</th><th>Type</th><th>Offset (computed)</th><th>Size (bytes)</th><th>Used by the driver for</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>nx_o</code></td><td><code>obj_phys_t</code></td><td>0</td><td>32</td><td>Object header (checksum, OID, XID, type). See <a href="object-model.html">object model</a>.</td></tr>
+      <tr><td><code>nx_magic</code></td><td><code>uint32_t</code></td><td>32</td><td>4</td><td>Must equal <code>NX_MAGIC</code> (<code>0x4253584e</code>, apfs.h:85)</td></tr>
+      <tr><td><code>nx_block_size</code></td><td><code>uint32_t</code></td><td>36</td><td>4</td><td>Block size checked against the mount block size</td></tr>
+      <tr><td><code>nx_block_count</code></td><td><code>uint64_t</code></td><td>40</td><td>8</td><td>Container size; compared during checkpoint selection</td></tr>
+      <tr><td><code>nx_features</code></td><td><code>uint64_t</code></td><td>48</td><td>8</td><td>Not read by the mount path (see below)</td></tr>
+      <tr><td><code>nx_readonly_compatible_features</code></td><td><code>uint64_t</code></td><td>56</td><td>8</td><td>Not read by the mount path</td></tr>
+      <tr><td><code>nx_incompatible_features</code></td><td><code>uint64_t</code></td><td>64</td><td>8</td><td>Not read by the mount path</td></tr>
+      <tr><td><code>nx_uuid</code></td><td><code>struct uuid</code></td><td>72</td><td>16</td><td>Not used</td></tr>
+      <tr><td><code>nx_next_oid</code></td><td><code>oid_t</code></td><td>88</td><td>8</td><td>Not used by the mount path</td></tr>
+      <tr><td><code>nx_next_xid</code></td><td><code>xid_t</code></td><td>96</td><td>8</td><td>Not used by the mount path</td></tr>
+      <tr><td><code>nx_xp_desc_blocks</code></td><td><code>uint32_t</code></td><td>104</td><td>4</td><td>Checkpoint descriptor ring length. The spec's high bit flag is not masked (see limits).</td></tr>
+      <tr><td><code>nx_xp_data_blocks</code></td><td><code>uint32_t</code></td><td>108</td><td>4</td><td>Not checked during selection</td></tr>
+      <tr><td><code>nx_xp_desc_base</code></td><td><code>apfs_paddr_t</code></td><td>112</td><td>8</td><td>First block of the descriptor ring</td></tr>
+      <tr><td><code>nx_xp_data_base</code></td><td><code>apfs_paddr_t</code></td><td>120</td><td>8</td><td>Not checked during selection</td></tr>
+      <tr><td><code>nx_xp_desc_index</code>, <code>nx_xp_desc_len</code></td><td><code>uint32_t</code></td><td>136, 140</td><td>4 + 4</td><td>Position and length of the active checkpoint in the ring</td></tr>
+      <tr><td><code>nx_spaceman_oid</code></td><td><code>oid_t</code></td><td>152</td><td>8</td><td>Space Manager object (see <a href="space-manager.html">space manager</a>)</td></tr>
+      <tr><td><code>nx_omap_oid</code></td><td><code>oid_t</code></td><td>160</td><td>8</td><td>Container object map (see <a href="object-maps.html">object maps</a>)</td></tr>
+      <tr><td><code>nx_reaper_oid</code></td><td><code>oid_t</code></td><td>168</td><td>8</td><td>Not used by the mount path</td></tr>
+      <tr><td><code>nx_max_file_systems</code></td><td><code>uint32_t</code></td><td>180</td><td>4</td><td>Must not exceed <code>NX_MAX_FILE_SYSTEMS</code> (100, apfs.h:86)</td></tr>
+      <tr><td><code>nx_fs_oid[100]</code></td><td><code>oid_t[]</code></td><td>184</td><td>800</td><td>Virtual OIDs of the volume superblocks</td></tr>
+    </tbody>
+  </table>
+  <p>
+    The header also declares <code>nx_counters[NX_NUM_COUNTERS]</code> (apfs.h:115; <code>NX_NUM_COUNTERS</code> is 32 at apfs.h:46),
+    <code>nx_flags</code>, <code>nx_efi_jumpstart</code>, and the fusion and keylocker fields, through <code>nx_mkb_locker</code>
+    at apfs.h:128. None of these later fields are read by the code examined for this page.
+  </p>
+</section>
+
+<section id="netbsd-implementation">
+  <h2>Implementation in NetBSD</h2>
+
+  <h3>Block-zero copy at mount (<code>sys/fs/apfs/apfs_vfsops.c</code>)</h3>
+  <ul>
+    <li>Lines 227 to 232 read block zero with <code>bread</code> at 4096 bytes. Lines 235 to 259 check <code>nx_magic</code>, the object type <code>OBJ_CONTAINER_SUPERBLOCK</code>, and <code>nx_block_size</code> (range 4096 to 65536, a multiple of <code>DEV_BSIZE</code>).</li>
+    <li>Lines 261 to 271 re-read the superblock at the full block size when it is not 4096. Lines 272 to 280 repeat the magic, type, and block-size checks on that copy.</li>
+    <li>Lines 281 to 288 verify the checksum with <code>apfs_fletcher64</code> over <code>block_size</code> bytes. Lines 289 to 296 reject <code>nx_max_file_systems</code> above <code>NX_MAX_FILE_SYSTEMS</code>.</li>
+    <li>Line 305 copies the superblock into <code>amp-&gt;am_nx</code>. Line 306 initializes <code>am_lock</code>, line 307 calls <code>apfs_resv_init</code>, and line 309 releases the buffer.</li>
+    <li>Line 312 calls <code>apfs_select_checkpoint(amp)</code>. The comment on line 311 says block zero "only locates the checkpoint ring; it may be stale."</li>
+  </ul>
+
+  <h3>Checkpoint selection replaces the copy (<code>sys/fs/apfs/apfs_subr.c</code>, <code>apfs_select_checkpoint</code>, lines 418 to 569)</h3>
+  <ul>
+    <li>The start of the function (lines 418 to 445) was not fully re-read in this pass. Line 443 returns <code>EINVAL</code> when the descriptor ring bounds fail.</li>
+    <li>Lines 446 to 559 walk every descriptor slot. A slot is a candidate only if its type is <code>OBJ_CONTAINER_SUPERBLOCK</code> and its XID is greater than the best XID seen so far (lines 460 to 476).</li>
+    <li>A candidate is rejected for a bad magic (lines 477 to 485), a block size that differs from <code>am_block_size</code> (486 to 494), a bad checksum (495 to 503), a <code>nx_max_file_systems</code> above the limit (506 to 515), a different <code>nx_block_count</code> (516 to 524), a different <code>nx_xp_desc_base</code> (525 to 533), or a different <code>nx_xp_desc_blocks</code> (534 to 541).</li>
+    <li>Line 542 calls <code>apfs_checkpoint_maps_valid</code>; its definition was not located in this pass. A candidate whose maps are invalid is rejected. A candidate whose ephemeral objects are missing is accepted with <code>candidate_degraded</code> set, and the message on lines 555 to 558 says so.</li>
+    <li>Lines 561 to 568 copy the winning superblock over <code>am_nx</code>, set <code>am_desc_blocks</code>, <code>am_checkpoint_xid</code>, and <code>am_checkpoint_degraded</code>. After this point <code>am_nx</code> holds the checkpoint copy, and the block-zero copy is no longer in use.</li>
+  </ul>
+
+  <h3>Feature fields</h3>
+  <p>
+    The mount path does not read <code>nx_features</code>, <code>nx_readonly_compatible_features</code>, or <code>nx_incompatible_features</code>.
+    A search of <code>sys/fs/apfs/</code> finds each of the three fields only in its declaration in <code>apfs.h</code> (lines 93 to 95).
+    The mount code read for this page (<code>apfs_vfsops.c</code> lines 220 to 330) does not use them. The
+    <a href="mount-and-unmount.html">mount and unmount page</a> covers the rest of the mount path.
+    The only container-level gate read for this page is the degraded-checkpoint check, lines 321 to 330 of <code>apfs_vfsops.c</code>.
+  </p>
+
+  <figure class="diagram">
+    <img src="../images/container-superblock.svg" alt="Container superblock: block-zero copy, checkpoint descriptor ring search, and the copy that replaces it after selection">
+    <figcaption>Container superblock at mount. Block zero locates the descriptor ring; the superblock with the largest valid XID replaces the copy in <code>am_nx</code>.</figcaption>
+  </figure>
+</section>
+
+<section id="read-only-vs-read-write">
+  <h2>Read-only vs read-write behavior</h2>
+  <p>
+    The superblock selection code does not depend on the mount flags. The only read-write difference is the degraded-checkpoint
+    gate at <code>apfs_vfsops.c</code> lines 321 to 330: a degraded checkpoint fails a read-write mount with <code>EROFS</code>,
+    and a read-only mount continues. The feature rules in the spec would add a read-only mount requirement and a refusal to
+    mount, but neither is implemented (see the next section).
+  </p>
+</section>
+
+<section id="locking-and-ordering">
+  <h2>Locking and ordering</h2>
+  <ul>
+    <li><code>apfs_select_checkpoint</code> is called from <code>apfs_mount</code> (line 312) before the mount is complete. No lock call appears in the candidate loop (lines 446 to 569). Each descriptor slot is read with <code>apfs_bread</code> and released before the next one.</li>
+    <li><code>am_lock</code> is initialized at line 306 of <code>apfs_vfsops.c</code>, before selection; no lock call appears in the candidate loop.</li>
+  </ul>
+</section>
+
+<section id="limits">
+  <h2>Limits and what is not implemented</h2>
+  <ul>
+    <li><strong>Feature flags are not enforced.</strong> The mount path does not check the three container feature fields. A container with an incompatible feature the driver does not implement is mounted. This is a gap against the spec rule quoted above.</li>
+    <li><strong>Read-only compatible rule is not applied.</strong> A container with an unimplemented read-only compatible feature is not forced to mount read-only.</li>
+    <li><strong>High bit of the descriptor block count is not masked.</strong> The spec (p. 30) says the highest bit of <code>nx_xp_desc_blocks</code> flags a non-contiguous checkpoint descriptor area, and that the count must ignore that bit. Selection compares the raw field (apfs_subr.c line 534). The non-contiguous case is not handled: <code>nx_xp_desc_base</code> is treated as a contiguous base address (line 525 for the comparison, and line 580 onward in <code>apfs_checkpoint_lookup</code>).</li>
+    <li><strong>Data-area fields are not validated.</strong> <code>nx_xp_data_base</code> and <code>nx_xp_data_blocks</code> are not checked during selection, only the descriptor ring fields are.</li>
+    <li><strong>Ephemeral objects are not read here.</strong> Selection validates the checkpoint maps through <code>apfs_checkpoint_maps_valid</code>, but the body of that function was not located in this pass.</li>
+  </ul>
+</section>
+
+<section id="open-questions">
+  <h2>Open questions</h2>
+  <ul>
+    <li>The spec's incompatible-feature rule (p. 29) reads "If your implementation doesnʼt implement a read-only feature thatʼs in use, it must not mount." It is not clear whether "read-only" here is a typo for "incompatible". The driver's behavior is the same under either reading, since it checks none of the flags.</li>
+    <li>The byte offsets in the table are computed from the C declarations and have not been checked against a compiled <code>offsetof</code> or a real container. <code>apfs_paddr_t</code> and <code>struct uuid</code> were assumed to be 8 and 16 bytes.</li>
+    <li>The selection code rejects a candidate whose <code>nx_block_count</code> differs from block zero. The spec text read for this page does not state this rule, so it is not known whether it is required or a driver-specific check.</li>
+    <li>The spec is internally inconsistent here. Step 4 on p. 26 names the field <code>nx_data_len</code>, but the struct on p. 27 declares <code>nx_xp_data_len</code>. The driver uses <code>nx_xp_desc_len</code>, which is the descriptor-area field and is not affected by this name.</li>
+    <li>The spec's step 5 (p. 26) says a malformed ephemeral object means the checkpoint is malformed, and the reader should fall back to an older checkpoint. The driver sets the degraded flag for missing ephemeral objects (log text at apfs_subr.c lines 555 to 558). Whether a malformed object is handled the same way was not traced in <code>apfs_checkpoint_maps_valid</code>. This is covered on the checkpoints page.</li>
+    <li>The <code>apfs.h</code> line numbers for <code>NX_MAGIC</code> (line 85) and <code>NX_MAX_FILE_SYSTEMS</code> (line 86) were taken from the object-model page and were not re-read in this pass.</li>
+  </ul>
+</section>
+
+<section id="related">
+  <h2>Related pages</h2>
+  <ul>
+    <li><a href="object-model.html">Object model</a></li>
+    <li><a href="checkpoints.html">Checkpoints</a></li>
+    <li><a href="object-maps.html">Object maps</a></li>
+    <li><a href="space-manager.html">Space manager</a></li>
+    <li><a href="mount-and-unmount.html">Mount and unmount lifecycle</a></li>
+    <li><a href="read-only-vs-read-write.html">Read-only vs read-write</a></li>
+    <li><a href="checksums-and-object-types.html">Checksums and object types</a></li>
+  </ul>
+</section>
+
+</main>
+
+<footer>
+  <p><a href="../index.html">Back to APFS driver index</a></p>
+</footer>
+</body>
+</html>

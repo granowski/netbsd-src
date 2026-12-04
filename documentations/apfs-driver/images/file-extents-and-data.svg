@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 600" width="1000" height="600" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arr" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#2f58a8"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1000" height="600" fill="#ffffff"/>
+  <text x="500" y="36" text-anchor="middle" font-size="22" font-weight="bold" fill="#22386e">File extents: logical offset to physical block under copy-on-write</text>
+
+  <g class="uml">
+    <rect x="40" y="70" width="260" height="280" rx="6" fill="#e6f1fb" stroke="#a9c9ea" stroke-width="2"/>
+    <text x="170" y="100" text-anchor="middle" font-size="17" font-weight="bold" fill="#22386e">Inode F</text>
+    <text x="170" y="130" text-anchor="middle" font-size="13" fill="#1c2a4a">j_inode_val_t</text>
+    <text x="170" y="156" text-anchor="middle" font-size="13" fill="#1c2a4a">uncompressed_size = file size</text>
+    <text x="170" y="182" text-anchor="middle" font-size="13" fill="#1c2a4a">read loop bound (line 534)</text>
+    <text x="170" y="208" text-anchor="middle" font-size="13" fill="#1c2a4a">write sets it (line 717)</text>
+    <text x="170" y="234" text-anchor="middle" font-size="13" fill="#1c2a4a">no dstream read on the</text>
+    <text x="170" y="254" text-anchor="middle" font-size="13" fill="#1c2a4a">data path (size used directly)</text>
+  </g>
+
+  <g class="uml">
+    <rect x="360" y="70" width="280" height="280" rx="6" fill="#e6f1fb" stroke="#a9c9ea" stroke-width="2"/>
+    <text x="500" y="100" text-anchor="middle" font-size="17" font-weight="bold" fill="#22386e">Extent records of F</text>
+    <rect x="380" y="115" width="240" height="60" rx="4" fill="#ffffff" stroke="#4a6fb0" stroke-width="1.5"/>
+    <text x="500" y="140" text-anchor="middle" font-size="13" fill="#1c2a4a">key: (F, TYPE_EXTENT, logical 0)</text>
+    <text x="500" y="162" text-anchor="middle" font-size="13" fill="#1c2a4a">val: len 8192, phys P1</text>
+    <rect x="380" y="195" width="240" height="60" rx="4" fill="#ffffff" stroke="#4a6fb0" stroke-width="1.5"/>
+    <text x="500" y="220" text-anchor="middle" font-size="13" fill="#1c2a4a">key: (F, TYPE_EXTENT, logical 8192)</text>
+    <text x="500" y="242" text-anchor="middle" font-size="13" fill="#1c2a4a">val: len 4096, phys P2</text>
+    <rect x="380" y="275" width="240" height="60" rx="4" fill="#ffffff" stroke="#8a9cc0" stroke-width="1.5" stroke-dasharray="6 4"/>
+    <text x="500" y="300" text-anchor="middle" font-size="13" fill="#1c2a4a">logical 12288 and up: no record</text>
+    <text x="500" y="322" text-anchor="middle" font-size="13" fill="#1c2a4a">read returns zeros (hole)</text>
+  </g>
+
+  <g class="uml">
+    <rect x="700" y="70" width="260" height="280" rx="6" fill="#e6f1fb" stroke="#a9c9ea" stroke-width="2"/>
+    <text x="830" y="100" text-anchor="middle" font-size="17" font-weight="bold" fill="#22386e">Physical blocks</text>
+    <rect x="720" y="115" width="220" height="60" rx="4" fill="#ffffff" stroke="#8a9cc0" stroke-width="1.5" stroke-dasharray="6 4"/>
+    <text x="830" y="140" text-anchor="middle" font-size="13" fill="#1c2a4a">P1 .. P1+1: old run</text>
+    <text x="830" y="162" text-anchor="middle" font-size="13" fill="#1c2a4a">queued as frees on overwrite</text>
+    <rect x="720" y="195" width="220" height="60" rx="4" fill="#ffffff" stroke="#8a9cc0" stroke-width="1.5" stroke-dasharray="6 4"/>
+    <text x="830" y="220" text-anchor="middle" font-size="13" fill="#1c2a4a">P2: old run</text>
+    <text x="830" y="242" text-anchor="middle" font-size="13" fill="#1c2a4a">queued as frees on overwrite</text>
+    <rect x="720" y="275" width="220" height="60" rx="4" fill="#eef8ee" stroke="#5a9a5a" stroke-width="1.5"/>
+    <text x="830" y="300" text-anchor="middle" font-size="13" fill="#1c2a4a">P3 .. P3+n: new run</text>
+    <text x="830" y="322" text-anchor="middle" font-size="13" fill="#1c2a4a">apfs_tx_alloc_block</text>
+  </g>
+
+  <path d="M300,170 L358,170" fill="none" stroke="#2f58a8" stroke-width="2" marker-end="url(#arr)"/>
+  <text x="329" y="160" text-anchor="middle" font-size="12" fill="#2f58a8">lookup</text>
+  <path d="M620,145 L698,145" fill="none" stroke="#2f58a8" stroke-width="2" marker-end="url(#arr)"/>
+  <text x="659" y="135" text-anchor="middle" font-size="12" fill="#2f58a8">phys_addr</text>
+  <path d="M620,225 L698,225" fill="none" stroke="#2f58a8" stroke-width="2" marker-end="url(#arr)"/>
+  <path d="M620,305 L698,305" fill="none" stroke="#5a9a5a" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arr)"/>
+  <text x="659" y="295" text-anchor="middle" font-size="12" fill="#5a9a5a">write remaps</text>
+
+  <rect x="40" y="380" width="920" height="200" rx="6" fill="#ffffff" stroke="#4a6fb0" stroke-width="1.5"/>
+  <text x="60" y="408" font-size="15" font-weight="bold" fill="#22386e">Read (apfs_vop_read, apfs_vnops.c lines 518 to 598)</text>
+  <text x="60" y="432" font-size="13" fill="#1c2a4a">Search by (F, TYPE_EXTENT, offset) at lines 535 to 543; the offset must fall in [start, start + len) (lines 565 to 566), else zero-fill (lines 567 to 579).</text>
+  <text x="60" y="454" font-size="13" fill="#1c2a4a">Mapped block: apfs_bread at line 589 and uiomove at line 592. apfs_bread (apfs_subr.c lines 91 to 111) does no checksum check.</text>
+  <text x="60" y="484" font-size="15" font-weight="bold" fill="#22386e">Write (apfs_vop_write, apfs_vnops.c lines 600 to 746)</text>
+  <text x="60" y="508" font-size="13" fill="#1c2a4a">New run allocated at line 652; head and tail blocks read-modify-write at lines 674 to 691; data written at line 700.</text>
+  <text x="60" y="530" font-size="13" fill="#1c2a4a">apfs_extent_replace at line 705 (apfs_subr.c lines 5144 to 5256) queues the overlapped old blocks as frees and inserts the new run.</text>
+  <text x="60" y="552" font-size="13" fill="#1c2a4a">Size and times set at lines 717 to 719; apfs_update_inode at line 721; apfs_tx_commit at line 730.</text>
+</svg>
