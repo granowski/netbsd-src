@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>APFS Driver: Inodes and Directories</title>
+  <link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<header>
+  <h1>Inodes and Directories</h1>
+  <p>NetBSD APFS driver: <code>j_inode_val_t</code>, directory entry records (<code>j_drec_val_t</code>), DREC hashing, and the create, lookup, and readdir paths.</p>
+  <nav>
+    <a href="../index.html">Back to APFS driver index</a>
+  </nav>
+</header>
+
+<main>
+
+<section id="apple-reference">
+  <h2>Apple reference concept</h2>
+  <p>
+    In APFS every file-system object is a set of records in the volume's fs-tree, keyed by the object identifier and a record type.
+    An inode record (type inode) holds the metadata of a file or directory. A directory entry record (type drec) lives under the
+    parent directory's object identifier and maps a name to a child's object identifier. The name is hashed, and the hash is stored
+    in the key so lookups can compare hashes before comparing names. The spec's page numbers for these records were not recorded in
+    this pass; the open questions list what remains to be checked against the reference PDF.
+  </p>
+</section>
+
+<section id="on-disk-structures">
+  <h2>On-disk structures</h2>
+  <p>
+    The type codes and key helpers are in <code>sys/fs/apfs/apfs.h</code>. <code>APFS_TYPE_INODE</code> and
+    <code>APFS_TYPE_DIR_REC</code> are defined at lines 372 and 373, <code>APFS_ROOT_INO</code> at line 375, and
+    <code>APFS_KEY</code> builds the key from an object identifier and a type (lines 389 to 391).
+  </p>
+
+  <h3><code>j_inode_val_t</code></h3>
+  <p>
+    The inode value is declared at <code>apfs.h</code> lines 393 to 414 as a packed structure. Its fields, in order, are
+    <code>parent_id</code>, <code>private_id</code>, four timestamps (<code>create_time</code>, <code>mod_time</code>,
+    <code>change_time</code>, and <code>access_time</code>), <code>internal_flags</code>, a union of <code>nchildren</code> and
+    <code>nlink</code>, <code>default_protection_class</code>, <code>write_generation_counter</code>, <code>bsd_flags</code>,
+    <code>owner</code>, <code>group</code>, <code>mode</code>, <code>pad1</code>, <code>uncompressed_size</code>, and a
+    zero-length <code>xfields</code> array that follows the fixed part.
+  </p>
+  <p>
+    The <code>nchildren</code>/<code>nlink</code> union is one 32-bit field. For a directory it is read as the child count, and for a
+    file the create path writes it as the link count (<code>apfs_subr.c</code> line 4801 sets <code>nlink = 1</code>).
+  </p>
+
+  <h3>Extended fields (xfields)</h3>
+  <p>
+    Variable-length data after the inode value is a list of extended fields. The header is <code>j_xfield_header_t</code>
+    (<code>apfs.h</code> lines 419 to 422: <code>num_xfields</code>, <code>used_data</code>), each entry is <code>j_xfield_t</code>
+    (lines 424 to 427: <code>type</code>, <code>size</code>). The mask <code>APFS_XFIELD_TYPE_MASK</code> is at line 416, and
+    <code>APFS_XFIELD_TYPE_DSTREAM</code> (value 0x0008) at line 417. The stream record <code>j_dstream_t</code> is at lines 429 to 435
+    and holds <code>size</code> and <code>alloced_size</code>, among other fields.
+  </p>
+
+  <h3>Directory entry records</h3>
+  <p>
+    The drec key, <code>j_drec_key_t</code>, is at <code>apfs.h</code> lines 442 to 446. It has the object identifier and type in
+    <code>obj_id_and_type</code>, a 32-bit <code>name_len_and_hash</code>, and a NUL-terminated name. The value,
+    <code>j_drec_val_t</code>, is at lines 452 to 457: <code>file_id</code> (the child's object identifier), <code>date_added</code>,
+    <code>flags</code>, and <code>xfields_len</code>. <code>APFS_DREC_VAL_BASE_SIZE</code> (line 459) is the size up to, but not
+    including, <code>xfields_len</code>.
+  </p>
+  <table>
+    <thead>
+      <tr><th>Constant</th><th>Value and location</th><th>Meaning</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>DREC_NLEN_MASK</code></td><td>0x000003ff (line 448)</td><td>Low 10 bits of <code>name_len_and_hash</code>: the name length including the NUL</td></tr>
+      <tr><td><code>DREC_HASH_MASK</code></td><td>0xfffffc00 (line 449)</td><td>High 22 bits: the name hash</td></tr>
+      <tr><td><code>DREC_HASH_SHIFT</code></td><td>10 (line 450)</td><td>Shift applied to the hash when it is stored</td></tr>
+      <tr><td><code>DREC_TYPE_MASK</code>, <code>DREC_FLAGS_MASK</code></td><td>0x000f and 0xfff0 (lines 438 and 440)</td><td>Split of the drec <code>flags</code> into a type and other flags</td></tr>
+    </tbody>
+  </table>
+
+  <h3>DREC hashing</h3>
+  <p>
+    The hash is computed by <code>apfs_name_hash</code> in <code>sys/fs/apfs/apfs_vnops.c</code> (lines 149 to 206). It runs over
+    the UTF-8 name, decodes each code point, rejects malformed sequences with <code>EILSEQ</code>, and folds each code point
+    into a CRC-32C (polynomial <code>0x82f63b78</code>, initial value <code>0xffffffff</code>), feeding the four bytes of each
+    code point low byte first. The result is masked to 22 bits (line 204). The two volume flags are read by the callers:
+    <code>APFS_INCOMPAT_CASE_INSENSITIVE</code> folds ASCII upper-case letters before hashing (lines 191 and 192), and
+    <code>APFS_INCOMPAT_NORMALIZATION_INSENSITIVE</code> has no effect on ASCII input. For any code point above 0x7f, the function
+    returns <code>EOPNOTSUPP</code> when either flag is set (lines 188 to 190), so such names cannot be created or looked up on
+    those volumes. The name hashing page has the details.
+  </p>
+</section>
+
+<section id="netbsd-implementation">
+  <h2>Implementation in NetBSD</h2>
+
+  <h3>Vnode load: inode record to <code>apfsnode</code> (<code>apfs_loadvnode</code>, <code>sys/fs/apfs/apfs_vfsops.c</code> lines 730 to 859)</h3>
+  <ul>
+    <li>Lines 744 to 746 check that the key is an inode number, then line 748 builds the key with <code>APFS_KEY(ino, APFS_TYPE_INODE)</code>.</li>
+    <li>Lines 750 to 753 search the volume fs-tree from <code>apfs_omap_oid</code> and <code>apfs_root_tree_oid</code>. Lines 760 to 764 reject a value shorter than <code>j_inode_val_t</code> and copy it out.</li>
+    <li>Lines 765 to 774 read the dstream size from the xfields. A missing xfield is not an error (<code>ENOENT</code>); any other error fails the load.</li>
+    <li>Lines 776 to 799 allocate the <code>apfsnode</code>, set <code>a_vcache_key</code> and <code>a_oid</code> to the inode number (lines 779 and 780), and convert each little-endian field to host order.</li>
+    <li>Lines 800 to 802 replace <code>uncompressed_size</code> with the dstream size for regular files (<code>S_IFREG</code>).</li>
+    <li>Lines 804 and 805 set <code>v_tag</code> to <code>VT_NON</code> and attach the node as <code>v_data</code>. Lines 807 to 840 choose the vnode type and op vector from <code>mode &amp; S_IFMT</code>: directories, regular files, symlinks, and sockets use the APFS vnode ops; block and character devices use the special-device ops; FIFOs use the FIFO ops.</li>
+    <li>Lines 841 and 842 set <code>VV_ROOT</code> when the inode number is <code>APFS_ROOT_INO</code>. The function ends at line 859.</li>
+  </ul>
+  <p>
+    The in-memory <code>apfsnode</code> holds the inode value as <code>a_ino</code>, and the object identifier as <code>a_oid</code>
+    (<code>apfs.h</code> lines 612 to 620; <code>a_oid</code> is at line 617 and <code>a_ino</code> at line 618). Its fields are the copies described above, not the on-disk bytes.
+  </p>
+
+  <h3>Create (<code>apfs_create_file</code>, <code>sys/fs/apfs/apfs_subr.c</code> lines 4751 to 4857)</h3>
+  <ul>
+    <li>Lines 4764 and 4765 return <code>EINVAL</code> when <code>uid</code> or <code>gid</code> is <code>VNOVAL</code>. The ownership page covers where those values come from.</li>
+    <li>Lines 4767 to 4772 hash the name with the same two volume flags as lookup. Line 4777 starts the transaction with <code>apfs_tx_begin</code>.</li>
+    <li>Lines 4784 and 4785 take the next free object identifier from <code>apfs_next_obj_id</code> and store the incremented value in the superblock.</li>
+    <li>Lines 4787 to 4816 build the inode record. The key is <code>(new_ino_oid, TYPE_INODE)</code>. The value sets <code>parent_id</code> to the directory, <code>private_id</code> to the new object identifier, all four times to the current time, <code>nlink</code> to 1, <code>owner</code> and <code>group</code> to the given IDs, and <code>mode</code> to the permission bits with <code>S_IFREG</code>. <code>uncompressed_size</code> is 0. The record is inserted with <code>apfs_btree_insert_record</code>.</li>
+    <li>Lines 4818 to 4840 build the drec record. The key is <code>(parent_oid, TYPE_DIR_REC)</code>, with <code>name_len_and_hash</code> set to <code>(hash &lt;&lt; 10) | (name_len + 1)</code> (line 4823 and 4824) and the name followed by a NUL byte. The value sets <code>file_id</code> to the new inode and <code>flags</code> to <code>DT_REG</code> (line 4832). The drec is inserted with <code>apfs_btree_insert_record</code>.</li>
+    <li>Lines 4843 to 4845 increment <code>apfs_num_files</code> and store the new root tree object identifier. Line 4847 commits the transaction with <code>apfs_tx_commit</code>.</li>
+  </ul>
+  <p>
+    Note that the drec <code>flags</code> is always <code>DT_REG</code> in this function, even though <code>mode</code> is passed in. Only regular files are created here.
+  </p>
+
+  <h3>Create entry point (<code>apfs_vop_create</code>, <code>sys/fs/apfs/apfs_vnops.c</code> lines 301 to 345)</h3>
+  <ul>
+    <li>Lines 314 and 315 return <code>EROFS</code> on a read-only mount.</li>
+    <li>Lines 317 and 318 return <code>ENAMETOOLONG</code> when the name does not fit the 256-byte <code>name_buf</code> (line 311). Lookup accepts longer names (see below), so creation is the stricter limit.</li>
+    <li>Lines 325 to 327 call <code>apfs_create_file</code> with the effective UID and GID of the credentials, taken with <code>kauth_cred_geteuid</code> and <code>kauth_cred_getegid</code>.</li>
+    <li>Lines 334 to 340 look up the new vnode with <code>vcache_get</code>, keyed by the inode number.</li>
+  </ul>
+
+  <h3>Lookup (<code>apfs_vop_lookup</code>, <code>sys/fs/apfs/apfs_vnops.c</code> lines 208 to 298)</h3>
+  <ul>
+    <li>Lines 224 to 243 handle <code>.</code> and <code>..</code> without a search. <code>..</code> is resolved through the parent identifier stored in the directory inode.</li>
+    <li>Lines 245 and 246 return <code>ENAMETOOLONG</code> when the name length is at least <code>DREC_NLEN_MASK</code> (1023). Names up to 1022 bytes pass this check.</li>
+    <li>Lines 249 to 257 hash the name with <code>apfs_name_hash</code>. Lines 261 to 267 build the drec key with the same encoding as the create path, including the NUL byte.</li>
+    <li>Lines 269 to 273 call <code>apfs_btree_search</code> for that key and ask for <code>APFS_DREC_VAL_BASE_SIZE</code> bytes of value.</li>
+    <li>Lines 276 to 278 return <code>EJUSTRETURN</code> when the name is not found, it is the last component, and the operation is <code>CREATE</code>. The VFS layer then calls create.</li>
+    <li>Lines 280 to 291 take <code>file_id</code> from the value and call <code>vcache_get</code> for that inode number.</li>
+  </ul>
+
+  <h3>Directory listing (<code>apfs_vop_readdir</code> and <code>apfs_readdir_cb</code>, <code>sys/fs/apfs/apfs_vnops.c</code> lines 852 to 1056)</h3>
+  <ul>
+    <li><code>apfs_vop_readdir</code> (lines 953 to 1056) emits <code>.</code> first (lines 973 to 995, offset set to 1) and then <code>..</code> (lines 996 to 1019, offset set to 2). <code>..</code> uses the parent identifier from the directory inode (line 998).</li>
+    <li>Lines 1021 to 1042 start a tree iteration at the key <code>(directory, TYPE_DIR_REC)</code> and call <code>apfs_readdir_cb</code> for each record. Line 1026 sets the number of records to skip from the saved offset, so a resumed listing does not repeat entries.</li>
+    <li><code>apfs_readdir_cb</code> (lines 852 to 950) returns <code>EJUSTRETURN</code> once the key passes the directory's drec range (lines 874 to 878), rejects short or malformed records (lines 881 to 886 and 896 to 908), and stops with <code>EJUSTRETURN</code> when the buffer is full (lines 926 to 931). Otherwise it copies the entry out with <code>uiomove</code> (line 937) and sets the offset to the cookie plus one (line 945).</li>
+    <li>Lines 1044 to 1050 turn <code>EJUSTRETURN</code> into success. The end-of-directory flag is set only when <code>past_dir</code> is true (lines 1046 and 1047), so a listing that stopped because the buffer was full does not report end of directory. A normal return with status 0 also sets the flag (lines 1048 and 1049).</li>
+    <li><code>d_type</code> is always <code>DT_UNKNOWN</code> (line 919): the drec flags are not used to report the file type. The callback and <code>apfs_vop_readdir</code> print a line for each step (for example, lines 909 to 915 and 968 to 970). These messages are unconditional in the current source.</li>
+  </ul>
+
+  <figure class="diagram">
+    <img src="../images/inodes-and-directories.svg" alt="Inode record for a directory and a file, with the drec record in the directory that points to the file inode; the lookup steps are listed below the diagram">
+    <figcaption>Inode and drec records. The directory entry holds the name and the child's object identifier. The child's inode record holds the metadata and points back to its parent through <code>parent_id</code>.</figcaption>
+  </figure>
+</section>
+
+<section id="limits">
+  <h2>Limits and what is not implemented</h2>
+  <ul>
+    <li><strong>Only regular files are created by <code>apfs_create_file</code>.</strong> The mode is passed in, but the inode is always written with <code>S_IFREG</code> (line 4805) and the drec is always written with <code>DT_REG</code> (line 4832). This page does not cover directory creation.</li>
+    <li><strong>Name length limits differ.</strong> Creation is limited to 255 bytes by <code>name_buf</code> (lines 311 and 317). Lookup passes names up to 1022 bytes. This page did not trace whether another path can create longer names.</li>
+    <li><strong>Non-ASCII names fail on normalization or case-insensitive volumes.</strong> <code>apfs_name_hash</code> returns <code>EOPNOTSUPP</code> for any code point above 0x7f when either flag is set (lines 188 to 190). The driver has no Unicode fold or normalization table.</li>
+    <li><strong>The inode is written before the drec.</strong> <code>apfs_create_file</code> inserts the inode record at lines 4811 and 4812 and the drec at lines 4834 and 4835. Both run inside the same transaction, so a failure aborts the transaction (lines 4813 to 4815 and 4837 to 4839).</li>
+    <li><strong>Lookup and readdir print on every call.</strong> The debug messages in <code>apfs_vop_lookup</code> (lines 221 to 223) and <code>apfs_vop_readdir</code> (lines 968 to 970) are unconditional.</li>
+  </ul>
+</section>
+
+<section id="open-questions">
+  <h2>Open questions</h2>
+  <ul>
+    <li>The spec page numbers for the inode value, the drec key and value, and the hash definition were not recorded in this pass. The CRC-32C details, including the final value and the treatment of the seed, have not been checked against the reference PDF.</li>
+    <li>Readdir resumes by counting records: the saved offset minus 2 is the number of records the callback skips (line 1026 and lines 890 to 894). A directory whose records change between calls can therefore shift entries; this was not tested.</li>
+    <li>The directory-creation path (<code>apfs_create_dir</code>, declared in <code>apfs.h</code> line 683) was not read in this pass.</li>
+    <li>The lookup path does not check that <code>file_id</code> names an existing inode before calling <code>vcache_get</code>. The vnode load would fail in that case, but this was not traced.</li>
+  </ul>
+</section>
+
+<section id="related">
+  <h2>Related pages</h2>
+  <ul>
+    <li><a href="filesystem-tree.html">Filesystem tree</a></li>
+    <li><a href="file-extents-and-data.html">File extents and data</a></li>
+    <li><a href="ownership-and-permissions.html">Ownership and permissions</a></li>
+    <li><a href="name-hashing-and-unicode.html">Name hashing and Unicode</a></li>
+    <li><a href="vfs-vnode-ops.html">VFS vnode operations</a></li>
+    <li><a href="btrees.html">B-tree nodes</a></li>
+  </ul>
+</section>
+
+</main>
+
+<footer>
+  <p><a href="../index.html">APFS driver index</a></p>
+</footer>
+</body>
+</html>

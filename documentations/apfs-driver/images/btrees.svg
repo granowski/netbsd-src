@@ -1,0 +1,101 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-60 0 1120 1120" width="1120" height="1120" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrowBlue" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#3f5fb0"/>
+    </marker>
+  </defs>
+  <rect x="-60" y="0" width="1120" height="1120" fill="#ffffff"/>
+  <text x="500" y="40" text-anchor="middle" font-size="24" font-weight="bold" fill="#22386e">B-tree nodes in the NetBSD APFS driver</text>
+  <text x="500" y="66" text-anchor="middle" font-size="15" fill="#22386e">Tree shape and the two walks over the same tree</text>
+
+  <line x1="500" y1="152" x2="270" y2="210" stroke="#3f5fb0" stroke-width="2"/>
+  <line x1="500" y1="152" x2="730" y2="210" stroke="#3f5fb0" stroke-width="2"/>
+  <line x1="270" y1="274" x2="155" y2="350" stroke="#3f5fb0" stroke-width="2"/>
+  <line x1="270" y1="274" x2="385" y2="350" stroke="#3f5fb0" stroke-width="2"/>
+  <line x1="730" y1="274" x2="615" y2="350" stroke="#3f5fb0" stroke-width="2"/>
+  <line x1="730" y1="274" x2="845" y2="350" stroke="#3f5fb0" stroke-width="2"/>
+
+  <rect x="370" y="92" width="260" height="60" rx="8" fill="#22386e"/>
+  <text x="500" y="117" text-anchor="middle" font-size="15" font-weight="bold" fill="#e6f1fb">Root node (BTNODE_ROOT)</text>
+  <text x="500" y="138" text-anchor="middle" font-size="13" fill="#ffffff">index entries: child_oid, child_hash</text>
+
+  <rect x="130" y="210" width="280" height="64" rx="8" fill="#a9c9ea" stroke="#3f5fb0" stroke-width="2"/>
+  <text x="270" y="236" text-anchor="middle" font-size="14" font-weight="bold" fill="#22386e">Index node (level 1)</text>
+  <text x="270" y="258" text-anchor="middle" font-size="13" fill="#1c2a4a">separator keys, child_oid, child_hash</text>
+
+  <rect x="590" y="210" width="280" height="64" rx="8" fill="#a9c9ea" stroke="#3f5fb0" stroke-width="2"/>
+  <text x="730" y="236" text-anchor="middle" font-size="14" font-weight="bold" fill="#22386e">Index node (level 1)</text>
+  <text x="730" y="258" text-anchor="middle" font-size="13" fill="#1c2a4a">separator keys, child_oid, child_hash</text>
+
+  <rect x="50" y="350" width="210" height="96" rx="8" fill="#e6f1fb" stroke="#3f5fb0" stroke-width="2"/>
+  <text x="155" y="374" text-anchor="middle" font-size="14" font-weight="bold" fill="#22386e">Leaf (BTNODE_LEAF)</text>
+  <text x="155" y="396" text-anchor="middle" font-size="13" fill="#1c2a4a">key to value records</text>
+  <text x="155" y="416" text-anchor="middle" font-size="13" fill="#1c2a4a">sorted by key</text>
+
+  <rect x="280" y="350" width="210" height="96" rx="8" fill="#e6f1fb" stroke="#3f5fb0" stroke-width="2"/>
+  <text x="385" y="374" text-anchor="middle" font-size="14" font-weight="bold" fill="#22386e">Leaf (BTNODE_LEAF)</text>
+  <text x="385" y="396" text-anchor="middle" font-size="13" fill="#1c2a4a">key to value records</text>
+  <text x="385" y="416" text-anchor="middle" font-size="13" fill="#1c2a4a">sorted by key</text>
+
+  <rect x="510" y="350" width="210" height="96" rx="8" fill="#e6f1fb" stroke="#3f5fb0" stroke-width="2"/>
+  <text x="615" y="374" text-anchor="middle" font-size="14" font-weight="bold" fill="#22386e">Leaf (BTNODE_LEAF)</text>
+  <text x="615" y="396" text-anchor="middle" font-size="13" fill="#1c2a4a">key to value records</text>
+  <text x="615" y="416" text-anchor="middle" font-size="13" fill="#1c2a4a">sorted by key</text>
+
+  <rect x="740" y="350" width="210" height="96" rx="8" fill="#e6f1fb" stroke="#3f5fb0" stroke-width="2"/>
+  <text x="845" y="374" text-anchor="middle" font-size="14" font-weight="bold" fill="#22386e">Leaf (BTNODE_LEAF)</text>
+  <text x="845" y="396" text-anchor="middle" font-size="13" fill="#1c2a4a">key to value records</text>
+  <text x="845" y="416" text-anchor="middle" font-size="13" fill="#1c2a4a">sorted by key</text>
+
+  <path d="M155 446 L155 468 L845 468 L845 448" fill="none" stroke="#3f5fb0" stroke-width="3" marker-end="url(#arrowBlue)"/>
+  <text x="500" y="488" text-anchor="middle" font-size="13" fill="#22386e">Iteration walk: apfs_btree_iterate visits every leaf in key order (frame stack, next_child)</text>
+
+  <rect x="364" y="86" width="272" height="72" rx="10" fill="none" stroke="#22386e" stroke-width="3" stroke-dasharray="6 4"/>
+  <rect x="124" y="204" width="292" height="76" rx="10" fill="none" stroke="#22386e" stroke-width="3" stroke-dasharray="6 4"/>
+  <rect x="274" y="344" width="222" height="108" rx="10" fill="none" stroke="#22386e" stroke-width="3" stroke-dasharray="6 4"/>
+
+  <rect x="60" y="512" width="40" height="20" rx="4" fill="none" stroke="#22386e" stroke-width="3" stroke-dasharray="6 4"/>
+  <text x="112" y="528" font-size="13" fill="#1c2a4a">Dashed outline: search path for one key (apfs_btree_search)</text>
+  <text x="60" y="560" font-size="13" fill="#1c2a4a">Child links resolve through apfs_btree_resolve_child (physical, ephemeral, or omap lookup, chosen by tree flags).</text>
+  <text x="60" y="582" font-size="13" fill="#1c2a4a">Search returns EAUTH when a hashed node does not match its expected hash, EINVAL on a bad checksum, and rejects a node with zero keys.</text>
+
+  <text x="60" y="624" font-size="18" font-weight="bold" fill="#22386e">Node layout (apfs_btree_entry, apfs_subr.c)</text>
+
+  <rect x="60" y="640" width="720" height="390" rx="6" fill="#ffffff" stroke="#3f5fb0" stroke-width="2"/>
+
+  <rect x="60" y="640" width="720" height="60" fill="#22386e"/>
+  <text x="420" y="664" text-anchor="middle" font-size="15" font-weight="bold" fill="#e6f1fb">Node header: btree_node_phys_t</text>
+  <text x="420" y="686" text-anchor="middle" font-size="13" fill="#ffffff">obj_phys_t, btn_flags, btn_level, btn_nkeys, table and free-space offsets and lengths</text>
+
+  <rect x="60" y="706" width="720" height="70" fill="#a9c9ea"/>
+  <text x="420" y="728" text-anchor="middle" font-size="14" font-weight="bold" fill="#22386e">Table of contents (btn_table_space_off, btn_table_space_len)</text>
+  <text x="420" y="750" text-anchor="middle" font-size="13" fill="#1c2a4a">btree_toc_entry_t: key_off, key_len, val_off, val_len. Fixed-size nodes use btree_toc_fixed_entry_t.</text>
+
+  <rect x="60" y="782" width="720" height="70" fill="#e6f1fb"/>
+  <text x="420" y="804" text-anchor="middle" font-size="14" font-weight="bold" fill="#22386e">Keys: grow forward from the front of the data area</text>
+  <text x="420" y="826" text-anchor="middle" font-size="13" fill="#1c2a4a">key_area = node + table_off + table_len, key at key_area + key_off</text>
+
+  <rect x="60" y="858" width="720" height="50" fill="#ffffff"/>
+  <line x1="60" y1="858" x2="780" y2="858" stroke="#a9c9ea" stroke-width="2" stroke-dasharray="6 4"/>
+  <line x1="60" y1="908" x2="780" y2="908" stroke="#a9c9ea" stroke-width="2" stroke-dasharray="6 4"/>
+  <text x="420" y="880" text-anchor="middle" font-size="14" font-weight="bold" fill="#22386e">Free space (btn_free_space_off, btn_free_space_len)</text>
+  <text x="420" y="900" text-anchor="middle" font-size="13" fill="#1c2a4a">Unused gap between keys and values. Node writes return ENOSPC when entries do not fit.</text>
+
+  <rect x="60" y="914" width="720" height="66" fill="#a9c9ea"/>
+  <text x="420" y="936" text-anchor="middle" font-size="14" font-weight="bold" fill="#22386e">Values: grow backward from the end of the data area</text>
+  <text x="420" y="958" text-anchor="middle" font-size="13" fill="#1c2a4a">val_start = data_end - val_off. Index values hold child_oid (plus child_hash in hashed trees).</text>
+
+  <rect x="60" y="980" width="720" height="50" fill="#22386e"/>
+  <text x="420" y="1010" text-anchor="middle" font-size="14" font-weight="bold" fill="#e6f1fb">Root nodes only: btree_info_t in the last bytes of the block (data_end drops by its size)</text>
+
+  <text x="800" y="740" font-size="13" fill="#22386e">table of</text>
+  <text x="800" y="758" font-size="13" fill="#22386e">contents</text>
+  <text x="800" y="808" font-size="13" fill="#22386e">keys grow</text>
+  <text x="800" y="826" font-size="13" fill="#22386e">from front</text>
+  <text x="800" y="934" font-size="13" fill="#22386e">values grow</text>
+  <text x="800" y="952" font-size="13" fill="#22386e">from back</text>
+
+  <text x="500" y="1070" text-anchor="middle" font-size="14" fill="#22386e">Source: sys/fs/apfs/apfs.h (btree_node_phys_t, btree_info_t, btree_toc_entry_t)</text>
+  <text x="500" y="1094" text-anchor="middle" font-size="14" fill="#22386e">sys/fs/apfs/apfs_subr.c (apfs_btree_entry, apfs_btree_search, apfs_btree_iterate)</text>
+</svg>

@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 580" width="1000" height="580" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arr" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#22386e"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1000" height="580" fill="#ffffff"/>
+  <text x="500" y="28" text-anchor="middle" font-size="24" font-weight="bold" fill="#22386e">Free-queue reaper: batched walk, staging, commit</text>
+
+  <g class="uml">
+    <path d="M830,80 L830,62 L160,62 L160,80" fill="none" stroke="#2f58a8" stroke-width="2" marker-end="url(#arr)"/>
+    <text x="500" y="54" text-anchor="middle" font-size="13" fill="#2f58a8">next batch resumes from resume_key</text>
+
+    <line x1="300" y1="125" x2="370" y2="125" stroke="#93b7e0" stroke-width="2" marker-end="url(#arr)"/>
+    <line x1="630" y1="125" x2="700" y2="125" stroke="#93b7e0" stroke-width="2" marker-end="url(#arr)"/>
+
+    <rect x="40" y="80" width="260" height="90" rx="8" fill="#ffffff" stroke="#4a6fb0" stroke-width="2"/>
+    <text x="170" y="112" text-anchor="middle" font-size="18" font-weight="bold" fill="#22386e">Free-queue tree walk</text>
+    <text x="170" y="136" text-anchor="middle" font-size="14" fill="#1c2a4a">apfs_btree_iterate, apfs_fq_reap_cb</text>
+    <text x="170" y="156" text-anchor="middle" font-size="14" fill="#1c2a4a">keys with sfqk_xid below tx xid</text>
+
+    <rect x="370" y="80" width="260" height="90" rx="8" fill="#ffffff" stroke="#4a6fb0" stroke-width="2"/>
+    <text x="500" y="112" text-anchor="middle" font-size="18" font-weight="bold" fill="#22386e">Batch of up to 64 spans</text>
+    <text x="500" y="136" text-anchor="middle" font-size="14" fill="#1c2a4a">APFS_FQ_REAP_BATCH = 64</text>
+    <text x="500" y="156" text-anchor="middle" font-size="14" fill="#1c2a4a">spans[] filled, count set</text>
+
+    <rect x="700" y="80" width="260" height="90" rx="8" fill="#ffffff" stroke="#4a6fb0" stroke-width="2"/>
+    <text x="830" y="112" text-anchor="middle" font-size="18" font-weight="bold" fill="#22386e">Batch full: resume key</text>
+    <text x="830" y="136" text-anchor="middle" font-size="14" fill="#1c2a4a">APFS_FQ_REAP_BATCH_FULL (-2)</text>
+    <text x="830" y="156" text-anchor="middle" font-size="14" fill="#1c2a4a">resume_key saved, more = true</text>
+
+    <line x1="500" y1="170" x2="500" y2="240" stroke="#93b7e0" stroke-width="2" marker-end="url(#arr)"/>
+
+    <rect x="40" y="240" width="600" height="110" rx="8" fill="#e6f1fb" stroke="#a9c9ea" stroke-width="2"/>
+    <text x="340" y="274" text-anchor="middle" font-size="18" font-weight="bold" fill="#1c2a4a">Staging in memory (apfs_sm_stage)</text>
+    <text x="340" y="300" text-anchor="middle" font-size="14" fill="#1c2a4a">apfs_sm_stage_blocks clears the bits of each span</text>
+    <text x="340" y="324" text-anchor="middle" font-size="14" fill="#1c2a4a">st_chunks[] and st_cibs[] grow by doubling from 8, no fixed cap</text>
+
+    <rect x="680" y="240" width="280" height="110" rx="8" fill="#ffffff" stroke="#5c6bc0" stroke-width="2" stroke-dasharray="8 6"/>
+    <text x="820" y="274" text-anchor="middle" font-size="18" font-weight="bold" fill="#1c2a4a">Phase 2: set reservation bits</text>
+    <text x="820" y="300" text-anchor="middle" font-size="14" fill="#1c2a4a">repeat while a pass adds a chunk</text>
+    <text x="820" y="324" text-anchor="middle" font-size="14" fill="#1c2a4a">or a CIB</text>
+
+    <line x1="340" y1="350" x2="340" y2="400" stroke="#93b7e0" stroke-width="2" marker-end="url(#arr)"/>
+
+    <rect x="40" y="400" width="920" height="110" rx="8" fill="#e6f1fb" stroke="#a9c9ea" stroke-width="2"/>
+    <text x="500" y="434" text-anchor="middle" font-size="18" font-weight="bold" fill="#1c2a4a">All-or-nothing commit (apfs_tx_commit)</text>
+    <text x="500" y="460" text-anchor="middle" font-size="14" fill="#1c2a4a">Write new bitmaps, CIBs, Space Manager, and the free-queue root to new blocks</text>
+    <text x="500" y="484" text-anchor="middle" font-size="14" fill="#1c2a4a">Any error before the checkpoint maps and superblock aborts the transaction</text>
+  </g>
+
+  <text x="500" y="545" text-anchor="middle" font-size="13" fill="#3f5fb0">Sources: apfs_subr.c 3945 (APFS_FQ_REAP_BATCH), 4157-4164 (reap callback), 4248-4284 (reap loop)</text>
+  <text x="500" y="565" text-anchor="middle" font-size="13" fill="#3f5fb0">4015-4026 (array growth), 4287-4307 (phase 2), 4571-4574 (abort on spaceman error)</text>
+</svg>

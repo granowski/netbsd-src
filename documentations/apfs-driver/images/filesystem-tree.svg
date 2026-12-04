@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000" width="1000" height="1000" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrowBlue" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#3f5fb0"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1000" height="1000" fill="#ffffff"/>
+  <text x="500" y="40" text-anchor="middle" font-size="24" font-weight="bold" fill="#22386e">File-system tree (fs-tree): root lookup and leaf records</text>
+  <text x="500" y="66" text-anchor="middle" font-size="15" fill="#22386e">apfs_btree_search(amp, apfs_omap_oid, apfs_root_tree_oid, key, ...)</text>
+
+  <rect x="40" y="92" width="280" height="98" rx="8" fill="#e6f1fb" stroke="#3f5fb0" stroke-width="2"/>
+  <text x="180" y="118" text-anchor="middle" font-size="14" font-weight="bold" fill="#22386e">Volume superblock</text>
+  <text x="180" y="140" text-anchor="middle" font-size="13" fill="#1c2a4a">apfs_omap_oid, apfs_root_tree_oid</text>
+  <text x="180" y="164" text-anchor="middle" font-size="13" fill="#1c2a4a">read in apfs_vop_lookup (apfs_vnops.c)</text>
+
+  <rect x="380" y="92" width="240" height="98" rx="8" fill="#a9c9ea" stroke="#3f5fb0" stroke-width="2"/>
+  <text x="500" y="118" text-anchor="middle" font-size="14" font-weight="bold" fill="#22386e">Object map (omap)</text>
+  <text x="500" y="140" text-anchor="middle" font-size="13" fill="#1c2a4a">virtual root OID + tree XID</text>
+  <text x="500" y="164" text-anchor="middle" font-size="13" fill="#1c2a4a">apfs_btree_resolve_child</text>
+
+  <rect x="680" y="92" width="280" height="98" rx="8" fill="#22386e"/>
+  <text x="820" y="118" text-anchor="middle" font-size="14" font-weight="bold" fill="#e6f1fb">fs-tree root (BTNODE_ROOT)</text>
+  <text x="820" y="140" text-anchor="middle" font-size="13" fill="#ffffff">index entries, one per child</text>
+  <text x="820" y="164" text-anchor="middle" font-size="13" fill="#ffffff">btree_info_t trailer at the end</text>
+
+  <line x1="320" y1="141" x2="378" y2="141" stroke="#3f5fb0" stroke-width="2" marker-end="url(#arrowBlue)"/>
+  <line x1="620" y1="141" x2="678" y2="141" stroke="#3f5fb0" stroke-width="2" marker-end="url(#arrowBlue)"/>
+
+  <line x1="820" y1="190" x2="820" y2="215" stroke="#3f5fb0" stroke-width="2"/>
+  <line x1="270" y1="215" x2="820" y2="215" stroke="#3f5fb0" stroke-width="2"/>
+  <line x1="270" y1="215" x2="270" y2="240" stroke="#3f5fb0" stroke-width="2"/>
+  <line x1="730" y1="215" x2="730" y2="240" stroke="#3f5fb0" stroke-width="2"/>
+
+  <rect x="130" y="240" width="280" height="60" rx="8" fill="#a9c9ea" stroke="#3f5fb0" stroke-width="2"/>
+  <text x="270" y="264" text-anchor="middle" font-size="14" font-weight="bold" fill="#22386e">Index node (level 1)</text>
+  <text x="270" y="284" text-anchor="middle" font-size="13" fill="#1c2a4a">child_oid, child_hash per child</text>
+
+  <rect x="590" y="240" width="280" height="60" rx="8" fill="#a9c9ea" stroke="#3f5fb0" stroke-width="2"/>
+  <text x="730" y="264" text-anchor="middle" font-size="14" font-weight="bold" fill="#22386e">Index node (level 1)</text>
+  <text x="730" y="284" text-anchor="middle" font-size="13" fill="#1c2a4a">child_oid, child_hash per child</text>
+
+  <line x1="270" y1="300" x2="155" y2="360" stroke="#3f5fb0" stroke-width="2"/>
+  <line x1="270" y1="300" x2="385" y2="360" stroke="#3f5fb0" stroke-width="2"/>
+  <line x1="730" y1="300" x2="615" y2="360" stroke="#3f5fb0" stroke-width="2"/>
+  <line x1="730" y1="300" x2="845" y2="360" stroke="#3f5fb0" stroke-width="2"/>
+
+  <rect x="50" y="360" width="210" height="130" rx="8" fill="#e6f1fb" stroke="#3f5fb0" stroke-width="2"/>
+  <text x="155" y="380" text-anchor="middle" font-size="13" font-weight="bold" fill="#22386e">Leaf (BTNODE_LEAF)</text>
+  <rect x="62" y="392" width="186" height="24" rx="4" fill="#ffffff" stroke="#a9c9ea"/>
+  <text x="155" y="408" text-anchor="middle" font-size="12" fill="#1c2a4a">(2, INODE)</text>
+  <rect x="62" y="422" width="186" height="24" rx="4" fill="#ffffff" stroke="#a9c9ea"/>
+  <text x="155" y="438" text-anchor="middle" font-size="12" fill="#1c2a4a">(2, DIR_REC) hash + name</text>
+  <rect x="62" y="452" width="186" height="24" rx="4" fill="#ffffff" stroke="#a9c9ea"/>
+  <text x="155" y="468" text-anchor="middle" font-size="12" fill="#1c2a4a">(2, DIR_REC) hash + name</text>
+
+  <rect x="280" y="360" width="210" height="130" rx="8" fill="#e6f1fb" stroke="#3f5fb0" stroke-width="2"/>
+  <text x="385" y="380" text-anchor="middle" font-size="13" font-weight="bold" fill="#22386e">Leaf (BTNODE_LEAF)</text>
+  <rect x="292" y="392" width="186" height="24" rx="4" fill="#ffffff" stroke="#a9c9ea"/>
+  <text x="385" y="408" text-anchor="middle" font-size="12" fill="#1c2a4a">(16, INODE)</text>
+  <rect x="292" y="422" width="186" height="24" rx="4" fill="#ffffff" stroke="#a9c9ea"/>
+  <text x="385" y="438" text-anchor="middle" font-size="12" fill="#1c2a4a">(16, EXTENT) logical_addr</text>
+  <rect x="292" y="452" width="186" height="24" rx="4" fill="#ffffff" stroke="#a9c9ea"/>
+  <text x="385" y="468" text-anchor="middle" font-size="12" fill="#1c2a4a">(16, EXTENT) logical_addr</text>
+
+  <rect x="510" y="360" width="210" height="130" rx="8" fill="#e6f1fb" stroke="#3f5fb0" stroke-width="2"/>
+  <text x="615" y="380" text-anchor="middle" font-size="13" font-weight="bold" fill="#22386e">Leaf (BTNODE_LEAF)</text>
+  <rect x="522" y="392" width="186" height="24" rx="4" fill="#ffffff" stroke="#a9c9ea"/>
+  <text x="615" y="408" text-anchor="middle" font-size="12" fill="#1c2a4a">(17, INODE)</text>
+  <rect x="522" y="422" width="186" height="24" rx="4" fill="#ffffff" stroke="#a9c9ea"/>
+  <text x="615" y="438" text-anchor="middle" font-size="12" fill="#1c2a4a">(17, DIR_REC) hash + name</text>
+  <rect x="522" y="452" width="186" height="24" rx="4" fill="#ffffff" stroke="#a9c9ea"/>
+  <text x="615" y="468" text-anchor="middle" font-size="12" fill="#1c2a4a">(17, EXTENT) logical_addr</text>
+
+  <rect x="740" y="360" width="210" height="130" rx="8" fill="#e6f1fb" stroke="#3f5fb0" stroke-width="2"/>
+  <text x="845" y="380" text-anchor="middle" font-size="13" font-weight="bold" fill="#22386e">Leaf (BTNODE_LEAF)</text>
+  <rect x="752" y="392" width="186" height="24" rx="4" fill="#ffffff" stroke="#a9c9ea"/>
+  <text x="845" y="408" text-anchor="middle" font-size="12" fill="#1c2a4a">(18, INODE)</text>
+  <rect x="752" y="422" width="186" height="24" rx="4" fill="#ffffff" stroke="#a9c9ea"/>
+  <text x="845" y="438" text-anchor="middle" font-size="12" fill="#1c2a4a">(18, DIR_REC) hash + name</text>
+  <rect x="752" y="452" width="186" height="24" rx="4" fill="#ffffff" stroke="#a9c9ea"/>
+  <text x="845" y="468" text-anchor="middle" font-size="12" fill="#1c2a4a">(18, EXTENT) logical_addr</text>
+
+  <text x="500" y="508" text-anchor="middle" font-size="12" fill="#1c2a4a">Leaf records above are illustrative. Keys are (object identifier, record type) plus a type-specific tail.</text>
+
+  <rect x="40" y="524" width="920" height="100" rx="8" fill="#e6f1fb" stroke="#a9c9ea" stroke-width="2"/>
+  <text x="60" y="550" font-size="15" font-weight="bold" fill="#22386e">j_key_t encoding: one 64-bit word (obj_id_and_type)</text>
+  <text x="60" y="574" font-size="13" fill="#1c2a4a">Object identifier and record type are packed here (OBJ_ID_MASK, OBJ_TYPE_MASK, OBJ_TYPE_SHIFT).</text>
+  <text x="60" y="596" font-size="13" fill="#1c2a4a">APFS_KEY(oid, type) builds this word from an object identifier and a record type.</text>
+  <text x="60" y="614" font-size="13" fill="#1c2a4a">DIR_REC keys add name_len_and_hash (hash shifted by 10, name length plus one) and the name. EXTENT keys add logical_addr.</text>
+
+  <rect x="40" y="640" width="920" height="40" rx="6" fill="#ffffff" stroke="#a9c9ea" stroke-width="2"/>
+  <text x="60" y="665" font-size="13" fill="#1c2a4a">Compare order (apfs_subr.c): object identifier, record type, then the type tail (DIR_REC hash and name, EXTENT logical_addr).</text>
+
+  <rect x="40" y="696" width="920" height="110" rx="8" fill="#ffffff" stroke="#3f5fb0" stroke-width="2"/>
+  <text x="60" y="720" font-size="14" font-weight="bold" fill="#22386e">Where the driver builds these keys</text>
+  <text x="60" y="744" font-size="13" fill="#1c2a4a">apfs_loadvnode (apfs_vfsops.c:730): APFS_KEY(ino, APFS_TYPE_INODE) finds the inode record.</text>
+  <text x="60" y="766" font-size="13" fill="#1c2a4a">apfs_vop_lookup (apfs_vnops.c:261-267): APFS_KEY(dir oid, APFS_TYPE_DIR_REC) plus the name hash and name finds the directory record.</text>
+  <text x="60" y="788" font-size="13" fill="#1c2a4a">apfs_vop_read (apfs_vnops.c:535): APFS_KEY(oid, APFS_TYPE_EXTENT) plus logical_addr finds the file extent.</text>
+
+  <text x="500" y="838" text-anchor="middle" font-size="14" fill="#22386e">The fs-tree root OID is virtual, so it is translated through the volume object map before the root node is read.</text>
+  <text x="500" y="862" text-anchor="middle" font-size="13" fill="#22386e">Source: sys/fs/apfs/apfs.h (j_key_t, APFS_KEY, btree_node_phys_t), apfs_subr.c (apfs_btree_search, key compare)</text>
+  <text x="500" y="882" text-anchor="middle" font-size="13" fill="#22386e">sys/fs/apfs/apfs_vnops.c (apfs_vop_lookup, apfs_vop_read), apfs_vfsops.c (apfs_loadvnode)</text>
+</svg>

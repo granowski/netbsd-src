@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 800" width="800" height="800">
+  <rect x="0" y="0" width="800" height="800" fill="#ffffff"/>
+  <text x="400" y="40" text-anchor="middle" font-size="22" font-weight="bold" fill="#1c2a4a">Checkpoint selection at mount</text>
+  <text x="400" y="66" text-anchor="middle" font-size="15" fill="#22386e">apfs_select_checkpoint scans every descriptor slot</text>
+
+  <rect x="240" y="92" width="320" height="56" rx="8" fill="#a9c9ea" stroke="#3f5fb0" stroke-width="2"/>
+  <text x="400" y="116" text-anchor="middle" font-size="14" font-weight="bold" fill="#22386e">Start: base copy in am_nx</text>
+  <text x="400" y="136" text-anchor="middle" font-size="13" fill="#1c2a4a">nx_xp_desc_base, nx_xp_desc_blocks</text>
+
+  <line x1="400" y1="148" x2="400" y2="170" stroke="#3f5fb0" stroke-width="2"/>
+
+  <rect x="160" y="172" width="480" height="64" rx="8" fill="#e6f1fb" stroke="#3f5fb0" stroke-width="2"/>
+  <text x="400" y="198" text-anchor="middle" font-size="14" font-weight="bold" fill="#22386e">For each slot i in the descriptor ring</text>
+  <text x="400" y="220" text-anchor="middle" font-size="13" fill="#1c2a4a">read block, keep container superblocks with XID above the best so far</text>
+
+  <line x1="400" y1="236" x2="400" y2="258" stroke="#3f5fb0" stroke-width="2"/>
+
+  <rect x="40" y="260" width="720" height="184" rx="8" fill="#ffffff" stroke="#a9c9ea" stroke-width="2"/>
+  <text x="400" y="286" text-anchor="middle" font-size="14" font-weight="bold" fill="#22386e">Reject the candidate if any check fails</text>
+  <text x="70" y="314" font-size="13" fill="#1c2a4a">1. object type is OBJ_CONTAINER_SUPERBLOCK</text>
+  <text x="70" y="338" font-size="13" fill="#1c2a4a">2. nx_magic is NX_MAGIC and block size matches</text>
+  <text x="70" y="362" font-size="13" fill="#1c2a4a">3. fletcher64 checksum over the whole block</text>
+  <text x="70" y="386" font-size="13" fill="#1c2a4a">4. nx_max_file_systems is at most NX_MAX_FILE_SYSTEMS</text>
+  <text x="70" y="410" font-size="13" fill="#1c2a4a">5. block count and descriptor base and blocks match the base copy</text>
+  <text x="70" y="434" font-size="13" fill="#1c2a4a">6. apfs_checkpoint_maps_valid on the descriptor maps</text>
+
+  <line x1="400" y1="444" x2="400" y2="466" stroke="#3f5fb0" stroke-width="2"/>
+
+  <rect x="200" y="468" width="400" height="60" rx="8" fill="#22386e"/>
+  <text x="400" y="494" text-anchor="middle" font-size="15" font-weight="bold" fill="#e6f1fb">Highest valid XID wins</text>
+  <text x="400" y="514" text-anchor="middle" font-size="13" fill="#ffffff">am_nx, am_checkpoint_xid, am_desc_blocks set</text>
+
+  <rect x="40" y="556" width="340" height="96" rx="8" fill="#e6f1fb" stroke="#2f58a8" stroke-dasharray="5 3"/>
+  <text x="210" y="582" text-anchor="middle" font-size="13" font-weight="bold" fill="#22386e">Degraded checkpoint</text>
+  <text x="210" y="604" text-anchor="middle" font-size="13" fill="#1c2a4a">missing ephemeral objects: am_checkpoint_degraded</text>
+  <text x="210" y="624" text-anchor="middle" font-size="13" fill="#1c2a4a">read-write mount refused with EROFS</text>
+
+  <rect x="420" y="556" width="340" height="96" rx="8" fill="#e6f1fb" stroke="#2f58a8" stroke-dasharray="5 3"/>
+  <text x="590" y="582" text-anchor="middle" font-size="13" font-weight="bold" fill="#22386e">No valid candidate</text>
+  <text x="590" y="604" text-anchor="middle" font-size="13" fill="#1c2a4a">returns EINVAL, mount fails</text>
+  <text x="590" y="624" text-anchor="middle" font-size="13" fill="#1c2a4a">apfs_mount: could not find a valid container checkpoint</text>
+
+  <line x1="400" y1="528" x2="210" y2="552" stroke="#3f5fb0" stroke-width="2"/>
+  <line x1="400" y1="528" x2="590" y2="552" stroke="#3f5fb0" stroke-width="2"/>
+
+  <text x="400" y="700" text-anchor="middle" font-size="14" fill="#22386e">Checkpoint lookups later use am_checkpoint_xid</text>
+  <text x="400" y="724" text-anchor="middle" font-size="14" fill="#22386e">and the descriptor slot found by apfs_checkpoint_lookup.</text>
+  <rect x="40" y="746" width="720" height="30" rx="4" fill="#e6f1fb"/>
+  <text x="400" y="766" text-anchor="middle" font-size="13" fill="#1c2a4a">sys/fs/apfs/apfs_subr.c (apfs_select_checkpoint, apfs_checkpoint_lookup)</text>
+</svg>

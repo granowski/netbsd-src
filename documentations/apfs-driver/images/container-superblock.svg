@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 800" width="800" height="800">
+  <rect x="0" y="0" width="800" height="800" fill="#ffffff"/>
+  <text x="400" y="40" text-anchor="middle" font-size="22" font-weight="bold" fill="#1c2a4a">Container superblock (nx_superblock_t)</text>
+  <text x="400" y="68" text-anchor="middle" font-size="15" fill="#22386e">Block 0 locates the checkpoint ring; the newest valid copy is used</text>
+
+  <rect x="40" y="100" width="320" height="110" rx="8" fill="#e6f1fb" stroke="#3f5fb0" stroke-width="2"/>
+  <text x="200" y="130" text-anchor="middle" font-size="16" font-weight="bold" fill="#22386e">Block 0 (probe)</text>
+  <text x="200" y="156" text-anchor="middle" font-size="14" fill="#1c2a4a">nx_magic, nx_o.o_type, nx_block_size</text>
+  <text x="200" y="180" text-anchor="middle" font-size="14" fill="#1c2a4a">re-read full block, fletcher64 check</text>
+
+  <rect x="440" y="100" width="320" height="110" rx="8" fill="#e6f1fb" stroke="#3f5fb0" stroke-width="2"/>
+  <text x="600" y="130" text-anchor="middle" font-size="16" font-weight="bold" fill="#22386e">Descriptor ring</text>
+  <text x="600" y="156" text-anchor="middle" font-size="14" fill="#1c2a4a">nx_xp_desc_base, nx_xp_desc_blocks</text>
+  <text x="600" y="180" text-anchor="middle" font-size="14" fill="#1c2a4a">nx_xp_desc_index, nx_xp_desc_len</text>
+
+  <rect x="40" y="250" width="720" height="120" rx="8" fill="#ffffff" stroke="#a9c9ea" stroke-width="2"/>
+  <text x="400" y="278" text-anchor="middle" font-size="15" font-weight="bold" fill="#22386e">Ring slots (example contents; each slot is one block)</text>
+  <rect x="70" y="292" width="150" height="62" rx="6" fill="#a9c9ea" stroke="#3f5fb0"/>
+  <text x="145" y="318" text-anchor="middle" font-size="13" fill="#1c2a4a">container sb</text>
+  <text x="145" y="338" text-anchor="middle" font-size="13" fill="#1c2a4a">XID n</text>
+  <rect x="250" y="292" width="150" height="62" rx="6" fill="#a9c9ea" stroke="#3f5fb0"/>
+  <text x="325" y="318" text-anchor="middle" font-size="13" fill="#1c2a4a">checkpoint map</text>
+  <text x="325" y="338" text-anchor="middle" font-size="13" fill="#1c2a4a">XID n</text>
+  <rect x="430" y="292" width="150" height="62" rx="6" fill="#a9c9ea" stroke="#3f5fb0"/>
+  <text x="505" y="318" text-anchor="middle" font-size="13" fill="#1c2a4a">container sb</text>
+  <text x="505" y="338" text-anchor="middle" font-size="13" fill="#1c2a4a">XID n-1</text>
+  <rect x="610" y="292" width="130" height="62" rx="6" fill="#ffffff" stroke="#3f5fb0" stroke-dasharray="5 3"/>
+  <text x="675" y="318" text-anchor="middle" font-size="13" fill="#1c2a4a">other slots</text>
+  <text x="675" y="338" text-anchor="middle" font-size="13" fill="#1c2a4a">...</text>
+
+  <line x1="400" y1="210" x2="400" y2="246" stroke="#3f5fb0" stroke-width="2"/>
+  <text x="410" y="236" font-size="13" fill="#3f5fb0">apfs_select_checkpoint</text>
+
+  <rect x="200" y="410" width="400" height="86" rx="8" fill="#22386e"/>
+  <text x="400" y="440" text-anchor="middle" font-size="16" font-weight="bold" fill="#e6f1fb">Selected container superblock</text>
+  <text x="400" y="466" text-anchor="middle" font-size="14" fill="#ffffff">amp-&gt;am_nx, am_checkpoint_xid = highest valid XID</text>
+  <line x1="400" y1="372" x2="400" y2="406" stroke="#3f5fb0" stroke-width="2"/>
+
+  <rect x="40" y="540" width="200" height="110" rx="8" fill="#e6f1fb" stroke="#3f5fb0"/>
+  <text x="140" y="568" text-anchor="middle" font-size="14" font-weight="bold" fill="#22386e">nx_spaceman_oid</text>
+  <text x="140" y="592" text-anchor="middle" font-size="13" fill="#1c2a4a">space manager</text>
+  <text x="140" y="614" text-anchor="middle" font-size="13" fill="#1c2a4a">checkpoint lookup</text>
+
+  <rect x="300" y="540" width="200" height="110" rx="8" fill="#e6f1fb" stroke="#3f5fb0"/>
+  <text x="400" y="568" text-anchor="middle" font-size="14" font-weight="bold" fill="#22386e">nx_omap_oid</text>
+  <text x="400" y="592" text-anchor="middle" font-size="13" fill="#1c2a4a">object map</text>
+  <text x="400" y="614" text-anchor="middle" font-size="13" fill="#1c2a4a">virtual to physical</text>
+
+  <rect x="560" y="540" width="200" height="110" rx="8" fill="#e6f1fb" stroke="#3f5fb0"/>
+  <text x="660" y="568" text-anchor="middle" font-size="14" font-weight="bold" fill="#22386e">nx_fs_oid[]</text>
+  <text x="660" y="592" text-anchor="middle" font-size="13" fill="#1c2a4a">volume OIDs (up to</text>
+  <text x="660" y="614" text-anchor="middle" font-size="13" fill="#1c2a4a">NX_MAX_FILE_SYSTEMS)</text>
+
+  <line x1="300" y1="456" x2="140" y2="536" stroke="#3f5fb0" stroke-width="2"/>
+  <line x1="400" y1="496" x2="400" y2="536" stroke="#3f5fb0" stroke-width="2"/>
+  <line x1="500" y1="456" x2="660" y2="536" stroke="#3f5fb0" stroke-width="2"/>
+
+  <text x="400" y="700" text-anchor="middle" font-size="14" fill="#22386e">Read-only and read-write mounts both select the checkpoint.</text>
+  <text x="400" y="724" text-anchor="middle" font-size="14" fill="#22386e">A degraded checkpoint refuses a read-write mount (EROFS); read-only proceeds.</text>
+  <rect x="40" y="750" width="720" height="30" rx="4" fill="#e6f1fb"/>
+  <text x="400" y="770" text-anchor="middle" font-size="13" fill="#1c2a4a">NetBSD APFS driver, sys/fs/apfs (apfs_vfsops.c, apfs_subr.c, apfs.h)</text>
+</svg>

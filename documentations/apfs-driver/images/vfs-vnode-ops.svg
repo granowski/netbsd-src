@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 640" width="1000" height="640" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arr" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#2f58a8"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1000" height="640" fill="#ffffff"/>
+  <text x="500" y="36" text-anchor="middle" font-size="22" font-weight="bold" fill="#22386e">VFS and vnode entry points in the NetBSD APFS driver</text>
+
+  <g class="uml">
+    <rect x="40" y="70" width="280" height="190" rx="6" fill="#e6f1fb" stroke="#a9c9ea" stroke-width="2"/>
+    <text x="180" y="100" text-anchor="middle" font-size="17" font-weight="bold" fill="#22386e">VFS table</text>
+    <text x="180" y="128" text-anchor="middle" font-size="13" fill="#1c2a4a">apfs_vfsops (vfsops 29 to 54)</text>
+    <text x="180" y="152" text-anchor="middle" font-size="13" fill="#1c2a4a">mount, unmount, root, sync</text>
+    <text x="180" y="174" text-anchor="middle" font-size="13" fill="#1c2a4a">vget, loadvnode</text>
+    <text x="180" y="196" text-anchor="middle" font-size="13" fill="#1c2a4a">fsync: nullop (line 52)</text>
+    <text x="180" y="240" text-anchor="middle" font-size="12" fill="#3f5a8a">apfs_vfsops.c lines 29 to 54</text>
+  </g>
+
+  <g class="uml">
+    <rect x="360" y="70" width="280" height="190" rx="6" fill="#e6f1fb" stroke="#a9c9ea" stroke-width="2"/>
+    <text x="500" y="100" text-anchor="middle" font-size="17" font-weight="bold" fill="#22386e">Vnode operation vector</text>
+    <text x="500" y="128" text-anchor="middle" font-size="13" fill="#1c2a4a">apfs_vnodeop_entries</text>
+    <text x="500" y="152" text-anchor="middle" font-size="13" fill="#1c2a4a">specop and fifoop vectors</text>
+    <text x="500" y="174" text-anchor="middle" font-size="13" fill="#1c2a4a">VOP descriptor to handler</text>
+    <text x="500" y="196" text-anchor="middle" font-size="13" fill="#1c2a4a">genfs and spec defaults</text>
+    <text x="500" y="240" text-anchor="middle" font-size="12" fill="#3f5a8a">apfs_vnops.c lines 24 to 126</text>
+  </g>
+
+  <g class="uml">
+    <rect x="680" y="70" width="280" height="190" rx="6" fill="#e6f1fb" stroke="#a9c9ea" stroke-width="2"/>
+    <text x="820" y="100" text-anchor="middle" font-size="17" font-weight="bold" fill="#22386e">Vnode handlers</text>
+    <text x="820" y="128" text-anchor="middle" font-size="13" fill="#1c2a4a">lookup, create, remove</text>
+    <text x="820" y="152" text-anchor="middle" font-size="13" fill="#1c2a4a">mkdir, rmdir, readdir</text>
+    <text x="820" y="174" text-anchor="middle" font-size="13" fill="#1c2a4a">getattr, setattr, access</text>
+    <text x="820" y="196" text-anchor="middle" font-size="13" fill="#1c2a4a">strategy, bmap, reclaim</text>
+    <text x="820" y="240" text-anchor="middle" font-size="12" fill="#3f5a8a">apfs_vnops.c lines 209 to 1169</text>
+  </g>
+
+  <path d="M320,165 L358,165" fill="none" stroke="#2f58a8" stroke-width="2" marker-end="url(#arr)"/>
+  <text x="339" y="155" text-anchor="middle" font-size="12" fill="#2f58a8">mount</text>
+  <path d="M640,165 L678,165" fill="none" stroke="#2f58a8" stroke-width="2" marker-end="url(#arr)"/>
+  <text x="659" y="155" text-anchor="middle" font-size="12" fill="#2f58a8">dispatch</text>
+
+  <rect x="40" y="300" width="920" height="220" rx="6" fill="#ffffff" stroke="#4a6fb0" stroke-width="1.5"/>
+  <text x="60" y="330" font-size="15" font-weight="bold" fill="#22386e">Where each handler sends its work</text>
+  <text x="60" y="360" font-size="13" fill="#1c2a4a">lookup: apfs_btree_search on the drec key, then vcache_get for file_id (apfs_vnops.c lines 269 to 292)</text>
+  <text x="60" y="384" font-size="13" fill="#1c2a4a">create and mkdir: apfs_create_file and apfs_create_dir (apfs_vnops.c lines 301 to 345 and 785 to 818)</text>
+  <text x="60" y="408" font-size="13" fill="#1c2a4a">remove and rmdir: apfs_remove_file and apfs_remove_dir (apfs_vnops.c lines 761 to 782 and 821 to 842)</text>
+  <text x="60" y="432" font-size="13" fill="#1c2a4a">fsync: apfs_vfsops_sync, which syncs the whole volume (apfs_vnops.c line 757)</text>
+  <text x="60" y="456" font-size="13" fill="#1c2a4a">strategy: VOP_BMAP, then VOP_STRATEGY on am_devvp (apfs_vnops.c lines 1104 and 1117)</text>
+  <text x="60" y="480" font-size="13" fill="#1c2a4a">mknod, link, fallocate, ioctl: EOPNOTSUPP or genfs default (apfs_vnops.c lines 350, 38, 39, 41, 49)</text>
+  <text x="60" y="508" font-size="12" fill="#3f5a8a">Read and write, rename, symlink, and readlink were not traced in this pass; they are not shown here.</text>
+</svg>

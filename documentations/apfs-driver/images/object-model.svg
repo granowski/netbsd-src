@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000" width="1000" height="1000" font-family="Helvetica, Arial, sans-serif">
+  <rect x="0" y="0" width="1000" height="1000" fill="#ffffff"/>
+  <text x="500" y="50" font-size="30" font-weight="bold" text-anchor="middle" fill="#22386e">Object storage classes (NetBSD APFS driver)</text>
+
+  <rect x="80" y="90" width="840" height="130" rx="10" fill="#e6f1fb" stroke="#a9c9ea" stroke-width="3"/>
+  <text x="100" y="128" font-size="22" font-weight="bold" fill="#22386e">Common header: obj_phys_t (apfs.h:54)</text>
+  <text x="100" y="164" font-size="20" fill="#1c2a4a">o_cksum (Fletcher 64) | o_oid | o_xid | o_type | o_subtype</text>
+  <text x="100" y="196" font-size="20" fill="#1c2a4a">o_type: low 16 bits = type, top 2 bits = storage class</text>
+
+  <rect x="60" y="260" width="260" height="320" rx="10" fill="#ffffff" stroke="#3f5fb0" stroke-width="3"/>
+  <text x="190" y="300" font-size="22" font-weight="bold" text-anchor="middle" fill="#22386e">Physical</text>
+  <text x="190" y="332" font-size="18" text-anchor="middle" fill="#1c2a4a">OBJ_PHYSICAL</text>
+  <text x="190" y="372" font-size="18" text-anchor="middle" fill="#1c2a4a">Identified by</text>
+  <text x="190" y="398" font-size="18" text-anchor="middle" fill="#1c2a4a">block address</text>
+  <text x="190" y="438" font-size="18" text-anchor="middle" fill="#1c2a4a">Read with apfs_bread</text>
+  <text x="190" y="464" font-size="18" text-anchor="middle" fill="#1c2a4a">(apfs_subr.c:92)</text>
+
+  <rect x="370" y="260" width="260" height="320" rx="10" fill="#ffffff" stroke="#3f5fb0" stroke-width="3"/>
+  <text x="500" y="300" font-size="22" font-weight="bold" text-anchor="middle" fill="#22386e">Ephemeral</text>
+  <text x="500" y="332" font-size="18" text-anchor="middle" fill="#1c2a4a">OBJ_EPHEMERAL</text>
+  <text x="500" y="372" font-size="18" text-anchor="middle" fill="#1c2a4a">Held in memory,</text>
+  <text x="500" y="398" font-size="18" text-anchor="middle" fill="#1c2a4a">saved in checkpoint</text>
+  <text x="500" y="438" font-size="18" text-anchor="middle" fill="#1c2a4a">Written as</text>
+  <text x="500" y="464" font-size="18" text-anchor="middle" fill="#1c2a4a">checkpoint map entries</text>
+
+  <rect x="680" y="260" width="260" height="320" rx="10" fill="#ffffff" stroke="#3f5fb0" stroke-width="3"/>
+  <text x="810" y="300" font-size="22" font-weight="bold" text-anchor="middle" fill="#22386e">Virtual</text>
+  <text x="810" y="332" font-size="18" text-anchor="middle" fill="#1c2a4a">neither storage bit</text>
+  <text x="810" y="372" font-size="18" text-anchor="middle" fill="#1c2a4a">Resolved by OID + XID</text>
+  <text x="810" y="398" font-size="18" text-anchor="middle" fill="#1c2a4a">in object map B-tree</text>
+  <text x="810" y="438" font-size="18" text-anchor="middle" fill="#1c2a4a">apfs_omap_lookup</text>
+  <text x="810" y="464" font-size="18" text-anchor="middle" fill="#1c2a4a">(apfs_subr.c:1784)</text>
+
+  <rect x="200" y="640" width="600" height="110" rx="10" fill="#22386e"/>
+  <text x="500" y="682" font-size="20" font-weight="bold" text-anchor="middle" fill="#ffffff">Copy-on-write on every write</text>
+  <text x="500" y="716" font-size="18" text-anchor="middle" fill="#e6f1fb">Modified objects go to a new block (apfs_omap_update, apfs_tx_commit)</text>
+
+  <text x="500" y="820" font-size="18" text-anchor="middle" fill="#1c2a4a">Virtual lookup: omap key (OID, XID) to physical block address</text>
+  <text x="500" y="856" font-size="18" text-anchor="middle" fill="#1c2a4a">Checksum helper: apfs_checksum_valid (apfs_subr.c:221)</text>
+  <text x="500" y="940" font-size="16" text-anchor="middle" fill="#1c2a4a">Source: sys/fs/apfs/apfs.h, apfs_subr.c</text>
+</svg>

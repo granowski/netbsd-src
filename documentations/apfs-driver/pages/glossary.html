@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>APFS Driver: Glossary</title>
+  <link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<header>
+  <h1>Glossary</h1>
+  <p>Terms used across the NetBSD APFS driver pages. Each entry names the page that explains the term in the driver's context.</p>
+  <nav>
+    <a href="../index.html">Back to APFS driver index</a>
+  </nav>
+</header>
+
+<main>
+
+<section id="objects">
+  <h2>Objects and object identifiers</h2>
+  <dl>
+    <dt>Object</dt>
+    <dd>A block-sized unit of on-disk metadata with a common header that carries a checksum, an object identifier, a transaction identifier, a type, and a subtype. See <a href="object-model.html">Object model</a> and <a href="checksums-and-object-types.html">Checksums and object types</a>.</dd>
+
+    <dt>OID (object identifier)</dt>
+    <dd>A number that names an object. Its meaning depends on the storage class of the object. See <a href="object-model.html">Object model</a>.</dd>
+
+    <dt>XID (transaction identifier)</dt>
+    <dd>A number that orders transactions. The superblock with the largest XID that passes its checks is the one mounted. See <a href="checkpoints.html">Checkpoints</a> and <a href="transactions-and-reservations.html">Transactions and reservations</a>.</dd>
+
+    <dt>Ephemeral object</dt>
+    <dd>An object that is written as part of a checkpoint and is found through the checkpoint map, not through a fixed block address. See <a href="checkpoints.html">Checkpoints</a> and <a href="btrees.html">B-trees</a>.</dd>
+
+    <dt>Physical object</dt>
+    <dd>An object that is found at a fixed physical block address. See <a href="object-model.html">Object model</a>.</dd>
+
+    <dt>Virtual object</dt>
+    <dd>An object that is found by looking up its OID in an object map. See <a href="object-maps.html">Object maps</a>.</dd>
+  </dl>
+</section>
+
+<section id="containers-and-volumes">
+  <h2>Containers and volumes</h2>
+  <dl>
+    <dt>Container</dt>
+    <dd>The whole APFS partition. It holds one container superblock, the Space Manager, the free queue, and the volumes. See <a href="container-superblock.html">Container superblock</a>.</dd>
+
+    <dt>Container superblock</dt>
+    <dd>The <code>nx_superblock_t</code> at the start of the container. It records the OIDs of the Space Manager, the container object map, the reaper, and the volume superblocks. See <a href="container-superblock.html">Container superblock</a>.</dd>
+
+    <dt>Volume superblock</dt>
+    <dd>The per-volume superblock that records the volume's object map, root tree, and extent-reference tree. See <a href="volume-superblock.html">Volume superblock</a>.</dd>
+
+    <dt>Filesystem tree</dt>
+    <dd>The B-tree of a volume that holds inodes, directory records, and extents. See <a href="filesystem-tree.html">Filesystem tree</a> and <a href="inodes-and-directories.html">Inodes and directories</a>.</dd>
+
+    <dt>Snapshot</dt>
+    <dd>A read-only view of a volume at an earlier transaction. See <a href="snapshots-clones-encryption-status.html">Snapshots, clones, and encryption status</a>.</dd>
+
+    <dt>Clone</dt>
+    <dd>A file that shares its data blocks with another file until one of them is written. See <a href="snapshots-clones-encryption-status.html">Snapshots, clones, and encryption status</a>.</dd>
+  </dl>
+</section>
+
+<section id="trees-and-maps">
+  <h2>B-trees and object maps</h2>
+  <dl>
+    <dt>B-tree</dt>
+    <dd>The on-disk tree format used for the filesystem tree, the object map, and the free queue. Nodes hold a table of contents and a key-value area. See <a href="btrees.html">B-trees</a>.</dd>
+
+    <dt>Object map (omap)</dt>
+    <dd>A B-tree that maps a virtual OID and a transaction identifier to a physical block address. See <a href="object-maps.html">Object maps</a>.</dd>
+
+    <dt>Checkpoint map</dt>
+    <dd>A block in the checkpoint descriptor area that lists the ephemeral objects of one checkpoint. See <a href="checkpoints.html">Checkpoints</a>.</dd>
+
+    <dt>Copy-on-write (COW)</dt>
+    <dd>The rule that a write never overwrites a block that holds old data in place. The new data goes to a new block, and the old block is freed later. See <a href="file-extents-and-data.html">File extents and data</a> and <a href="btrees.html">B-trees</a>.</dd>
+
+    <dt>Extent</dt>
+    <dd>A run of contiguous physical blocks that holds file data. See <a href="file-extents-and-data.html">File extents and data</a>.</dd>
+  </dl>
+</section>
+
+<section id="space-and-commits">
+  <h2>Space, transactions, and commits</h2>
+  <dl>
+    <dt>Space Manager</dt>
+    <dd>The object that tracks which blocks in the container are free, using chunk-info blocks and allocation bitmaps. See <a href="space-manager.html">Space manager</a>.</dd>
+
+    <dt>Transaction</dt>
+    <dd>A unit of change to the container that is either committed as a whole or not at all. See <a href="transactions-and-reservations.html">Transactions and reservations</a>.</dd>
+
+    <dt>Reservation</dt>
+    <dd>Blocks set aside for a transaction before it allocates them, so that a commit does not fail partway for lack of space. See <a href="transactions-and-reservations.html">Transactions and reservations</a>.</dd>
+
+    <dt>Checkpoint</dt>
+    <dd>A consistent state of the container, made of a container superblock, its checkpoint mapping blocks, and the ephemeral objects they list. See <a href="checkpoints.html">Checkpoints</a>.</dd>
+
+    <dt>Commit path</dt>
+    <dd>The sequence of steps in the driver that writes a transaction's blocks and makes it the new checkpoint. See <a href="commit-path.html">Commit path</a>.</dd>
+
+    <dt>Free queue</dt>
+    <dd>A B-tree that records blocks freed by a transaction, keyed by the transaction identifier at which they were freed. See <a href="free-queue-and-reaper.html">Free queue and reaper</a>.</dd>
+
+    <dt>Reaper</dt>
+    <dd>The routine that walks the free queue at a later commit and returns the blocks to the Space Manager. In the driver it runs in batches. See <a href="free-queue-and-reaper.html">Free queue and reaper</a>.</dd>
+  </dl>
+</section>
+
+<section id="modes">
+  <h2>Mount modes</h2>
+  <dl>
+    <dt>Read-only mount</dt>
+    <dd>A mount in which all mutating vnode operations are refused. See <a href="read-only-vs-read-write.html">Read-only vs read-write</a> and <a href="vfs-vnode-ops.html">VFS vnode operations</a>.</dd>
+
+    <dt>Read-write mount</dt>
+    <dd>A mount in which writes go through the commit path. See <a href="read-only-vs-read-write.html">Read-only vs read-write</a> and <a href="mount-and-unmount.html">Mount and unmount</a>.</dd>
+  </dl>
+</section>
+
+<section id="related">
+  <h2>Related pages</h2>
+  <ul>
+    <li><a href="object-model.html">Object model</a></li>
+    <li><a href="checksums-and-object-types.html">Checksums and object types</a></li>
+    <li><a href="vfs-vnode-ops.html">VFS vnode operations</a></li>
+    <li><a href="testing.html">Testing</a></li>
+  </ul>
+</section>
+
+</main>
+
+<footer>
+  <p><a href="../index.html">APFS driver index</a></p>
+</footer>
+</body>
+</html>
