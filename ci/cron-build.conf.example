@@ -1,0 +1,15 @@
+# Build matrix for ci/cron-build.zsh.
+# Copy to ci/cron-build.conf and adjust. The file is sourced by the script.
+#
+# Each entry is name|build.sh options|build.sh targets.
+# Every entry gets its own objdir under $CI_ROOT/obj/<name>, because objdirs
+# cannot be shared between MACHINE/MACHINE_ARCH combinations.
+#
+# -T (tooldir) is host-specific and is left out, so the script builds the
+# tools into each objdir. -U and -u and -j are added by the script.
+
+BUILD_CONFIGS=(
+	"pi-evbarm-aarch64|-a aarch64 -m evbarm -x -X /home/granowski/xsrc/|release kernel=GENERIC_BLUEBERRY"
+	"mac-evbarm-aarch64|-a aarch64 -m evbarm|build kernel=GENERIC64"
+	"amd64|-a x86_64 -m amd64|release kernel=GENERIC_BLUEBERRY"
+)
