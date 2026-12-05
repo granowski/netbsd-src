@@ -20,6 +20,8 @@ notes, not an APFS format specification.
 - [Implementation objects](web/objects.html): browser guide to kernel
   structures and on-disk metadata, with object-organization and write
   swimlane diagrams.
+- [mkfs.apfs beginner's guide](mkfs-apfs/index.html): how to run `mkfs.apfs`,
+  its options and examples, error messages, and the layout it writes.
 
 `APFS_DEBUG` defaults to enabled in `sys/fs/apfs/apfs.h` while this
 implementation is under active development. APFS trace messages use the
