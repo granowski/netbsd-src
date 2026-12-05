@@ -77,6 +77,7 @@ pci*		at mainbus? bus ?
 pci*		at ppb? bus ?
 ppb*		at pci? dev ? function ?	# PCI-PCI bridges
 pcib*		at pci? dev ? function ?	# PCI-ISA bridges
+isa*		at pcib?			# ISA bus (RTC, i8254 clock, ISA interrupts)
 
 # SD/MMC
 sdhc*		at pci? dev ? function ?	# SD Host Controller
