@@ -87,7 +87,6 @@ ld*		at sdmmc?
 ahcisata*	at pci? dev ? function ?	# AHCI SATA controllers
 atabus*		at ata?
 wd*		at atabus? drive ? flags 0x0000
-sd*		at atapibus? drive ? flags 0x0000	# ATAPI disk drives
 
 # NVMe
 nvme*		at pci? dev ? function ?
