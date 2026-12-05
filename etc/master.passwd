@@ -24,5 +24,4 @@ _nsd:*:33:33::0:0:& pseudo-user:/var/chroot/nsd:/sbin/nologin
 _dhcpcd:*:35:35::0:0:& pseudo-user:/var/chroot/dhcpcd:/sbin/nologin
 uucp:*:66:1::0:0:UNIX-to-UNIX Copy:/nonexistent:/sbin/nologin
 nobody:*:32767:39::0:0:Unprivileged user:/nonexistent:/sbin/nologin
-blueberry:$6$xtQw2UlsocjHxhUI$gaLWy/RzbOA.p0mKxjetBKn4WVU1pfgywanQE9iNUEcqyMGkG8Hqoz415bsBNXgeu1Nh.d0hmK/u/OHTc..yD1
-:1000:100::-1::Blueberry User:/home/blueberry:/bin/sh
+blueberry:$6$xtQw2UlsocjHxhUI$gaLWy/RzbOA.p0mKxjetBKn4WVU1pfgywanQE9iNUEcqyMGkG8Hqoz415bsBNXgeu1Nh.d0hmK/u/OHTc..yD1:1000:100::-1::Blueberry User:/home/blueberry:/bin/sh
