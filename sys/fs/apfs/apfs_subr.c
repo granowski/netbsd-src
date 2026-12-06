@@ -4672,6 +4672,21 @@ apfs_tx_commit(apfs_tx_t *tx)
 		}
 	}
 
+	/*
+	 * Checkpoint map and space-manager blocks must be stable before the
+	 * superblock that references them is written. No new checkpoint exists
+	 * on disk yet, so aborting on failure is safe.
+	 */
+	APFS_TRACE("tx_commit xid=0x%llx pre-superblock cache flush begin\n",
+	    (unsigned long long)tx->tx_xid);
+	error = apfs_cache_flush(amp);
+	APFS_TRACE("tx_commit xid=0x%llx pre-superblock cache flush error=%d\n",
+	    (unsigned long long)tx->tx_xid, error);
+	if (error != 0) {
+		apfs_tx_abort(tx);
+		return error;
+	}
+
 	/* Phase 2b: Write updated Container Superblock to descriptor ring */
 	uint32_t sb_slot = (new_desc_index + num_map_blocks) % desc_blocks;
 	apfs_paddr_t sb_paddr = (apfs_paddr_t)(desc_base + sb_slot);

@@ -1506,7 +1506,9 @@ apfs_resv_free(struct apfsmount *amp, apfs_paddr_t paddr, uint64_t count)
 int
 apfs_alloc_block(struct apfsmount *amp, apfs_paddr_t *paddrp)
 {
-    return apfs_resv_alloc(amp, NULL, 1, paddrp);
+    if (paddrp != NULL)
+        *paddrp = 0;
+    return EINVAL;
 }
 
 int
@@ -4792,6 +4794,7 @@ test_sequential_batch_allocation(const char *image_path)
 {
     struct apfsmount amp;
     apfs_exclusion_table_t excl_table;
+    apfs_tx_t tx;
     int error;
 
     error = init_mount(image_path, &amp);
@@ -4800,11 +4803,14 @@ test_sequential_batch_allocation(const char *image_path)
     error = apfs_build_container_exclusions(&amp, &excl_table);
     assert(error == 0);
 
+    error = apfs_tx_begin(&amp, &tx);
+    assert(error == 0);
+
     /* 1. Allocate 50 single blocks sequentially */
     uint64_t addrs[50];
     for (int i = 0; i < 50; i++) {
         apfs_paddr_t paddr = 0;
-        error = apfs_resv_alloc(&amp, NULL, 1, &paddr);
+        error = apfs_tx_alloc_block(&tx, 1, &paddr);
         assert(error == 0);
         assert(paddr > 0);
         assert(apfs_spaceman_candidate_safe(&amp, &excl_table, (uint64_t)paddr));
@@ -4821,7 +4827,7 @@ test_sequential_batch_allocation(const char *image_path)
 
     /* 2. Allocate multi-block spans (e.g. 4, 8, 16) */
     apfs_paddr_t span4 = 0, span8 = 0, span16 = 0;
-    error = apfs_resv_alloc(&amp, NULL, 4, &span4);
+    error = apfs_tx_alloc_block(&tx, 4, &span4);
     assert(error == 0);
     for (uint64_t b = 0; b < 4; b++) {
         assert(apfs_spaceman_candidate_safe(&amp, &excl_table, (uint64_t)span4 + b));
@@ -4830,7 +4836,7 @@ test_sequential_batch_allocation(const char *image_path)
         }
     }
 
-    error = apfs_resv_alloc(&amp, NULL, 8, &span8);
+    error = apfs_tx_alloc_block(&tx, 8, &span8);
     assert(error == 0);
     for (uint64_t b = 0; b < 8; b++) {
         assert(apfs_spaceman_candidate_safe(&amp, &excl_table, (uint64_t)span8 + b));
@@ -4840,9 +4846,12 @@ test_sequential_batch_allocation(const char *image_path)
         assert((uint64_t)span8 + b < (uint64_t)span4 || (uint64_t)span8 + b >= (uint64_t)span4 + 4);
     }
 
-    error = apfs_resv_alloc(&amp, NULL, 16, &span16);
+    error = apfs_tx_alloc_block(&tx, 16, &span16);
     assert(error == 0);
     assert(amp.am_resv_pool.rp_total_reserved == 50 + 4 + 8 + 16);
+
+    apfs_tx_abort(&tx);
+    assert(amp.am_resv_pool.rp_total_reserved == 0);
 
     cleanup_mount(&amp);
 }
@@ -4955,10 +4964,15 @@ test_transaction_rollback_and_abort(const char *image_path)
     amp.am_resv_pool.rp_last_chunk = 0;
     amp.am_resv_pool.rp_last_bit = 0;
 
+    apfs_tx_t new_tx;
     apfs_paddr_t new_paddr = 0;
-    error = apfs_resv_alloc(&amp, NULL, 1, &new_paddr);
+    error = apfs_tx_begin(&amp, &new_tx);
+    assert(error == 0);
+    error = apfs_tx_alloc_block(&new_tx, 1, &new_paddr);
     assert(error == 0);
     assert(new_paddr == first_paddr);
+    apfs_tx_abort(&new_tx);
+    assert(amp.am_resv_pool.rp_total_reserved == 0);
 
     cleanup_mount(&amp);
 }
@@ -5001,10 +5015,15 @@ test_enospc_exhaustion(const char *image_path)
     assert(amp.am_resv_pool.rp_total_reserved == 0);
 
     /* Subsequent allocation succeeds */
+    apfs_tx_t post_tx;
     apfs_paddr_t post_paddr = 0;
-    error = apfs_resv_alloc(&amp, NULL, 1, &post_paddr);
+    error = apfs_tx_begin(&amp, &post_tx);
+    assert(error == 0);
+    error = apfs_tx_alloc_block(&post_tx, 1, &post_paddr);
     assert(error == 0);
     assert(post_paddr > 0);
+    apfs_tx_abort(&post_tx);
+    assert(amp.am_resv_pool.rp_total_reserved == 0);
 
     cleanup_mount(&amp);
 }
@@ -5013,28 +5032,37 @@ static void
 test_resv_free_and_alloc_block(const char *image_path)
 {
     struct apfsmount amp;
+    apfs_tx_t tx;
     apfs_paddr_t paddr1 = 0, paddr2 = 0;
     int error;
 
     error = init_mount(image_path, &amp);
     assert(error == 0);
 
+    /* Non-transactional allocation is rejected so no reservation can leak */
     error = apfs_alloc_block(&amp, &paddr1);
+    assert(error == EINVAL);
+    assert(paddr1 == 0);
+    assert(amp.am_resv_pool.rp_total_reserved == 0);
+
+    error = apfs_tx_begin(&amp, &tx);
     assert(error == 0);
-    error = apfs_alloc_block(&amp, &paddr2);
+    error = apfs_tx_alloc_block(&tx, 1, &paddr1);
+    assert(error == 0);
+    error = apfs_tx_alloc_block(&tx, 1, &paddr2);
     assert(error == 0);
     assert(paddr1 != paddr2);
+    assert(tx.tx_resv.rt_count == 2);
     assert(amp.am_resv_pool.rp_total_reserved == 2);
-
-    error = apfs_free_block(&amp, paddr1);
-    assert(error == 0);
-    assert(!apfs_resv_is_reserved(&amp, (uint64_t)paddr1, 1));
+    assert(apfs_resv_is_reserved(&amp, (uint64_t)paddr1, 1));
     assert(apfs_resv_is_reserved(&amp, (uint64_t)paddr2, 1));
-    assert(amp.am_resv_pool.rp_total_reserved == 1);
 
-    error = apfs_free_block(&amp, paddr2);
-    assert(error == 0);
+    apfs_tx_abort(&tx);
+    assert(tx.tx_state == APFS_TX_STATE_ABORTED);
+    assert(tx.tx_resv.rt_count == 0);
     assert(amp.am_resv_pool.rp_total_reserved == 0);
+    assert(!apfs_resv_is_reserved(&amp, (uint64_t)paddr1, 1));
+    assert(!apfs_resv_is_reserved(&amp, (uint64_t)paddr2, 1));
 
     cleanup_mount(&amp);
 }
@@ -6464,9 +6492,16 @@ test_file_overwrite_and_truncation(const char *image_path)
     assert(error == 0);
 
     apfs_paddr_t initial_paddrs[4];
+    apfs_tx_t alloc_tx;
+    error = apfs_tx_begin(&amp, &alloc_tx);
+    assert(error == 0);
     for (int b = 0; b < 4; b++) {
-        error = apfs_alloc_block(&amp, &initial_paddrs[b]);
+        error = apfs_tx_alloc_block(&alloc_tx, 1, &initial_paddrs[b]);
         assert(error == 0);
+    }
+    error = apfs_tx_commit(&alloc_tx);
+    assert(error == 0);
+    for (int b = 0; b < 4; b++) {
         error = apfs_write_file_extent(&amp, f_oid, b * amp.am_block_size, amp.am_block_size, initial_paddrs[b]);
         assert(error == 0);
     }
@@ -7013,7 +7048,11 @@ test_free_queue_root_oid_is_mapped_and_written(const char *image_path)
     assert(error == 0);
     xid_t initial_xid = amp.am_checkpoint_xid;
 
-    error = apfs_alloc_block(&amp, &freed_paddr);
+    error = apfs_tx_begin(&amp, &tx);
+    assert(error == 0);
+    error = apfs_tx_alloc_block(&tx, 1, &freed_paddr);
+    assert(error == 0);
+    error = apfs_tx_commit(&tx);
     assert(error == 0);
 
     /* Free one block and allocate one scratch block in the same transaction */
@@ -7036,7 +7075,7 @@ test_free_queue_root_oid_is_mapped_and_written(const char *image_path)
 
     error = apfs_select_checkpoint(&remount_amp);
     assert(error == 0);
-    assert(remount_amp.am_checkpoint_xid == initial_xid + 1);
+    assert(remount_amp.am_checkpoint_xid == initial_xid + 2);
 
     error = apfs_checkpoint_lookup(&remount_amp,
         le64toh(remount_amp.am_nx.nx_spaceman_oid), 0, &sm_paddr);
