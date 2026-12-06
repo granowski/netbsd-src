@@ -756,7 +756,7 @@ int
 main(int argc, char *argv[])
 {
 	struct stat st;
-	uint64_t media_size, block_count;
+	uint64_t media_size, block_count, tail_bytes;
 	const char *volname = "Untitled";
 	int ch, fd, rv;
 
@@ -781,20 +781,19 @@ main(int argc, char *argv[])
 		err(EXIT_FAILURE, "cannot stat %s", argv[0]);
 	if (get_media_size(fd, &st, &media_size) == -1)
 		err(EXIT_FAILURE, "cannot determine media size of %s", argv[0]);
-	if (media_size % APFS_BLOCK_SIZE != 0) {
-		warnx("target size must be a multiple of %u bytes",
-		    APFS_BLOCK_SIZE);
-		(void)close(fd);
-		return EXIT_FAILURE;
-	}
 	block_count = media_size / APFS_BLOCK_SIZE;
+	tail_bytes = media_size % APFS_BLOCK_SIZE;
 	rv = format_apfs(fd, block_count, volname);
 	if (close(fd) == -1 && rv == 0)
 		err(EXIT_FAILURE, "cannot close %s", argv[0]);
-	if (rv == 0)
+	if (rv == 0) {
 		printf("Created APFS container with volume \"%s\" on %s "
 		    "(%llu blocks, %u-byte blocks)\n", volname, argv[0],
 		    (unsigned long long)block_count, APFS_BLOCK_SIZE);
+		if (tail_bytes != 0)
+			printf("ignoring %llu trailing bytes not used by the "
+			    "container\n", (unsigned long long)tail_bytes);
+	}
 	return rv == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 

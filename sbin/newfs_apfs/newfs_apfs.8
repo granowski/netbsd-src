@@ -29,10 +29,18 @@ If not specified, "Untitled" is used.
 .El
 .Pp
 This implementation creates a 4 KiB-block, single-volume APFS container.
-The volume is unencrypted and unsealed. The target size must be a multiple of
-4096 bytes and at least 1 MiB. Multi-volume, encrypted, sealed, and other
-block-size configurations are not supported. The maximum size is limited by
-the Space Manager CIB address table.
+The volume is unencrypted and unsealed. The target size must be at least 1 MiB.
+Any remainder smaller than 4 KiB at the end of the target is ignored, and the
+container uses the largest whole number of 4 KiB blocks that fits.
+Multi-volume, encrypted, sealed, and other block-size configurations are not
+supported. The maximum size is limited by the Space Manager CIB address table.
+.Pp
+Format a partition, such as the raw partition node
+.Pa /dev/rsd1a ,
+rather than the whole disk.
+Formatting the whole disk overwrites block 0, which holds the disklabel or MBR,
+and destroys the partition table.
+Whole-disk use is an advanced case and should only be attempted deliberately.
 .Pp
 Only run
 .Nm
