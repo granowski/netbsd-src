@@ -555,11 +555,20 @@ apfs_unmount(struct mount *mp, int mntflags)
 	if (mntflags & MNT_FORCE)
 		flags |= FORCECLOSE;
 
-	if ((mp->mnt_flag & MNT_RDONLY) == 0)
-		apfs_vfsops_sync(mp, MNT_WAIT, l->l_cred);
+	if ((mp->mnt_flag & MNT_RDONLY) == 0) {
+		error = apfs_vfsops_sync(mp, MNT_WAIT, l->l_cred);
+		if (error != 0)
+			printf("apfs_unmount: sync failed error=%d, pending data may not be committed\n",
+			    error);
+	}
 
-	apfs_cache_flush(amp);
+	error = apfs_cache_flush(amp);
+	if (error != 0)
+		printf("apfs_unmount: cache flush failed error=%d, data may not be on stable storage\n",
+		    error);
 
+	APFS_TRACE("unmount flags=0x%x forced=%d: flushing vnodes\n",
+	    mntflags, (mntflags & MNT_FORCE) != 0);
 	error = vflush(mp, NULLVP, flags);
 	if (error)
 		return error;
