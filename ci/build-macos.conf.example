@@ -1,0 +1,17 @@
+# Build matrix for ci/build-macos.zsh.
+# Copy to ci/build-macos.conf and adjust. The file is sourced by the script.
+#
+# Each entry is name|build.sh options|build.sh targets. Options and targets are
+# split on spaces, so paths must not contain spaces.
+#
+# The script passes -U -u -j $JOBS first, then -O $OBJ_ROOT/<name> unless the
+# entry gives -O, then the entry's own options and targets. Entry options come
+# last, so a -j or -u written here overrides the default.
+#
+# The -T tooldir name contains the macOS version (Darwin-25.6.0-arm64). Update
+# it after an OS upgrade, or drop -T to let build.sh build a new tooldir.
+
+BUILD_CONFIGS=(
+	"amd64-blueberry|-a x86_64 -m amd64 -O /Volumes/Untitled/blueberry-0_1-amd64-objroot2 -R /Volumes/Untitled/blueberry-0_1-amd64-objroot2/releasedir -T /Volumes/Untitled/blueberry-0_1-amd64-objroot/tooldir.Darwin-25.6.0-arm64 -j 8|kernel=GENERIC_BLUEBERRY release releasekernel=GENERIC_BLUEBERRY live-image"
+	"evbarm-aarch64|-a aarch64 -m evbarm -O /Users/granowski/netbbuild1 -T /Users/granowski/netbbuild1/tooldir.Darwin-25.6.0-arm64 -j 4|build kernel=GENERIC64"
+)
