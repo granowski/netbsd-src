@@ -144,7 +144,7 @@
 
   <h3>Callers</h3>
   <ul>
-    <li><code>apfs_alloc_block</code> (<code>apfs_subr.c</code> line 3776) calls <code>apfs_resv_alloc</code> with <code>tx == NULL</code> and <code>count == 1</code>.</li>
+    <li><code>apfs_alloc_block</code> (<code>apfs_subr.c</code> lines 3774 to 3786) no longer calls <code>apfs_resv_alloc</code>. It sets <code>*paddrp</code> to 0 and returns <code>EINVAL</code>, so it does not reserve blocks.</li>
     <li>The transaction allocation path at <code>apfs_subr.c</code> line 3872 calls <code>apfs_resv_alloc(tx->tx_amp, &tx->tx_resv, count, paddrp)</code>.</li>
   </ul>
 
@@ -201,7 +201,7 @@
 <section id="open-questions">
   <h2>Open questions</h2>
   <ul>
-    <li>The caller at <code>apfs_subr.c</code> line 3776 (<code>apfs_alloc_block</code>) was not re-read in this pass. The call at line 3872 is in <code>apfs_tx_alloc_block</code>, which was read.</li>
+    <li>The call at line 3872 is in <code>apfs_tx_alloc_block</code>, which is the only allocation path left in the driver. <code>apfs_alloc_block</code> was disabled in commit <code>c64c6f668dad</code>.</li>
     <li>The spec pages 159 to 163 were read and match the struct layouts. They do not state the bitmap polarity. The driver's allocator hard-codes clear bit means free (<code>apfs_subr.c</code> line 983), and the validator computes polarity from the counts (lines 1531 to 1554). The polarity is therefore unverified against the spec.</li>
     <li>The comment at line 1502 (bits numbered from the least significant bit) was not re-read in this pass.</li>
     <li>The offsets in the tables are computed from the packed C declarations. They were not checked against <code>offsetof</code> or a real container.</li>
