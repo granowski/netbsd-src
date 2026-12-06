@@ -550,16 +550,36 @@ apfs_unmount(struct mount *mp, int mntflags)
 {
 	struct apfsmount *amp = mp->mnt_data;
 	struct lwp *l = curlwp;
-	int error, flags = 0;
+	int error, sync_error = 0, flush_error, flags = 0;
 
 	if (mntflags & MNT_FORCE)
 		flags |= FORCECLOSE;
 
-	if ((mp->mnt_flag & MNT_RDONLY) == 0)
-		apfs_vfsops_sync(mp, MNT_WAIT, l->l_cred);
+	if ((mp->mnt_flag & MNT_RDONLY) == 0) {
+		sync_error = apfs_vfsops_sync(mp, MNT_WAIT, l->l_cred);
+		if (sync_error != 0)
+			printf("apfs_unmount: sync failed error=%d, pending data may not be committed\n",
+			    sync_error);
+	}
 
-	apfs_cache_flush(amp);
+	flush_error = apfs_cache_flush(amp);
+	if (flush_error != 0)
+		printf("apfs_unmount: cache flush failed error=%d, data may not be on stable storage\n",
+		    flush_error);
 
+	/*
+	 * Closing the device relies on pending data being durable. A non-forced
+	 * unmount keeps the volume mounted so the failure can be handled; a
+	 * forced unmount proceeds after the failure has been logged above.
+	 */
+	error = sync_error != 0 ? sync_error : flush_error;
+	if (error != 0 && (mntflags & MNT_FORCE) == 0) {
+		APFS_TRACE("unmount refused: sync or flush failed error=%d\n", error);
+		return error;
+	}
+
+	APFS_TRACE("unmount flags=0x%x forced=%d: flushing vnodes\n",
+	    mntflags, (mntflags & MNT_FORCE) != 0);
 	error = vflush(mp, NULLVP, flags);
 	if (error)
 		return error;

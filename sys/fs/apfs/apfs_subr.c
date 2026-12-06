@@ -3771,11 +3771,18 @@ out:
 	return error;
 }
 
-/* Space Manager: Allocate a new block */
+/*
+ * Space Manager: non-transactional allocation is not supported. A
+ * reservation made without a transaction handle is never released by
+ * apfs_tx_commit or apfs_resv_abort, so it would leak in rp_entries and
+ * its block would never reach the on-disk bitmap. Use apfs_tx_alloc_block.
+ */
 int
 apfs_alloc_block(struct apfsmount *amp, apfs_paddr_t *paddrp)
 {
-	return apfs_resv_alloc(amp, NULL, 1, paddrp);
+	if (paddrp != NULL)
+		*paddrp = 0;
+	return EINVAL;
 }
 
 int
@@ -4538,7 +4545,8 @@ apfs_tx_commit(apfs_tx_t *tx)
 	uint32_t desc_blocks, old_desc_index, old_desc_len;
 	uint32_t new_desc_index, new_desc_len, num_map_blocks;
 	uint32_t capacity, map_count;
-	int error;
+	nx_superblock_t committed_nx;
+	int error, flush_error;
 
 	if (tx == NULL || tx->tx_amp == NULL || tx->tx_state != APFS_TX_STATE_ACTIVE)
 		return EINVAL;
@@ -4664,6 +4672,21 @@ apfs_tx_commit(apfs_tx_t *tx)
 		}
 	}
 
+	/*
+	 * Checkpoint map and space-manager blocks must be stable before the
+	 * superblock that references them is written. No new checkpoint exists
+	 * on disk yet, so aborting on failure is safe.
+	 */
+	APFS_TRACE("tx_commit xid=0x%llx pre-superblock cache flush begin\n",
+	    (unsigned long long)tx->tx_xid);
+	error = apfs_cache_flush(amp);
+	APFS_TRACE("tx_commit xid=0x%llx pre-superblock cache flush error=%d\n",
+	    (unsigned long long)tx->tx_xid, error);
+	if (error != 0) {
+		apfs_tx_abort(tx);
+		return error;
+	}
+
 	/* Phase 2b: Write updated Container Superblock to descriptor ring */
 	uint32_t sb_slot = (new_desc_index + num_map_blocks) % desc_blocks;
 	apfs_paddr_t sb_paddr = (apfs_paddr_t)(desc_base + sb_slot);
@@ -4683,6 +4706,7 @@ apfs_tx_commit(apfs_tx_t *tx)
 	new_nx->nx_xp_desc_index = htole32(new_desc_index);
 	new_nx->nx_xp_desc_len = htole32(new_desc_len);
 	apfs_obj_set_cksum(amp, new_nx);
+	memcpy(&committed_nx, new_nx, sizeof(committed_nx));
 
 	APFS_TRACE("tx_commit xid=0x%llx container superblock write slot=%u begin\n",
 	    (unsigned long long)tx->tx_xid, sb_slot);
@@ -4696,17 +4720,23 @@ apfs_tx_commit(apfs_tx_t *tx)
 
 	APFS_TRACE("tx_commit xid=0x%llx cache flush begin\n",
 	    (unsigned long long)tx->tx_xid);
-	error = apfs_cache_flush(amp);
+	flush_error = apfs_cache_flush(amp);
 	APFS_TRACE("tx_commit xid=0x%llx cache flush error=%d\n",
-	    (unsigned long long)tx->tx_xid, error);
-	if (error != 0) {
-		apfs_tx_abort(tx);
-		return error;
+	    (unsigned long long)tx->tx_xid, flush_error);
+	if (flush_error != 0) {
+		printf("apfs_tx_commit: xid=0x%llx checkpoint written but cache flush failed error=%d\n",
+		    (unsigned long long)tx->tx_xid, flush_error);
 	}
+
+	/*
+	 * The checkpoint is already on disk at this point, so in-memory state
+	 * must follow it even if the flush failed; aborting here would roll
+	 * back state that a remount will see.
+	 */
 
 	/* Update in-memory mount state */
 	amp->am_checkpoint_xid = tx->tx_xid;
-	memcpy(&amp->am_nx, new_nx, sizeof(amp->am_nx));
+	memcpy(&amp->am_nx, &committed_nx, sizeof(amp->am_nx));
 	amp->am_fq_oldest_xid = tx->tx_free_count > 0 ? tx->tx_xid : 0;
 
 	/* Clean up transaction handle and release from global reservation pool */
@@ -4745,7 +4775,7 @@ apfs_tx_commit(apfs_tx_t *tx)
 	    (unsigned long long)tx->tx_xid);
 	mutex_exit(&amp->am_lock);
 
-	return 0;
+	return flush_error;
 }
 
 int

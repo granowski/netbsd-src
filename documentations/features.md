@@ -15,7 +15,7 @@ recovery, and interoperability with all APFS variants still need validation.
 | Object maps and B-trees | Includes object-map lookup, B-tree search and iteration, and copy-on-write B-tree record insert/remove paths. |
 | Space accounting | Parses and validates Space Manager structures and has block reservation/allocation and copy-on-write Space Manager update paths. Read-write mounting is refused when the Space Manager cannot be validated safely. |
 | Vnodes | Loads inode records into vnodes and exposes the volume root, basic attributes, and `statvfs` information. |
-| Mount lifecycle | Implements mount, root lookup, sync, and unmount. Mount updates, snapshots, file-handle conversion, and mount-as-root are not implemented. |
+| Mount lifecycle | Implements mount, root lookup, sync, and unmount. A non-forced unmount logs a failed sync or cache flush and returns the error, leaving the volume mounted. A forced unmount logs the failure and proceeds. Mount updates, snapshots, file-handle conversion, and mount-as-root are not implemented. |
 | Formatting | `newfs_apfs` creates a single unencrypted, unsealed volume in a 4 KiB-block container. Other block sizes, multi-volume containers, encryption, and sealing are unsupported. |
 
 Encrypted volumes are not supported. Sealed volumes have integrity metadata
@@ -52,6 +52,7 @@ related filesystem feature.
 - `bmap` resolves logical file blocks to device blocks and marks holes; the
   strategy handler forwards I/O to the underlying device vnode.
 - `fsync` and filesystem sync forward synchronization to the device.
+- Each transaction commit issues a cache flush after the checkpoint map blocks and before the container superblock, and a failed flush there aborts the transaction. A failed flush after the superblock is written is logged and returned, because the checkpoint is already on disk.
 
 These are implemented paths, not a guarantee of full POSIX semantics or
 validated behavior for every failure case. In particular, ordinary image
