@@ -5,7 +5,7 @@
 #	evbarm GENERIC_BLUEBERRY feature set.
 #	Scope: memory and process management, EXT2FS, MSDOSFS, FFS and APFS
 #	root filesystems, SATA (AHCI), NVMe, SD/MMC and USB mass storage.
-#	Networking: Intel and Realtek Ethernet, common Wi-Fi and USB adapters,
+#	Networking: Intel, Realtek, Broadcom, Atheros and JMicron Ethernet, common Wi-Fi and USB adapters,
 #	and USB Bluetooth.
 #	Based on the amd64 GENERIC and std.amd64; ACPI and PCI are kept because
 #	x86 hardware needs them. Xen, GPU drivers, audio, and other
@@ -136,9 +136,29 @@ ixg*		at pci? dev ? function ?	# Intel 8259x 10 gigabit Ethernet
 ixl*		at pci? dev ? function ?	# Intel Ethernet 700 Series
 re*		at pci? dev ? function ?	# Realtek 8139C+/8169/8169S/8110S
 bge*		at pci? dev ? function ?	# Broadcom 570x gigabit Ethernet
+igc*		at pci? dev ? function ?	# Intel I225/I226 2.5 gigabit Ethernet
+fxp*		at pci? dev ? function ?	# Intel EtherExpress PRO 10+/100B
+rge*		at pci? dev ? function ?	# Realtek 8125/8126/8127 2.5 gigabit Ethernet
+bnx*		at pci? dev ? function ?	# Broadcom NetXtremeII gigabit Ethernet
+mskc*		at pci? dev ? function ?	# Marvell Yukon 2 Gigabit Ethernet
+msk*		at mskc?			# Marvell Yukon 2 Gigabit Ethernet
+age*		at pci? dev ? function ?	# Attansic/Atheros L1 Gigabit Ethernet
+alc*		at pci? dev ? function ?	# Attansic/Atheros L1C/L2C Ethernet
+ale*		at pci? dev ? function ?	# Attansic/Atheros L1E Ethernet
+jme*		at pci? dev ? function ?	# JMicron JMC2[56]0 Ethernet
+aq*		at pci? dev ? function ?	# Aquantia AQC 10 gigabit Ethernet
 
 # MII PHYs (attach to the mii bus created by the MAC)
+atphy*		at mii? phy ?		# Attansic/Atheros PHYs
+brgphy*		at mii? phy ?		# Broadcom BCM5400-family PHYs
+igphy*		at mii? phy ?		# Intel IGP01E1000 PHYs
+ihphy*		at mii? phy ?		# Intel 82577 PHYs
+ikphy*		at mii? phy ?		# Intel 82563 PHYs
+iophy*		at mii? phy ?		# Intel 82553 PHYs
+inphy*		at mii? phy ?		# Intel 82555 PHYs
+jmphy*		at mii? phy ?		# JMicron JMP202/211 PHYs
 rgephy*		at mii? phy ?		# Realtek gigabit PHYs
+rlphy*		at mii? phy ?		# Realtek 8139/8201L PHYs
 ukphy*		at mii? phy ?		# generic unknown PHYs
 
 # USB Ethernet
@@ -154,16 +174,23 @@ iwn*		at pci? dev ? function ?	# Intel PRO/Wireless 4965AGN
 athn*		at pci? dev ? function ?	# Atheros AR9k (802.11a/g/n)
 bwfm*		at pci? dev ? function ?	# Broadcom FullMAC
 rtwn*		at pci? dev ? function ?	# Realtek 8188CE/8192CE 802.11b/g/n
+ipw*		at pci? dev ? function ?	# Intel PRO/Wireless 2100
+iwi*		at pci? dev ? function ?	# Intel PRO/Wireless 2200BG
+wpi*		at pci? dev ? function ?	# Intel PRO/Wireless 3945ABG
 athn*		at uhub? port ?		# Atheros AR9002U
 rum*		at uhub? port ?		# Ralink RT2501/RT2601 802.11b/g
 run*		at uhub? port ?		# Ralink RT2700/RT3000 family 802.11a/b/g/n
 urtwn*		at uhub? port ?		# Realtek RTL8188CU/RTL8192CU 802.11b/g/n
+ural*		at uhub? port ?		# Ralink RT2500USB 802.11b/g
+urtw*		at uhub? port ?		# Realtek RTL8187B 802.11b/g
+rsu*		at uhub? port ?		# Realtek RTL8192SU 802.11b/g/n
+zyd*		at uhub? port ?		# ZyDAS ZD1211/ZD1211B 802.11b/g
 
 # Bluetooth (USB dongles)
 ubt*		at uhub? port ?		# USB Bluetooth controllers
 bthub*		at ubt?
 
-# Video and display
+# Video and display (generic VGA and framebuffer only; no DRM/KMS devices)
 vga*		at pci? dev ? function ?
 genfb*		at pci? dev ? function ?
 wsdisplay*	at vga? console ?
