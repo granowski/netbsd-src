@@ -35,8 +35,9 @@
   -> apfs_tx_stage_superblock
   -> apfs_spaceman_tx_update  bitmaps, CIBs, Space Manager, reaper walk
   -> checkpoint map write   descriptor ring
+  -> apfs_cache_flush       DIOCCACHESYNC, before the superblock
   -> container superblock write
-  -> apfs_cache_flush       DIOCCACHESYNC
+  -> apfs_cache_flush       DIOCCACHESYNC, failure logged and returned
   -> am_checkpoint_xid advances</pre>
     <p>Pages are grouped below by layer. Read the container layer first, since
       the volume layer depends on its transaction and allocation rules.</p>
@@ -92,7 +93,7 @@
       <thead><tr><th>Page</th><th>What it covers</th></tr></thead>
       <tbody>
         <tr><td><a href="pages/mount-and-unmount.html">Mount and unmount</a></td>
-          <td>Mount-time checkpoint selection, unmount sync, and the final cache flush.</td></tr>
+          <td>Mount-time checkpoint selection, unmount sync, the final cache flush, and when a failed sync or flush keeps the volume mounted.</td></tr>
         <tr><td><a href="pages/read-only-vs-read-write.html">Read-only vs read-write</a></td>
           <td>Which paths are allowed in each mode and where EROFS is returned.</td></tr>
         <tr><td><a href="pages/object-model.html">Object model</a></td>

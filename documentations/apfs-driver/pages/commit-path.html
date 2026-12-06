@@ -34,7 +34,7 @@
 <section id="on-disk-structures">
   <h2>On-disk structures used by the commit</h2>
   <ul>
-    <li><code>nx_superblock_t</code> (the container superblock). The commit copies <code>amp->am_nx</code> into a new block in the ring, then sets <code>nx_o</code> to OID 1 with the transaction XID, <code>nx_next_xid</code> to the transaction XID plus 1, and <code>nx_xp_desc_index</code> and <code>nx_xp_desc_len</code> to the new ring values (<code>apfs_subr.c</code> lines 4678 to 4685).</li>
+    <li><code>nx_superblock_t</code> (the container superblock). The commit copies <code>amp->am_nx</code> into a new block in the ring, then sets <code>nx_o</code> to OID 1 with the transaction XID, <code>nx_next_xid</code> to the transaction XID plus 1, and <code>nx_xp_desc_index</code> and <code>nx_xp_desc_len</code> to the new ring values (<code>apfs_subr.c</code> lines 4701 to 4709).</li>
     <li><code>checkpoint_map_phys_t</code>. Each ring block written for maps carries <code>cpm_flags</code> (with <code>CHECKPOINT_MAP_LAST</code> set on the final map block), <code>cpm_count</code>, and an array <code>cpm_map</code> of <code>checkpoint_mapping_t</code> entries (lines 4636 to 4652).</li>
     <li>The ring capacity per map block is <code>(am_block_size - sizeof(checkpoint_map_phys_t)) / sizeof(checkpoint_mapping_t)</code> (lines 4576 and 4577). The number of map blocks is <code>(map_count + capacity - 1) / capacity</code>, or 1 when there are no mappings (lines 4583 and 4584).</li>
     <li><code>apfs_tx_t</code> (the transaction handle, declared in <code>sys/fs/apfs/apfs.h</code>). The fields the commit uses are <code>tx_xid</code>, <code>tx_state</code>, <code>tx_resv</code>, <code>tx_free_count</code>, <code>tx_frees[]</code>, <code>tx_map_count</code>, <code>tx_mappings[]</code>, and the snapshots <code>tx_sb_snapshot</code>, <code>tx_nx_next_oid_snapshot</code>, and <code>tx_checkpoint_xid_snapshot</code>.</li>
@@ -59,8 +59,8 @@
     <li>Line 4524 writes the block with <code>apfs_bwrite</code>. Line 4528 updates <code>am_sb</code> to the new copy. Line 4529 calls <code>apfs_omap_update</code> with the new block; the body of that function was not read in this pass.</li>
   </ul>
 
-  <h3>The commit (<code>apfs_tx_commit</code>, lines 4533 to 4749)</h3>
-  <p>The steps run in this order. Each failure calls <code>apfs_tx_abort</code>, including failures after the state changes to <code>COMMITTING</code> at line 4621.</p>
+  <h3>The commit (<code>apfs_tx_commit</code>, lines 4533 to 4779)</h3>
+  <p>The steps run in this order. Each failure before the container superblock is written calls <code>apfs_tx_abort</code>, including failures after the state changes to <code>COMMITTING</code> at line 4621. The one exception is the post-superblock cache flush, which is logged and returned because the checkpoint is already on disk.</p>
   <table>
     <thead>
       <tr><th>Step</th><th>Lines</th><th>What happens</th></tr>
@@ -73,12 +73,13 @@
       <tr><td>Ring capacity</td><td>4576 to 4591</td><td>Computes the map-block count and the new ring length. Returns <code>ENOSPC</code> and aborts when the ring cannot hold the new entries.</td></tr>
       <tr><td>Reclaim gate</td><td>4595 to 4619</td><td>When <code>am_fq_oldest_xid</code> is non-zero, reads the XID of each ring slot the commit will overwrite. A slot with an XID at or above <code>am_fq_oldest_xid</code> aborts the commit with <code>ENOSPC</code>.</td></tr>
       <tr><td>Set state</td><td>4621</td><td><code>tx_state</code> is set to <code>APFS_TX_STATE_COMMITTING</code>. From here on, a failure still calls <code>apfs_tx_abort</code>, but the disk may already have changed.</td></tr>
-      <tr><td>Write map blocks</td><td>4624 to 4665</td><td>Writes each map block to its ring slot with <code>apfs_getblk</code>, fills the entries from <code>tx_mappings</code>, sets the checksum, and writes it with <code>apfs_bwrite</code> (line 4658).</td></tr>
-      <tr><td>Write container superblock</td><td>4667 to 4695</td><td>Writes the new <code>nx_superblock_t</code> to the slot after the map blocks (<code>sb_slot</code>, line 4668). The copy is built at lines 4678 to 4685 and written at line 4689.</td></tr>
-      <tr><td>Cache flush</td><td>4697 to 4705</td><td>Calls <code>apfs_cache_flush</code> (line 4699), defined in <code>apfs_subr.c</code> at lines 175 to 188. It issues <code>DIOCCACHESYNC</code> with <code>VOP_IOCTL</code> on the device vnode <code>am_devvp</code>, with force set to 0 and the current process credential. The flush runs after the container superblock write, so the new superblock is already on disk when it runs. A flush error calls <code>apfs_tx_abort</code> and returns the error (lines 4702 to 4705), and the in-memory state at lines 4708 to 4710 is not updated.</td></tr>
-      <tr><td>Update in-memory state</td><td>4707 to 4710</td><td><code>am_checkpoint_xid</code> is set to the transaction XID (line 4708). <code>am_nx</code> is copied from <code>new_nx</code> (line 4709). <code>am_fq_oldest_xid</code> is set to the XID when the transaction freed anything, and to 0 otherwise (line 4710).</td></tr>
-      <tr><td>Release reservations</td><td>4715 to 4742</td><td>Takes <code>rp_lock</code> (line 4715). For each entry in <code>tx_resv</code>, removes the matching pool entry (same start and count) and subtracts its count from <code>rp_total_reserved</code>. Clears <code>rt_count</code> and releases <code>rp_lock</code> (line 4742).</td></tr>
-      <tr><td>Finish</td><td>4743 to 4748</td><td>Sets the state to <code>APFS_TX_STATE_COMMITTED</code>, releases <code>am_lock</code> (line 4746), and returns 0.</td></tr>
+      <tr><td>Write map blocks</td><td>4624 to 4673</td><td>Writes each map block to its ring slot with <code>apfs_getblk</code>, fills the entries from <code>tx_mappings</code>, sets the checksum, and writes it with <code>apfs_bwrite</code> (line 4666). A write error calls <code>apfs_tx_abort</code>.</td></tr>
+      <tr><td>Pre-superblock cache flush</td><td>4675 to 4688</td><td>Calls <code>apfs_cache_flush</code> (line 4682) after the map blocks are written and before any superblock refers to them, so they are stable first. A flush error calls <code>apfs_tx_abort</code> and returns the error. No new checkpoint is on disk at this point, so the abort is safe.</td></tr>
+      <tr><td>Write container superblock</td><td>4690 to 4719</td><td>Writes the new <code>nx_superblock_t</code> to the slot after the map blocks (<code>sb_slot</code>, line 4691). The copy is built in the ring buffer at lines 4701 to 4708, copied to the local <code>committed_nx</code> at line 4709, and written at line 4713. A write error calls <code>apfs_tx_abort</code>.</td></tr>
+      <tr><td>Post-superblock cache flush</td><td>4721 to 4729</td><td>Calls <code>apfs_cache_flush</code> (line 4723), defined in <code>apfs_subr.c</code> at lines 175 to 188. It issues <code>DIOCCACHESYNC</code> with <code>VOP_IOCTL</code> on the device vnode <code>am_devvp</code>. The checkpoint is already on disk when this runs. A failure is logged (lines 4726 to 4729) and is not aborted; the error is returned to the caller at the end of the function.</td></tr>
+      <tr><td>Update in-memory state</td><td>4731 to 4740</td><td>Runs even when the post-superblock flush failed, so in-memory state follows the checkpoint that is on disk. <code>am_checkpoint_xid</code> is set to the transaction XID (line 4738). <code>am_nx</code> is copied from the local <code>committed_nx</code> (line 4739), not from the ring buffer. <code>am_fq_oldest_xid</code> is set to the XID when the transaction freed anything, and to 0 otherwise (line 4740).</td></tr>
+      <tr><td>Release reservations</td><td>4742 to 4772</td><td>Takes <code>rp_lock</code> (line 4745). For each entry in <code>tx_resv</code>, removes the matching pool entry (same start and count) and subtracts its count from <code>rp_total_reserved</code>, then frees the transaction's entry.</td></tr>
+      <tr><td>Finish</td><td>4773 to 4778</td><td>Sets the state to <code>APFS_TX_STATE_COMMITTED</code> and releases <code>am_lock</code>. Returns the post-superblock flush error, or 0 when that flush succeeded.</td></tr>
     </tbody>
   </table>
 
@@ -92,7 +93,7 @@
 
   <figure class="diagram">
     <img src="../images/commit-path.svg" alt="Commit path: apfs_tx_commit steps from superblock staging through space manager update, ring checks, checkpoint maps, container superblock, cache flush, and reservation release">
-    <figcaption>Commit path. The numbered steps are the order in <code>apfs_tx_commit</code>. A failure in steps 1 to 6 calls <code>apfs_tx_abort</code> (<code>apfs_subr.c</code> line 3917), which restores the in-memory superblock and container state and releases <code>am_lock</code>. It does not undo blocks already written, including the container superblock written at step 5. The argument check at the start of <code>apfs_tx_commit</code> returns without calling abort.</figcaption>
+    <figcaption>Commit path. The numbered steps are the order in <code>apfs_tx_commit</code>, as of commit <code>c64c6f668dad</code>. The diagram predates the pre-superblock flush, which sits between the map-block writes and the container superblock write. A failure before the container superblock is written calls <code>apfs_tx_abort</code> (<code>apfs_subr.c</code> line 3917), which restores the in-memory superblock and container state and releases <code>am_lock</code>. It does not undo blocks already written. A failed post-superblock flush is logged and returned without an abort. The argument check at the start of <code>apfs_tx_commit</code> returns without calling abort.</figcaption>
   </figure>
 </section>
 
@@ -108,9 +109,9 @@
 <section id="locking-and-ordering">
   <h2>Locking and ordering</h2>
   <ul>
-    <li><code>am_lock</code> is taken in <code>apfs_tx_begin</code> (line 3797) and released in either <code>apfs_tx_commit</code> (line 4746) or <code>apfs_tx_abort</code> (line 3941). It is held for the whole transaction.</li>
-    <li><code>rp_lock</code> is taken only in the cleanup step of <code>apfs_tx_commit</code> (line 4715), after the cache flush and the in-memory update. It is not held during the writes.</li>
-    <li>The order of writes is: the staged volume superblock (line 4524), then the space manager writes inside <code>apfs_spaceman_tx_update</code> (bitmaps, CIBs, Space Manager, free-queue root), then the checkpoint maps (line 4658), the container superblock (line 4689), and the cache flush (line 4699). The container superblock is written after the blocks it refers to.</li>
+    <li><code>am_lock</code> is taken in <code>apfs_tx_begin</code> (line 3797) and released in either <code>apfs_tx_commit</code> (line 4776) or <code>apfs_tx_abort</code> (line 3941). It is held for the whole transaction.</li>
+    <li><code>rp_lock</code> is taken only in the cleanup step of <code>apfs_tx_commit</code> (line 4745), after the post-superblock cache flush and the in-memory update. It is not held during the writes.</li>
+    <li>The order of writes is: the staged volume superblock (line 4524), then the space manager writes inside <code>apfs_spaceman_tx_update</code> (bitmaps, CIBs, Space Manager, free-queue root), then the checkpoint maps (line 4666), the pre-superblock cache flush (line 4682), the container superblock (line 4713), and the post-superblock cache flush (line 4723). The container superblock is written after the blocks it refers to, and after those blocks are flushed.</li>
   </ul>
 </section>
 
@@ -118,11 +119,11 @@
   <h2>Limits and what is not implemented</h2>
   <ul>
     <li><strong>Abort after COMMITTING does not undo disk writes.</strong> <code>apfs_tx_abort</code> restores only the in-memory snapshots (lines 3926 to 3931). If a map block or the container superblock was already written, the ring slots on disk keep the new data. The driver's in-memory state goes back to the previous checkpoint, but the disk does not.</li>
-    <li><strong>Ring slots are not cleared on abort.</strong> A map block or superblock slot written before an error is left on disk. <code>apfs_tx_abort</code> restores <code>am_sb</code> but not <code>am_nx</code>, and <code>am_nx</code> is updated only at step 7. This suggests the next commit starts from the same ring index and overwrites those slots, but the index computation was not read, so this is an inference.</li>
-    <li><strong>The in-memory superblock is copied from a buffer after it is written.</strong> Line 4709 copies from <code>new_nx</code>, which points into <code>bp->b_data</code>. Line 4689 has already passed that buffer to <code>apfs_bwrite</code>. Whether the buffer is still valid at line 4709 depends on <code>apfs_bwrite</code>, which was not read in this pass.</li>
+    <li><strong>Ring slots are not cleared on abort.</strong> A map block or superblock slot written before an error is left on disk. <code>apfs_tx_abort</code> restores <code>am_sb</code> but not <code>am_nx</code>, and <code>am_nx</code> is updated only after the container superblock write (line 4739). This suggests the next commit starts from the same ring index and overwrites those slots, but the index computation was not read, so this is an inference.</li>
+    <li><strong>The in-memory superblock is copied before the write.</strong> Line 4709 copies the superblock into the local <code>committed_nx</code> before <code>apfs_bwrite</code> at line 4713. The in-memory update at line 4739 uses that copy, so it does not read a buffer that <code>bwrite</code> may already have released.</li>
     <li><strong>The reclaim gate reads only the slots the commit will use.</strong> The loop at approximately lines 4595 to 4619 checks the slots from <code>new_desc_index</code> for <code>new_desc_len</code> entries. It does not check the slots of the previous checkpoint. The line range was not read in full.</li>
     <li><strong>Commit has no retry.</strong> Any error after <code>COMMITTING</code> aborts the transaction, and the caller must start again with <code>apfs_tx_begin</code>.</li>
-    <li><strong>A failed cache flush leaves the new superblock on disk.</strong> If <code>apfs_cache_flush</code> fails at line 4699, the container superblock has already been written at line 4689. <code>apfs_tx_abort</code> restores only the in-memory snapshots, so the on-disk checkpoint is the new one while the driver's in-memory state is the previous one. The driver does not retry the flush and does not write the superblock again.</li>
+    <li><strong>A failed post-superblock flush is returned for a checkpoint that is already on disk.</strong> If <code>apfs_cache_flush</code> fails at line 4723, the container superblock has already been written at line 4713. The commit does not abort. The in-memory state moves to the new checkpoint (lines 4738 to 4740), the failure is logged, and the error is returned to the caller. A caller that reads any commit error as "not committed" will be wrong about the disk. The driver does not retry the flush, so the durability of this checkpoint is unknown.</li>
     <li><strong>The diagram caption for steps 2 to 4 is imprecise.</strong> The caption in <code>images/commit-path.svg</code> says steps 2 to 4 write to ring slots and new blocks. In the source, the space manager update writes new blocks (bitmaps, CIBs, Space Manager, free-queue root), and only the map-block and container-superblock writes go to ring slots.</li>
   </ul>
 </section>
@@ -131,7 +132,7 @@
   <h2>Open questions</h2>
   <ul>
     <li>The spec page numbers for the commit rules and the checkpoint descriptor ring were not recorded in this pass. The ordering rule in the Apple reference section is general and needs checking against the PDF.</li>
-    <li>Whether <code>apfs_bwrite</code> keeps the buffer valid after the write (see the limit about line 4709) was not checked.</li>
+    <li><code>apfs_bwrite</code> itself was not read. The commit no longer depends on the buffer after the write, because the in-memory copy comes from <code>committed_nx</code>.</li>
     <li>Whether the commit or the transaction begin refuses to run on a read-only mount was not checked.</li>
     <li>The internals of <code>apfs_omap_update</code> were not read. <code>apfs_cache_flush</code> was read (<code>apfs_subr.c</code>, lines 175 to 188). It returns <code>EINVAL</code> when the mount or the device vnode is missing. Whether the device driver honours <code>DIOCCACHESYNC</code> was not checked.</li>
     <li>Recovery at mount, which chooses the checkpoint from the ring, is not on this page. It is on the <a href="checkpoints.html">checkpoints page</a>.</li>
