@@ -33,7 +33,6 @@ setopt pipefail
 REPO_URL=${REPO_URL:?set REPO_URL to the git URL to build}
 BRANCH=${BRANCH:-blueberry-rebrand}
 CI_ROOT=${CI_ROOT:-$HOME/netbsd-ci}
-CI_ROOT=${CI_ROOT:A}
 TARGETS=${TARGETS:-release kernels}
 BUILD_ARGS=${BUILD_ARGS:-}
 JOBS=${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || print 4)}
