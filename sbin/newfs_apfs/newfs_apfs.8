@@ -1,6 +1,6 @@
 .\"	$NetBSD$
 .\"
-.Dd November 21, 2026
+.Dd December 6, 2026
 .Dt NEWFS_APFS 8
 .Os
 .Sh NAME
@@ -29,24 +29,59 @@ If not specified, "Untitled" is used.
 .El
 .Pp
 This implementation creates a 4 KiB-block, single-volume APFS container.
-The volume is unencrypted and unsealed. The target size must be at least 1 MiB.
-Any remainder smaller than 4 KiB at the end of the target is ignored, and the
-container uses the largest whole number of 4 KiB blocks that fits.
+The volume is unencrypted and unsealed.
+The container uses the largest whole number of 4 KiB blocks that fits in the
+APFS partition. Any remainder smaller than 4 KiB is ignored.
 Multi-volume, encrypted, sealed, and other block-size configurations are not
 supported. The maximum size is limited by the Space Manager CIB address table.
 .Pp
-Format a partition, such as the raw partition node
-.Pa /dev/rsd1a ,
-rather than the whole disk.
-Formatting the whole disk overwrites block 0, which holds the disklabel or MBR,
-and destroys the partition table.
-Whole-disk use is an advanced case and should only be attempted deliberately.
+The container is always written inside an APFS partition described by a GUID
+Partition Table (GPT). See the
+.Sx PARTITION TABLE
+section for how the target's existing partition table is handled.
+The target must be at least 1 MiB of APFS space, plus about 37 KiB for the GPT
+structures.
 .Pp
 Only run
 .Nm
 on a target whose contents may be destroyed. An I/O error can leave the target
 unmountable.
+.Sh PARTITION TABLE
+.Nm
+inspects the first two sectors of the target before writing anything:
+.Bl -bullet
+.It
+A valid GUID Partition Table (GPT) with an APFS partition, identified by the
+APFS partition type GUID, is reused. The container is written inside that
+partition, using the first and last LBA from its GPT entry. The partition must
+start and end on 4 KiB boundaries.
+.It
+A target with no partition table is given a protective MBR and a new GPT. The
+GPT contains one partition named "APFS" that starts at sector 40 (20 KiB) and
+runs to the last usable sector, rounded down to a multiple of 8 sectors. The
+primary and backup GPT headers and entry arrays are all written.
+.It
+A target with an MBR partition table that has at least one partition is
+refused, and nothing is written.
+.It
+A target with a GPT whose header or entry array has a bad CRC, an unsupported
+entry layout, or no APFS partition is refused, and nothing is written.
+.El
+.Pp
+.Nm
+does not parse BSD disklabels. If the target has a disklabel and no MBR
+partition table, the disklabel is not detected, and the protective MBR and GPT
+written to the start of the target may overwrite it. Keep a copy of the label
+before running
+.Nm
+on such a disk.
+.Pp
+When the target is a partition node that has no GPT of its own, the GPT is
+written at the start of that node, not at the start of the enclosing disk. For
+that reason, format a whole disk or an image file, not a disklabel partition,
+unless you have already created the APFS partition in a GPT.
 .Sh SEE ALSO
+.Xr gpt 8 ,
 .Xr mount_apfs 8 ,
 .Xr newfs 8
 .Sh HISTORY

@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>APFS Driver: Read-Only vs Read-Write</title>
+  <link rel="stylesheet" href="../../style.css">
+</head>
+<body>
+<header>
+  <h1>Read-Only vs Read-Write</h1>
+  <p>NetBSD APFS driver: which mount conditions allow writes, where the driver refuses them, and what is checked at mount time.</p>
+  <nav>
+    <a href="../index.html">Back to APFS driver index</a>
+  </nav>
+</header>
+
+<main>
+
+<section id="apple-reference">
+  <h2>Apple reference concept</h2>
+  <p>
+    APFS is copy-on-write, so a write needs free blocks and a new checkpoint. A container whose checkpoint is damaged
+    or whose Space Manager cannot be trusted should not be written, because a new checkpoint would build on bad state.
+    Mounting read-only is the safe way to read such a container. The Apple reference describes the checkpoint and
+    Space Manager structures that these checks depend on; the spec page numbers were not recorded in this pass.
+  </p>
+</section>
+
+<section id="on-disk-structures">
+  <h2>On-disk structures involved</h2>
+  <ul>
+    <li><code>nx_superblock_t</code> and the checkpoint ring, read at mount to select the checkpoint (see the <a href="checkpoints.html">checkpoints page</a>).</li>
+    <li><code>spaceman_phys_t</code> and its chunk bitmaps, validated at mount (see the <a href="space-manager.html">space manager page</a>).</li>
+    <li>The mount flags <code>MNT_RDONLY</code> in <code>mp->mnt_flag</code>. The driver reads this flag in the mount and write paths; it is not stored in the APFS on-disk structures.</li>
+  </ul>
+</section>
+
+<section id="netbsd-implementation">
+  <h2>Implementation in NetBSD</h2>
+
+  <h3>Mount-time checks (<code>sys/fs/apfs/apfs_vfsops.c</code>)</h3>
+  <ul>
+    <li>Lines 321 to 331: when <code>am_checkpoint_degraded</code> is set and the mount is read-write (<code>MNT_RDONLY</code> clear), the code prints a message, destroys the reservation pool and the lock, frees the mount structure, and returns <code>EROFS</code> (line 329). The mount is refused.</li>
+    <li>Lines 332 to 334: the same condition on a read-only mount prints a warning and continues. The mount proceeds.</li>
+    <li>Line 340 calls <code>apfs_validate_spaceman</code>. Lines 344 to 347: when the mount is read-write and validation failed or <code>am_spaceman_write_safe</code> is false, the code prints a warning and continues. The read-write mount is not refused on this basis.</li>
+  </ul>
+  <p>
+    The two checks differ in outcome: a degraded checkpoint refuses a read-write mount, but an unvalidated Space
+    Manager only produces a warning. The source does not explain the difference.
+  </p>
+
+  <h3>Write path (<code>sys/fs/apfs/apfs_vnops.c</code>)</h3>
+  <ul>
+    <li><code>apfs_vop_write</code> (line 601) checks <code>mp->mnt_flag &amp; MNT_RDONLY</code> first, at lines 614 to 615, and returns <code>EROFS</code>. No transaction is started on a read-only mount through this path.</li>
+    <li>On a writable mount, the same function checks the file type (line 617), then calls <code>apfs_tx_begin</code> at line 629. The transaction and commit path are on the <a href="commit-path.html">commit path page</a>.</li>
+  </ul>
+
+  <figure class="diagram">
+    <img src="../images/read-only-vs-read-write.svg" alt="Read-only vs read-write: mount-time refusal of a degraded checkpoint for read-write, warning-only path for an unvalidated Space Manager, and the EROFS check at the start of the write path">
+    <figcaption>Read-only vs read-write checks. The mount refuses read-write only for a degraded checkpoint. The write path returns EROFS on a read-only mount before starting a transaction.</figcaption>
+  </figure>
+</section>
+
+<section id="read-only-vs-read-write">
+  <h2>Read-only vs read-write behavior</h2>
+  <table>
+    <thead>
+      <tr><th>Condition</th><th>Read-only mount</th><th>Read-write mount</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Checkpoint marked degraded (missing ephemeral objects)</td><td>Mounts with a warning (lines 332 to 334)</td><td>Refused with <code>EROFS</code> (line 329)</td></tr>
+      <tr><td>Space Manager validation failed or not write-safe</td><td>No message from lines 344 to 347</td><td>Warning, mount continues (lines 344 to 347)</td></tr>
+      <tr><td><code>apfs_vop_write</code> on a regular file</td><td><code>EROFS</code> before any transaction (lines 614 to 615)</td><td>Starts a transaction at line 629</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section id="locking-and-ordering">
+  <h2>Locking and ordering</h2>
+  <ul>
+    <li>The mount-time checks do not take <code>am_lock</code> in the lines read (lines 321 to 348 of <code>apfs_vfsops.c</code>).</li>
+    <li>The read-only check in <code>apfs_vop_write</code> runs before <code>apfs_tx_begin</code>, so a refused write does not take <code>am_lock</code>.</li>
+  </ul>
+</section>
+
+<section id="limits">
+  <h2>Limits and what is not implemented</h2>
+  <ul>
+    <li><strong>Only one write entry point was checked.</strong> <code>apfs_vop_write</code> is the only vnode operation read for this page. The vnode table in <code>apfs_vnops.c</code> (lines 24 to 71) also maps <code>vop_create</code>, <code>vop_remove</code>, <code>vop_rename</code>, <code>vop_mkdir</code>, <code>vop_rmdir</code>, <code>vop_symlink</code>, <code>vop_setattr</code>, and <code>vop_fsync</code> to their own functions. Whether each of those checks <code>MNT_RDONLY</code> was not verified in this pass.</li>
+    <li><strong>The transaction entry point was not checked for the flag.</strong> <code>apfs_tx_begin</code> (<code>apfs_subr.c</code> lines 3791 to 3810) was read for locking only. It does not check <code>MNT_RDONLY</code> in the lines read.</li>
+    <li><strong>The Space Manager warning allows writes.</strong> On a read-write mount, an unvalidated Space Manager does not block writes. Writes then go through the allocator, which does not check the polarity flag (see the <a href="space-manager.html">space manager page</a>).</li>
+    <li><strong>Encryption check is not read-only specific.</strong> The mount code returns <code>EOPNOTSUPP</code> when <code>APFS_FS_UNENCRYPTED</code> is clear on the volume superblock (lines 401 to 408 of <code>apfs_vfsops.c</code>). This applies to both mount modes.</li>
+  </ul>
+</section>
+
+<section id="open-questions">
+  <h2>Open questions</h2>
+  <ul>
+    <li>Whether <code>apfs_vop_create</code>, <code>apfs_vop_remove</code>, <code>apfs_vop_rename</code>, <code>apfs_vop_mkdir</code>, <code>apfs_vop_rmdir</code>, <code>apfs_vop_symlink</code>, and <code>apfs_vop_setattr</code> refuse read-only mounts. This needs a read of each function.</li>
+    <li>Whether <code>apfs_tx_begin</code> or <code>apfs_tx_commit</code> can be reached on a read-only mount through another caller, such as the garbage path or the free-queue code.</li>
+    <li>Whether the NetBSD VFS layer refuses writes to a read-only mount before the driver is called. The driver's own checks are only the ones listed above.</li>
+    <li>The Apple reference rules for mounting an inconsistent container read-only were not re-read for this page.</li>
+  </ul>
+</section>
+
+<section id="related">
+  <h2>Related pages</h2>
+  <ul>
+    <li><a href="mount-and-unmount.html">Mount and unmount</a></li>
+    <li><a href="checkpoints.html">Checkpoints</a></li>
+    <li><a href="space-manager.html">Space manager</a></li>
+    <li><a href="commit-path.html">Commit path</a></li>
+  </ul>
+</section>
+
+</main>
+
+<footer>
+  <p><a href="../index.html">Back to APFS driver index</a></p>
+</footer>
+</body>
+</html>

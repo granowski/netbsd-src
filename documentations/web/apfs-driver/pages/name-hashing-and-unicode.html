@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>APFS Driver: Name Hashing and Unicode</title>
+  <link rel="stylesheet" href="../../style.css">
+</head>
+<body>
+<header>
+  <h1>Name Hashing and Unicode</h1>
+  <p>NetBSD APFS driver: how a directory entry name becomes the hash stored in the <code>j_drec_hashed_key_t</code> key, what <code>apfs_name_hash</code> actually computes, and what Unicode handling is not wired in.</p>
+  <nav>
+    <a href="../index.html">Back to APFS driver index</a>
+  </nav>
+</header>
+
+<main>
+
+<section id="apple-reference">
+  <h2>Apple reference concept</h2>
+  <p>
+    Directory entries (<code>APFS_TYPE_DIR_REC</code>) are keyed by the parent directory's object identifier plus the entry name. For
+    volumes whose names are hashed, the spec's key is <code>j_drec_hashed_key_t</code>: a <code>j_key_t</code> header, then
+    <code>name_len_and_hash</code>, then the name bytes (spec PDF page 78). The length is a 10-bit field that includes the final NUL
+    (<code>J_DREC_LEN_MASK</code> 0x000003ff). The hash is an unsigned 22-bit integer accessed as
+    <code>(name_len_and_hash &amp; J_DREC_HASH_MASK) &gt;&gt; J_DREC_HASH_SHIFT</code> (spec PDF page 79).
+  </p>
+  <p>
+    The spec's hash procedure (spec PDF page 79) has six steps: start with the name as a null-terminated UTF-8 string; normalize it with
+    canonical decomposition (NFD); represent the result as a null-terminated UTF-32 string; compute CRC-32C over that string; complement
+    the bits; keep the low 22 bits. The spec adds that an implementation with its own CRC function may omit both complement operations.
+  </p>
+  <p>
+    The incompatible volume feature flags are listed on spec PDF page 69: <code>APFS_INCOMPAT_CASE_INSENSITIVE</code> (0x1, "Filenames on
+    this volume are case insensitive") and <code>APFS_INCOMPAT_NORMALIZATION_INSENSITIVE</code> (0x8, "Filenames on this volume are
+    normalization insensitive"). The spec does not say how case folding is done; that is left open below.
+  </p>
+</section>
+
+<section id="on-disk-structures">
+  <h2>On-disk structures in the driver</h2>
+  <ul>
+    <li><code>APFS_INCOMPAT_CASE_INSENSITIVE</code> is defined as 0x00000001 and <code>APFS_INCOMPAT_NORMALIZATION_INSENSITIVE</code> as 0x00000008 at <code>sys/fs/apfs/apfs.h</code> lines 135 and 136. These match the spec values.</li>
+    <li>The directory-record constants are at <code>apfs.h</code> lines 437 to 450: <code>DREC_NLEN_MASK</code> 0x000003ff (line 448), <code>DREC_HASH_MASK</code> 0xfffffc00 (line 449), and <code>DREC_HASH_SHIFT</code> 10 (line 450).</li>
+    <li>The driver's <code>j_drec_key_t</code> (<code>apfs.h</code> lines 442 to 446) has <code>obj_id_and_type</code>, <code>name_len_and_hash</code>, and <code>name[0]</code>. Its layout matches the spec's <code>j_drec_hashed_key_t</code>.</li>
+    <li><code>apfs_name_hash</code> is declared at <code>apfs.h</code> line 638 as <code>int apfs_name_hash(const char *, size_t, bool, bool, uint32_t *)</code>.</li>
+  </ul>
+  <p>
+    <strong>Mask mismatch with the spec.</strong> The spec's own text gives <code>J_DREC_HASH_MASK</code> as 0xfffff400 (PDF page 78, and
+    again in the macro listing on page 79). The driver uses 0xfffffc00. The spec's prose describes a contiguous 22-bit field at shift 10,
+    which is bits 10 to 31; 0xfffffc00 is that field, and 0xfffff400 is not. The spec text is the document's own text layer, so this
+    is most likely a typo in the spec rather than an extraction error. The driver's value is the one that matches the prose.
+  </p>
+</section>
+
+<section id="netbsd-implementation">
+  <h2>Implementation in NetBSD</h2>
+
+  <h3>The hash function (<code>apfs_name_hash</code>, <code>sys/fs/apfs/apfs_vnops.c</code> lines 149 to 206)</h3>
+  <ul>
+    <li>Line 154 starts the register at <code>crc = 0xffffffff</code>.</li>
+    <li>Lines 156 to 186 decode the input as UTF-8 one code point at a time. A bad lead byte, a bad continuation byte, a truncated sequence, an overlong encoding, a surrogate, or a value above 0x10ffff returns <code>EILSEQ</code>.</li>
+    <li>Lines 188 to 190 return <code>EOPNOTSUPP</code> for any code point above 0x7f when either the case-insensitive or the normalization-insensitive flag is set. The comment at line 187 says folding and NFD "require tables not available here".</li>
+    <li>Lines 191 and 192 fold ASCII <code>A</code> to <code>Z</code> to lowercase when the case-insensitive flag is set. Nothing else is folded.</li>
+    <li>Lines 194 to 199 feed each code point into the CRC as four bytes, least significant byte first, using the reflected CRC-32C polynomial 0x82f63b78 (line 198). The loop is bitwise, with no table.</li>
+    <li>Line 204 stores <code>crc &amp; 0x003fffff</code> into <code>*hashp</code>. There is no final complement.</li>
+  </ul>
+  <p>
+    Compared with the spec's hash steps, the driver differs in three ways:
+  </p>
+  <ul>
+    <li><strong>No final complement.</strong> Spec step 5 complements the bits. The driver keeps the CRC register as it is. The spec allows omitting both complements, but the driver keeps the initial 0xffffffff, so it matches neither variant. Its low 22 bits therefore differ from the spec's by an XOR with 0x3fffff.</li>
+    <li><strong>No terminating NUL in the hash input.</strong> The spec's UTF-32 string is NUL-terminated. The loop at lines 156 to 202 never feeds a U+0000 into the CRC.</li>
+    <li><strong>No NFD.</strong> Lines 188 to 190 reject non-ASCII input when either flag is set. When neither flag is set, the driver hashes the code points as written, while spec step 2 always applies NFD.</li>
+  </ul>
+
+  <h3>Callers of the hash</h3>
+  <ul>
+    <li><code>apfs_vop_lookup</code> (<code>apfs_vnops.c</code> lines 209 to 298) rejects names with <code>cn_namelen &gt;= DREC_NLEN_MASK</code> at line 245 with <code>ENAMETOOLONG</code>. It then hashes the name (lines 247 to 257), using the feature flags from the superblock. It builds the key at lines 261 to 267, with <code>name_len</code> plus one in the length field, and searches the B-tree at lines 269 to 273. A miss on a last component during create returns <code>EJUSTRETURN</code> (lines 276 to 278).</li>
+    <li><code>apfs_create_dir</code> (<code>sys/fs/apfs/apfs_subr.c</code> lines 5258 to 5356) computes <code>name_len</code> with <code>strlen</code> at line 5264, hashes the name at line 5271, and builds the directory-record key at lines 5320 to 5327. Line 5325 masks the length with <code>DREC_NLEN_MASK</code>. The function does no check against the 1023-byte limit.</li>
+    <li><code>apfs_subr.c</code> also calls <code>apfs_name_hash</code> at lines 4767, 5401, and 5593, and at lines 5736 and 5738 (rename, which hashes both the source and target names). Only these lines were read. The enclosing functions for 4767, 5401, and 5593 are not named on this page.</li>
+    <li><code>apfs_vop_create</code> (<code>apfs_vnops.c</code> lines 301 to 345) rejects names of 256 bytes or more with <code>ENAMETOOLONG</code> (lines 317 and 318) before it copies the name and calls <code>apfs_create_file</code>. The 1023-byte limit does not apply on the create path.</li>
+  </ul>
+
+  <h3>Name length</h3>
+  <p>
+    The length field is 10 bits. A 1022-byte name plus its NUL is 1023, the largest value the field holds. <code>apfs_vop_lookup</code> rejects
+    names of 1023 or more bytes at line 245, so a 1023-byte name is rejected before the hash is computed. The create path rejects names of
+    256 bytes or more at line 317. <code>apfs_create_dir</code> checks no length at all.
+  </p>
+
+  <h3>Unicode support in the tree</h3>
+  <ul>
+    <li><code>sys/fs/apfs/apfs_unicode.c</code> defines <code>apfs_unicode_transform</code>, beginning at line 173. Its header <code>apfs_unicode.h</code> declares it at lines 15 and 16. The transform is documented as decoding UTF-8 and applying NFD and casefolding; the NFD helper and the casefold table are not verified on this page.</li>
+    <li><code>sys/fs/apfs/files.apfs</code> compiles <code>apfs_unicode.c</code> into the kernel. This was not re-checked on this pass.</li>
+    <li>A search of <code>sys/fs/apfs</code> for <code>apfs_unicode_transform</code> finds only its definition in <code>apfs_unicode.c</code> and its declaration in <code>apfs_unicode.h</code>. No caller exists, so the transform is compiled but never reached from <code>apfs_name_hash</code>, lookup, or create.</li>
+  </ul>
+  <figure class="diagram">
+    <img src="../images/name-hashing-and-unicode.svg" alt="Name hashing: a name goes through apfs_name_hash, which decodes UTF-8 and computes CRC-32C without a final complement; the unused apfs_unicode_transform is shown as not connected">
+    <figcaption>The name path into the directory-record key. The NFD and casefold transform in <code>apfs_unicode.c</code> is compiled but has no caller.</figcaption>
+  </figure>
+</section>
+
+<section id="read-only-and-locking">
+  <h2>Read-only behavior, locking, and ordering</h2>
+  <ul>
+    <li><strong>Read-only mounts.</strong> <code>apfs_vop_create</code> returns <code>EROFS</code> when the mount has <code>MNT_RDONLY</code> (lines 314 and 315), before any name is hashed. Lookup only reads, so it is not blocked by read-only mounts. The read-only check in <code>apfs_create_dir</code> itself was not read; its caller was not checked.</li>
+    <li><strong>Ordering on create.</strong> <code>apfs_create_dir</code> hashes the name first (line 5271), then starts a transaction (line 5281). A hash failure therefore returns before any transaction is opened or the object identifier is consumed.</li>
+    <li><strong>Locking.</strong> <code>apfs_name_hash</code> takes no lock and touches no shared state. The locking done by the callers around the B-tree search and insert was not read on this page.</li>
+  </ul>
+</section>
+
+<section id="limits">
+  <h2>Limits and what is not implemented</h2>
+  <ul>
+    <li><strong>Non-ASCII names on case-insensitive or normalization-insensitive volumes fail.</strong> <code>apfs_name_hash</code> returns <code>EOPNOTSUPP</code> for any code point above 0x7f when either flag is set (<code>apfs_vnops.c</code> lines 188 to 190). Lookup returns that error.</li>
+    <li><strong>No NFD.</strong> No name is canonically decomposed before hashing (<code>apfs_vnops.c</code> lines 149 to 206).</li>
+    <li><strong>No Unicode casefold on the hash path.</strong> Only ASCII <code>A</code> to <code>Z</code> are folded (lines 191 and 192).</li>
+    <li><strong>No final CRC complement.</strong> The hash is the raw CRC register masked to 22 bits (line 204).</li>
+    <li><strong>The Unicode transform is not called.</strong> <code>apfs_unicode_transform</code> has no caller in <code>sys/fs/apfs</code>.</li>
+    <li><strong>No length check in <code>apfs_create_dir</code>.</strong> Lines 5320 to 5325 build the key with <code>name_len + 1</code> masked to 10 bits, with no 1023-byte check.</li>
+    <li><strong>Mask differs from the spec.</strong> The driver uses 0xfffffc00 where the spec text gives 0xfffff400 (see above).</li>
+  </ul>
+</section>
+
+<section id="open-questions">
+  <h2>Not implemented / open questions</h2>
+  <ul>
+    <li>Whether the spec's CRC-32C includes the terminating U+0000. The driver's loop does not feed one.</li>
+    <li>The byte order of UTF-32 code points in the CRC. The driver feeds them least significant byte first (lines 194 to 199). The spec text does not state an order.</li>
+    <li>Whether the driver's hashes match real volume directory-record hashes. This has not been tested, and no build or test was run for this page.</li>
+    <li>Whether the B-tree key comparison on a case-insensitive volume matches names by their hash only or also by their bytes. Lookup passes the name as typed (lines 261 to 267), and the comparator was not read.</li>
+    <li>The enclosing functions of the call sites at <code>apfs_subr.c</code> lines 4767, 5401, and 5593 were not read.</li>
+    <li>The spec's 0xfffff400 mask versus the driver's 0xfffffc00 is unresolved against any real volume.</li>
+  </ul>
+</section>
+
+<section id="related">
+  <h2>Related pages</h2>
+  <ul>
+    <li><a href="file-extents-and-data.html">File extents and data</a></li>
+    <li><a href="ownership-and-permissions.html">Ownership and permissions</a></li>
+    <li><a href="checksums-and-object-types.html">Checksums and object types</a></li>
+    <li><a href="vfs-vnode-ops.html">VFS vnode operations</a></li>
+  </ul>
+</section>
+
+</main>
+
+<footer>
+  <p><a href="../index.html">APFS driver index</a></p>
+</footer>
+</body>
+</html>

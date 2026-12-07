@@ -15,12 +15,12 @@ notes, not an APFS format specification.
   and writing file data.
 - [Locking and stall diagnosis](locking-and-stalls.md): lock ownership,
   allocation flow, known wait points, and how to interpret the traces.
-- [Browser guide](web/index.html): standalone HTML pages with UML-style
+- [Browser guide](web/guide/index.html): standalone HTML pages with UML-style
   object and sequence diagrams for learning the implementation in a browser.
-- [Implementation objects](web/objects.html): browser guide to kernel
+- [Implementation objects](web/guide/objects.html): browser guide to kernel
   structures and on-disk metadata, with object-organization and write
   swimlane diagrams.
-- [mkfs.apfs beginner's guide](mkfs-apfs/index.html): how to run `mkfs.apfs`,
+- [mkfs.apfs beginner's guide](web/mkfs-apfs/index.html): how to run `mkfs.apfs`,
   its options and examples, error messages, and the layout it writes.
 
 `APFS_DEBUG` defaults to enabled in `sys/fs/apfs/apfs.h` while this

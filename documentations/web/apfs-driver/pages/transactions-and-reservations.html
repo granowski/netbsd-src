@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>APFS Driver: Transactions and Reservations</title>
+  <link rel="stylesheet" href="../../style.css">
+</head>
+<body>
+<header>
+  <h1>Transactions and Reservations</h1>
+  <p>NetBSD APFS driver: <code>apfs_tx_begin</code>, <code>apfs_tx_commit</code>, <code>apfs_tx_abort</code>, and the in-memory block reservation pool.</p>
+  <nav>
+    <a href="../index.html">Back to APFS driver index</a>
+  </nav>
+</header>
+
+<main>
+
+<section id="apple-reference">
+  <h2>Apple reference concept</h2>
+  <p>
+    The Apple File System Reference (<code>apfs_ref.txt</code>) describes a transaction identifier (XID) as a 64-bit value. Object headers carry it in <code>o_xid</code>. The spec states that zero is not a valid transaction identifier, and that identifiers must not restart; running out of them is an unrecoverable error.
+  </p>
+  <p>
+    The spec's copy-on-write rule is that a changed object is written to a new location. A physical object's identifier is its physical address, so a changed physical object gets a new identifier. A virtual object is looked up through an object map with a transaction identifier and an object identifier. Ephemeral objects live in memory while the container is mounted and are saved in a checkpoint.
+  </p>
+  <p>
+    The reference does not describe the driver's lock or reservation design. The mapping below covers what the spec defines and what the driver does with it.
+  </p>
+</section>
+
+<section id="netbsd-implementation">
+  <h2>Implementation in NetBSD</h2>
+
+  <h3>Types and prototypes (<code>sys/fs/apfs/apfs.h</code>)</h3>
+  <table>
+    <thead>
+      <tr><th>Name</th><th>Where</th><th>Role</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>apfs_resv_entry_t</code></td><td>apfs.h:512 to 517</td><td>One reserved span: <code>re_paddr</code>, <code>re_block_count</code>, <code>re_tx_id</code>, and a list link.</td></tr>
+      <tr><td><code>apfs_resv_pool_t</code></td><td>apfs.h:533 to 539</td><td>Global pool in <code>struct apfsmount</code>: <code>rp_lock</code> (a <code>kmutex_t</code>), <code>rp_total_reserved</code>, <code>rp_last_chunk</code>, <code>rp_last_bit</code>, and the <code>rp_entries</code> list.</td></tr>
+      <tr><td><code>apfs_resv_tx_t</code></td><td>apfs.h:542 to 546</td><td>Per-transaction handle: <code>rt_tx_id</code>, <code>rt_count</code>, and the <code>rt_entries</code> list.</td></tr>
+      <tr><td><code>apfs_tx_t</code></td><td>apfs.h:573 to 587</td><td>Transaction handle. Includes <code>tx_xid</code>, <code>tx_state</code>, <code>tx_resv</code> (an <code>apfs_resv_tx_t</code>), <code>tx_map_count</code>, and <code>tx_mappings[APFS_TX_MAX_MAPPINGS]</code>.</td></tr>
+      <tr><td><code>struct apfsmount</code></td><td>apfs.h:590 to 610</td><td><code>am_lock</code> (the transaction lock, line 607) and <code>am_resv_pool</code> (line 609).</td></tr>
+    </tbody>
+  </table>
+  <p>
+    Prototypes are at apfs.h:655 to 662 for the reservation functions and apfs.h:669 to 673 for the transaction functions.
+    The <code>tx_state</code> values are declared at apfs.h:549 to 555. The <code>APFS_TX_STATE_*</code> names used in the code are
+    <code>INACTIVE</code>, <code>ACTIVE</code>, <code>COMMITTING</code>, <code>COMMITTED</code>, and <code>ABORTED</code>.
+  </p>
+
+  <h3>Transaction functions (<code>sys/fs/apfs/apfs_subr.c</code>)</h3>
+  <ul>
+    <li><code>apfs_tx_begin</code>, lines 3790 to 3844. Takes <code>am_lock</code> (line 3797) and does not release it on success. Sets <code>tx_xid = am_checkpoint_xid + 1</code> (line 3800), and <code>tx_state</code> to <code>APFS_TX_STATE_ACTIVE</code>. Saves a copy of <code>am_sb</code> (line 3804), <code>nx_next_oid</code> (line 3805), and <code>am_checkpoint_xid</code> (line 3806) so that an abort can restore them. Clears the reservation handle and the mapping count. Then copies the mappings from each valid checkpoint map block in the descriptor ring into <code>tx_mappings</code> (lines 3813 to 3841). A block that cannot be read, or that fails its checksum or type check, is skipped and no error is returned. If <code>desc_len</code> is larger than <code>am_desc_blocks</code> (line 3818), the whole inheritance step is skipped, also without an error.</li>
+    <li><code>apfs_tx_alloc_block</code>, lines 3863 to 3877. Requires <code>tx_state == APFS_TX_STATE_ACTIVE</code>, then calls <code>apfs_resv_alloc(tx_amp, &amp;tx_resv, count, paddrp)</code> (line 3872).</li>
+    <li><code>apfs_tx_add_mapping</code>, lines 3880 to 3914. If an entry with the same <code>cpm_fs_oid</code> and <code>cpm_oid</code> exists, it is overwritten in place (lines 3888 to 3899). Otherwise a new entry is appended. Returns <code>ENOSPC</code> when <code>APFS_TX_MAX_MAPPINGS</code> is reached (line 3901).</li>
+    <li><code>apfs_tx_abort</code>, lines 3917 to 3943. Calls <code>apfs_resv_abort</code>, restores <code>am_sb</code>, <code>nx_next_oid</code>, and <code>am_checkpoint_xid</code> from the snapshot taken at begin (lines 3926 to 3931), clears the mapping and free counts, sets <code>APFS_TX_STATE_ABORTED</code>, and releases <code>am_lock</code> (line 3941). It returns without doing anything if the state is already inactive, aborted, or committed.</li>
+    <li><code>apfs_tx_commit</code>, lines 4533 to 4779. Covered in full on the <a href="commit-path.html">commit path</a> page. The parts that matter here: it returns <code>EINVAL</code> unless the state is active (line 4543); it sets <code>APFS_TX_STATE_COMMITTING</code> (line 4621) before any block is written; a failure before the container superblock is written calls <code>apfs_tx_abort</code>. A cache flush runs after the checkpoint map blocks and before the superblock (line 4682), and a failure there aborts. After the superblock is written, a failed flush is logged and returned, not aborted, because the checkpoint is already on disk. On success it updates <code>am_checkpoint_xid</code> (line 4738), copies the superblock from the local <code>committed_nx</code> (line 4739), removes the transaction's reservations from the pool under <code>rp_lock</code> (lines 4745 to 4772), sets <code>APFS_TX_STATE_COMMITTED</code>, and releases <code>am_lock</code> (line 4776).</li>
+  </ul>
+
+  <h3>Reservation functions (<code>sys/fs/apfs/apfs_subr.c</code>)</h3>
+  <ul>
+    <li><code>apfs_resv_init</code>, lines 762 to 770. Initializes <code>rp_lock</code>, zeroes the counters, and initializes the list. Called from <code>apfs_mount</code> (see the <a href="mount-and-unmount.html">mount and unmount</a> page).</li>
+    <li><code>apfs_resv_destroy</code>, lines 773 to 788. Frees any pool entries that remain, then destroys <code>rp_lock</code>.</li>
+    <li><code>apfs_resv_alloc</code>, lines 820 to 1079. The allocator. It reads the Space Manager through the checkpoint map (line 846), checks its checksum, OID, XID (not later than <code>am_checkpoint_xid</code>), and type <code>OBJ_SPACEMAN</code> (lines 863 to 870). It then takes <code>rp_lock</code> (line 908) and walks the chunk-info blocks from <code>rp_last_chunk</code>. In each chunk it reads the bitmap and scans for <code>count</code> consecutive clear bits (line 983, where a clear bit means free). A candidate block must pass <code>apfs_spaceman_candidate_safe</code> (line 988), which checks the container exclusion table, and must not be in an existing pool entry (line 992). When a run is found, it adds a pool entry (lines 1056 to 1061) and, if <code>tx</code> is not NULL, a transaction entry (lines 1064 to 1070). It releases <code>rp_lock</code> at line 1073. If no run is found it returns <code>ENOSPC</code> (lines 1049 to 1053).</li>
+    <li><code>apfs_resv_abort</code>, lines 1082 to 1118. Under <code>rp_lock</code>, removes each of the transaction's entries and the matching pool entries, and decrements <code>rp_total_reserved</code>.</li>
+    <li><code>apfs_resv_free</code>, lines 1121 to 1153. Under <code>rp_lock</code>, removes a pool entry whose start and length match exactly. If the freed range starts at the first block of a longer entry, it trims the front of that entry (lines 1141 to 1148). A freed range that does not start at the first block of a pool entry, or that is longer than the entry, matches nothing and is ignored.</li>
+    <li><code>apfs_alloc_block</code>, lines 3774 to 3786, is a non-transactional allocator that is now disabled. When <code>paddrp</code> is not NULL it sets <code>*paddrp</code> to 0, and it returns <code>EINVAL</code> without calling <code>apfs_resv_alloc</code>. Before commit <code>c64c6f668dad</code> it reserved with a NULL transaction handle, which left the reservation in the pool with nothing to release it. <code>apfs_free_block</code> is unchanged. No caller of either function exists in <code>sys/fs/apfs/</code>, and the prototypes are at apfs.h:659 to 662.</li>
+  </ul>
+
+  <h3>Callers</h3>
+  <ul>
+    <li><code>apfs_vfsops_sync</code> (<code>apfs_vfsops.c</code>, lines 620 to 630) reads <code>rp_total_reserved</code>. If it is nonzero, it calls <code>apfs_tx_begin</code> (line 626) and <code>apfs_tx_commit</code> (line 628).</li>
+    <li><code>apfs_vop_write</code> (<code>apfs_vnops.c</code>, lines 629 to 730) begins a transaction at line 629, and commits it at line 730. If the commit fails, it writes a trace message (line 732).</li>
+    <li><code>apfs_vop_setattr</code> (<code>apfs_vnops.c</code>, lines 419 to 516) begins a transaction only when an attribute changed (line 497), calls <code>apfs_update_inode</code> (line 499), and commits (line 501) or aborts (line 503). On failure it restores the in-memory attributes (lines 505 to 512).</li>
+    <li>The other <code>apfs_tx_begin</code> and <code>apfs_tx_commit</code> pairs in <code>apfs_subr.c</code> are at begin/commit lines 3617/3627, 3636/3646, 4777/4847, 4956/4978, 5281/5348, 5494/5507, 5521/5534, 5547/5574, 5603/5706, and 5744/5821. Their enclosing functions were not read for this page.</li>
+  </ul>
+
+  <figure class="diagram">
+    <img src="../images/transactions-and-reservations.svg" alt="Transaction begin takes the transaction lock, allocation takes the reservation pool lock and records a reservation, commit writes the checkpoint and releases the reservations, and abort restores the snapshot">
+    <figcaption>Transaction and reservation flow. Begin takes <code>am_lock</code>, allocation records reservations in the pool, and commit or abort releases them.</figcaption>
+  </figure>
+</section>
+
+<section id="read-only-vs-read-write">
+  <h2>Read-only vs read-write behavior</h2>
+  <p>
+    The transaction functions in <code>apfs_subr.c</code> do not test <code>MNT_RDONLY</code>. The sync path does: <code>apfs_vfsops_sync</code> returns 0 at once on a read-only mount (<code>apfs_vfsops.c</code>, lines 617 to 618), so it starts no transaction. The vnode operations gate writes at their entry: <code>apfs_vop_remove</code> and <code>apfs_vop_mkdir</code> (<code>apfs_vnops.c</code>, lines 772 to 773 and 798 to 799) return <code>EROFS</code> when <code>MNT_RDONLY</code> is set. The entry check of <code>apfs_vop_write</code> was not read. See the <a href="read-only-vs-read-write.html">read-only vs read-write</a> page.
+  </p>
+  <p>
+    <code>apfs_resv_init</code> is called from <code>apfs_mount</code> (<code>apfs_vfsops.c</code>, line 307), before <code>apfs_select_checkpoint</code> (line 312), so the pool exists on read-only mounts too. If the selected checkpoint has missing ephemeral objects (<code>am_checkpoint_degraded</code>), <code>apfs_mount</code> refuses a read-write mount with <code>EROFS</code> and continues read-only (lines 321 to 335). A Space Manager that is not validated for writing does not block a read-write mount; it only prints a warning (lines 344 to 348).
+  </p>
+</section>
+
+<section id="locking-and-ordering">
+  <h2>Locking and ordering</h2>
+  <ul>
+    <li><strong>Transaction lock.</strong> <code>am_lock</code> is taken by <code>apfs_tx_begin</code> and released by <code>apfs_tx_commit</code> or <code>apfs_tx_abort</code>. A failed commit that aborts releases it through the abort path. A commit whose post-superblock cache flush fails still releases it on the success path and returns the flush error. A transaction holds it from begin until its commit or abort returns. Only one transaction can be active at a time.</li>
+    <li><strong>Reservation pool lock.</strong> <code>rp_lock</code> protects <code>rp_entries</code>, <code>rp_total_reserved</code>, <code>rp_last_chunk</code>, and <code>rp_last_bit</code>. It is taken in <code>apfs_resv_alloc</code>, <code>apfs_resv_abort</code>, <code>apfs_resv_free</code>, <code>apfs_resv_destroy</code>, <code>apfs_resv_is_reserved</code>, and the cleanup loop of <code>apfs_tx_commit</code>.</li>
+    <li><strong>Order.</strong> When both are held, the order is <code>am_lock</code> first, then <code>rp_lock</code>. <code>apfs_resv_alloc</code> is called with <code>am_lock</code> held through <code>apfs_tx_alloc_block</code>. A NULL-transaction call to <code>apfs_resv_alloc</code> takes only <code>rp_lock</code>, but no driver path makes one now, since <code>apfs_alloc_block</code> returns <code>EINVAL</code>.</li>
+    <li><strong>Space Manager reads.</strong> <code>apfs_resv_alloc</code> reads the Space Manager, chunk-info blocks, and bitmaps with <code>apfs_bread</code> while holding <code>rp_lock</code> (from line 908 onward). The buffers are released before <code>rp_lock</code> is dropped on the success path.</li>
+    <li><strong>Abort after commit started.</strong> <code>apfs_tx_abort</code> accepts the state <code>COMMITTING</code>, so an error in the middle of the commit releases <code>am_lock</code> through the abort path.</li>
+  </ul>
+</section>
+
+<section id="limits">
+  <h2>Limits and what is not implemented</h2>
+  <ul>
+    <li><strong>One transaction at a time.</strong> Every transaction takes <code>am_lock</code> for its whole life. The driver has no concurrent transactions.</li>
+    <li><strong>Silent skip of unreadable checkpoint maps.</strong> In <code>apfs_tx_begin</code> (lines 3821 to 3840), a descriptor block that fails <code>apfs_bread</code> or fails its checksum or type check is skipped without an error. The same applies to a block whose <code>cpm_count</code> exceeds the block capacity (line 3831). If that happens, the transaction starts with an incomplete mapping list, and the commit writes that list. Whether this can happen on a healthy container was not established.</li>
+    <li><strong>Silent skip of the whole inheritance step.</strong> If <code>desc_len</code> is larger than <code>am_desc_blocks</code>, the condition at line 3818 is false and no mapping is inherited. No error is returned.</li>
+    <li><strong>Mapping cap.</strong> <code>tx_mappings</code> has a fixed size, <code>APFS_TX_MAX_MAPPINGS</code> (16, apfs.h:558). Inheriting from the ring (line 3833) and adding a mapping (line 3901) both stop at that size. Inherited entries beyond the cap are dropped without an error.</li>
+    <li><strong>No XID overflow check.</strong> <code>tx_xid = am_checkpoint_xid + 1</code> (line 3800) is not checked for wrap. The spec says identifiers must not restart. No check was found in <code>apfs_tx_begin</code>.</li>
+    <li><strong>NULL-transaction reservations in the driver.</strong> <code>apfs_alloc_block</code> no longer reserves, so the driver's own code cannot create one through it. <code>apfs_resv_alloc</code> still accepts a NULL transaction handle, and a reservation made that way stays in <code>rp_entries</code> until <code>apfs_resv_free</code> is called for it. Removing that from <code>apfs_resv_alloc</code> is a separate change that has not been made.</li>
+    <li><strong>Two read-write gates.</strong> A degraded checkpoint refuses a read-write mount with <code>EROFS</code> (lines 321 to 335). A Space Manager that is not validated for writing only produces a warning (lines 344 to 348). The two checks do not behave the same way.</li>
+    <li><strong>Unchecked exclusion table.</strong> <code>apfs_resv_alloc</code> builds the exclusion table at line 842 and ignores failures from the optional internal-pool exclusions at lines 895 to 901.</li>
+  </ul>
+</section>
+
+<section id="open-questions">
+  <h2>Open questions</h2>
+  <ul>
+    <li>Whether anything outside <code>sys/fs/apfs/</code> calls <code>apfs_alloc_block</code>. It now returns <code>EINVAL</code>, so a caller would get an error rather than a leaked reservation.</li>
+    <li>Whether <code>apfs_resv_alloc</code> should reject a NULL transaction handle. Only the test-local copy of the allocator is still exercised with a NULL handle, in the test near line 5007 of <code>tests/fs/apfs/t_spaceman.c</code>.</li>
+    <li>Whether the write-path callers (<code>apfs_vop_write</code>, <code>apfs_vop_setattr</code>) can start a transaction on a read-only mount. The read-only test that would prevent it was not located in <code>apfs_vop_setattr</code>, and the entry check of <code>apfs_vop_write</code> was not read.</li>
+    <li>Whether the skipped descriptor blocks in <code>apfs_tx_begin</code> (lines 3821 to 3840) can occur on a container that passed the mount checks.</li>
+    <li>The body of <code>apfs_spaceman_tx_update</code>, which is called from the commit path at line 4568 (defined at apfs_subr.c:4171), is not covered here.</li>
+  </ul>
+</section>
+
+<section id="related">
+  <h2>Related pages</h2>
+  <ul>
+    <li><a href="commit-path.html">Commit path</a></li>
+    <li><a href="checkpoints.html">Checkpoints</a></li>
+    <li><a href="space-manager.html">Space manager</a></li>
+    <li><a href="object-model.html">Object model</a></li>
+    <li><a href="free-queue-and-reaper.html">Free queue and reaper</a></li>
+    <li><a href="read-only-vs-read-write.html">Read-only vs read-write</a></li>
+    <li><a href="mount-and-unmount.html">Mount and unmount lifecycle</a></li>
+    <li><a href="glossary.html">Glossary</a></li>
+  </ul>
+</section>
+
+</main>
+
+<footer>
+  <p><a href="../index.html">Back to APFS driver index</a></p>
+</footer>
+</body>
+</html>
