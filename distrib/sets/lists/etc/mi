@@ -176,6 +176,7 @@
 ./etc/rbootd.conf				etc-bootserver-etc
 ./etc/rc					etc-sys-rc
 ./etc/rc.conf					etc-sys-rc
+./etc/rc.d.blueberry/blueberry_user			etc-sys-rc
 ./etc/rc.d/CRITLOCALMOUNTED			etc-sys-rc
 ./etc/rc.d/DAEMON				etc-sys-rc
 ./etc/rc.d/DISKS				etc-sys-rc
