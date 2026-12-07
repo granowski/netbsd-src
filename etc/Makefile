@@ -326,7 +326,7 @@ install-etc-files: .PHONY .MAKE check_DESTDIR MAKEDEV
 			/dev/null ${DESTDIR}${file}; \
 	else true; fi
 .endfor
-.for subdir in . defaults autofs bluetooth iscsi mtree namedb pam.d powerd rc.d root skel ssh unbound X11/xinit/xinitrc.d
+.for subdir in . defaults autofs blueberry/rc.d bluetooth iscsi mtree namedb pam.d powerd rc.d root skel ssh unbound X11/xinit/xinitrc.d
 	${MAKEDIRTARGET} ${subdir} configinstall
 .endfor
 	${MAKEDIRTARGET} ${NETBSDSRCDIR}/external/bsd/dhcpcd/sbin/dhcpcd configinstall
@@ -705,7 +705,7 @@ snap_md_post: .PHONY check_DESTDIR check_RELEASEDIR snap_post
 clean:
 	-rm -rf ${CDROM.dir} ${CDROM.pathlist} ${OBSOLETE.dir}
 
-SUBDIR=	defaults rc.d pam.d mtree
+SUBDIR=	defaults blueberry/rc.d rc.d pam.d mtree
 
 .include <bsd.prog.mk>
 .include <bsd.subdir.mk>
