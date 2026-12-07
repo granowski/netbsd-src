@@ -35,6 +35,16 @@
 #define APFS_XID			1
 #define APFS_NEXT_XID		2
 #define NX_INCOMPAT_VERSION1		0x0000000000000002ULL
+#define GPT_SECTOR_SIZE		512
+#define GPT_SIGNATURE		"EFI PART"
+#define GPT_ENTRY_COUNT		128
+#define GPT_ENTRY_SIZE		128
+#define GPT_ENTRY_SECTORS	32
+#define GPT_ENTRIES_BYTES	(GPT_ENTRY_COUNT * GPT_ENTRY_SIZE)
+#define GPT_FIRST_LBA		40
+#define GPT_MBR_PART_OFF	446
+#define GPT_MBR_SIG_OFF		510
+#define GPT_TYPE_PROTECTIVE	0xee
 
 #define OBJ_CONTAINER_SUPERBLOCK	0x00000001
 #define OBJ_BTREE			0x00000002
@@ -320,15 +330,15 @@ apfs_set_checksum(void *block)
 	memcpy(o->cksum, &checksum, sizeof(checksum));
 }
 
+static off_t apfs_part_offset;
+
 static int
-write_block(int fd, uint64_t block_number, const void *buf)
+write_bytes(int fd, off_t offset, const void *buf, size_t len)
 {
 	const uint8_t *p = buf;
-	off_t offset = (off_t)(block_number * APFS_BLOCK_SIZE);
-	size_t remaining = APFS_BLOCK_SIZE;
 
-	while (remaining != 0) {
-		ssize_t n = pwrite(fd, p, remaining, offset);
+	while (len != 0) {
+		ssize_t n = pwrite(fd, p, len, offset);
 		if (n == -1) {
 			if (errno == EINTR)
 				continue;
@@ -340,9 +350,297 @@ write_block(int fd, uint64_t block_number, const void *buf)
 		}
 		p += n;
 		offset += n;
-		remaining -= (size_t)n;
+		len -= (size_t)n;
 	}
 	return 0;
+}
+
+static int
+read_bytes(int fd, off_t offset, void *buf, size_t len)
+{
+	uint8_t *p = buf;
+
+	while (len != 0) {
+		ssize_t n = pread(fd, p, len, offset);
+		if (n == -1) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		if (n == 0) {
+			errno = EIO;
+			return -1;
+		}
+		p += n;
+		offset += n;
+		len -= (size_t)n;
+	}
+	return 0;
+}
+
+static int
+write_block(int fd, uint64_t block_number, const void *buf)
+{
+	return write_bytes(fd, apfs_part_offset +
+	    (off_t)(block_number * APFS_BLOCK_SIZE), buf, APFS_BLOCK_SIZE);
+}
+
+typedef struct __attribute__((__packed__)) {
+	uint8_t		signature[8];
+	uint32_t	revision;
+	uint32_t	header_size;
+	uint32_t	header_crc;
+	uint32_t	reserved;
+	uint64_t	my_lba;
+	uint64_t	alternate_lba;
+	uint64_t	first_usable_lba;
+	uint64_t	last_usable_lba;
+	uint8_t		disk_guid[16];
+	uint64_t	entries_lba;
+	uint32_t	entry_count;
+	uint32_t	entry_size;
+	uint32_t	entries_crc;
+} gpt_header_t;
+
+typedef struct __attribute__((__packed__)) {
+	uint8_t		type_guid[16];
+	uint8_t		unique_guid[16];
+	uint64_t	first_lba;
+	uint64_t	last_lba;
+	uint64_t	attributes;
+	uint16_t	name[36];
+} gpt_entry_t;
+
+static const uint8_t gpt_apfs_type_guid[16] = {
+	0xef, 0x57, 0x34, 0x7c, 0x00, 0x00, 0xaa, 0x11,
+	0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec, 0xac
+};
+
+static uint32_t
+gpt_crc32(const void *buf, size_t len)
+{
+	const uint8_t *p = buf;
+	uint32_t crc = UINT32_MAX;
+
+	while (len-- != 0) {
+		crc ^= *p++;
+		for (int i = 0; i < 8; i++)
+			crc = (crc >> 1) ^ (0xedb88320U & (0U - (crc & 1)));
+	}
+	return ~crc;
+}
+
+static void
+gpt_make_mbr(uint8_t *sector, uint64_t total_sectors)
+{
+	uint8_t *e = sector + GPT_MBR_PART_OFF;
+	uint32_t start = htole32(1);
+	uint32_t count = htole32(total_sectors - 1 > UINT32_MAX ?
+	    UINT32_MAX : (uint32_t)(total_sectors - 1));
+
+	memset(sector, 0, GPT_SECTOR_SIZE);
+	e[1] = 0x00;
+	e[2] = 0x02;
+	e[3] = 0x00;
+	e[4] = GPT_TYPE_PROTECTIVE;
+	e[5] = 0xff;
+	e[6] = 0xff;
+	e[7] = 0xff;
+	memcpy(e + 8, &start, sizeof(start));
+	memcpy(e + 12, &count, sizeof(count));
+	sector[GPT_MBR_SIG_OFF] = 0x55;
+	sector[GPT_MBR_SIG_OFF + 1] = 0xaa;
+}
+
+static bool
+gpt_mbr_has_partitions(const uint8_t *sector)
+{
+	for (int i = 0; i < 4; i++) {
+		uint8_t type = sector[GPT_MBR_PART_OFF + i * 16 + 4];
+
+		if (type != 0 && type != GPT_TYPE_PROTECTIVE)
+			return true;
+	}
+	return false;
+}
+
+static void
+gpt_fill_header(gpt_header_t *h, uint64_t my_lba, uint64_t alt_lba,
+    uint64_t entries_lba, uint64_t total, const struct uuid *disk_uuid,
+    uint32_t entries_crc)
+{
+	memset(h, 0, sizeof(*h));
+	memcpy(h->signature, GPT_SIGNATURE, sizeof(h->signature));
+	h->revision = htole32(0x00010000);
+	h->header_size = htole32(sizeof(*h));
+	h->my_lba = htole64(my_lba);
+	h->alternate_lba = htole64(alt_lba);
+	h->first_usable_lba = htole64(GPT_ENTRY_SECTORS + 2);
+	h->last_usable_lba = htole64(total - (GPT_ENTRY_SECTORS + 2));
+	memcpy(h->disk_guid, disk_uuid, sizeof(h->disk_guid));
+	h->entries_lba = htole64(entries_lba);
+	h->entry_count = htole32(GPT_ENTRY_COUNT);
+	h->entry_size = htole32(GPT_ENTRY_SIZE);
+	h->entries_crc = htole32(entries_crc);
+	h->header_crc = 0;
+	h->header_crc = htole32(gpt_crc32(h, sizeof(*h)));
+}
+
+static bool
+gpt_header_crc_ok(const uint8_t *hsec, uint32_t hsize)
+{
+	uint8_t copy[GPT_SECTOR_SIZE];
+	uint32_t stored;
+
+	memcpy(copy, hsec, hsize);
+	memcpy(&stored, copy + 16, sizeof(stored));
+	memset(copy + 16, 0, sizeof(stored));
+	return le32toh(stored) == gpt_crc32(copy, hsize);
+}
+
+static int
+gpt_find_apfs(int fd, const uint8_t *hsec, uint64_t total,
+    off_t *offsetp, uint64_t *sizep)
+{
+	uint8_t copy[GPT_SECTOR_SIZE], entries[GPT_ENTRIES_BYTES];
+	gpt_header_t *h = (gpt_header_t *)copy;
+	uint32_t count, esize, hsize;
+
+	memcpy(copy, hsec, sizeof(copy));
+	hsize = le32toh(h->header_size);
+	if (hsize < sizeof(*h) || hsize > GPT_SECTOR_SIZE) {
+		warnx("invalid GPT header size");
+		return -1;
+	}
+	if (!gpt_header_crc_ok(copy, hsize)) {
+		warnx("corrupt GPT header; refusing to modify the partition table");
+		return -1;
+	}
+	count = le32toh(h->entry_count);
+	esize = le32toh(h->entry_size);
+	if (esize != GPT_ENTRY_SIZE || count == 0 || count > GPT_ENTRY_COUNT) {
+		warnx("unsupported GPT entry layout");
+		return -1;
+	}
+	if (read_bytes(fd, (off_t)(le64toh(h->entries_lba) * GPT_SECTOR_SIZE),
+	    entries, count * esize) == -1) {
+		warn("cannot read GPT entries");
+		return -1;
+	}
+	if (gpt_crc32(entries, count * esize) != le32toh(h->entries_crc)) {
+		warnx("corrupt GPT entries; refusing to modify the partition table");
+		return -1;
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		gpt_entry_t *e = (gpt_entry_t *)(entries + i * esize);
+		uint64_t first, last;
+
+		if (memcmp(e->type_guid, gpt_apfs_type_guid,
+		    sizeof(e->type_guid)) != 0)
+			continue;
+		first = le64toh(e->first_lba);
+		last = le64toh(e->last_lba);
+		if (last < first || last >= total ||
+		    (first * GPT_SECTOR_SIZE) % APFS_BLOCK_SIZE != 0 ||
+		    ((last - first + 1) * GPT_SECTOR_SIZE) % APFS_BLOCK_SIZE != 0) {
+			warnx("APFS partition is misaligned or out of range");
+			return -1;
+		}
+		*offsetp = (off_t)(first * GPT_SECTOR_SIZE);
+		*sizep = (last - first + 1) * GPT_SECTOR_SIZE;
+		return 0;
+	}
+	warnx("existing GPT has no APFS partition; refusing to modify the "
+	    "partition table");
+	return -1;
+}
+
+static int
+gpt_create(int fd, uint64_t total, off_t *offsetp, uint64_t *sizep)
+{
+	uint8_t mbr[GPT_SECTOR_SIZE], primary[GPT_SECTOR_SIZE];
+	uint8_t backup[GPT_SECTOR_SIZE], entries[GPT_ENTRIES_BYTES];
+	gpt_header_t h;
+	gpt_entry_t *e = (gpt_entry_t *)entries;
+	struct uuid disk_uuid, part_uuid;
+	uint64_t first = GPT_FIRST_LBA;
+	uint64_t last_usable = total - (GPT_ENTRY_SECTORS + 2);
+	uint64_t part_sectors, last, entries_crc;
+	const char *name = "APFS";
+
+	part_sectors = (last_usable - first + 1) & ~(uint64_t)7;
+	last = first + part_sectors - 1;
+	if (part_sectors / (APFS_BLOCK_SIZE / GPT_SECTOR_SIZE) < APFS_MIN_BLOCKS) {
+		warnx("device is too small for an APFS partition");
+		return -1;
+	}
+	if (uuidgen(&disk_uuid, 1) == -1 || uuidgen(&part_uuid, 1) == -1) {
+		warn("uuidgen");
+		return -1;
+	}
+
+	memset(entries, 0, sizeof(entries));
+	memcpy(e->type_guid, gpt_apfs_type_guid, sizeof(e->type_guid));
+	memcpy(e->unique_guid, &part_uuid, sizeof(e->unique_guid));
+	e->first_lba = htole64(first);
+	e->last_lba = htole64(last);
+	for (size_t i = 0; name[i] != '\0'; i++)
+		e->name[i] = htole16((uint16_t)name[i]);
+	entries_crc = gpt_crc32(entries, sizeof(entries));
+
+	gpt_make_mbr(mbr, total);
+	gpt_fill_header(&h, 1, total - 1, 2, total, &disk_uuid,
+	    (uint32_t)entries_crc);
+	memset(primary, 0, sizeof(primary));
+	memcpy(primary, &h, sizeof(h));
+	gpt_fill_header(&h, total - 1, 1, total - (GPT_ENTRY_SECTORS + 1), total,
+	    &disk_uuid, (uint32_t)entries_crc);
+	memset(backup, 0, sizeof(backup));
+	memcpy(backup, &h, sizeof(h));
+
+	if (write_bytes(fd, 2 * GPT_SECTOR_SIZE, entries, sizeof(entries)) == -1 ||
+	    write_bytes(fd, (off_t)((total - (GPT_ENTRY_SECTORS + 1)) *
+	    GPT_SECTOR_SIZE), entries, sizeof(entries)) == -1 ||
+	    write_bytes(fd, GPT_SECTOR_SIZE, primary, sizeof(primary)) == -1 ||
+	    write_bytes(fd, (off_t)((total - 1) * GPT_SECTOR_SIZE), backup,
+	    sizeof(backup)) == -1 ||
+	    write_bytes(fd, 0, mbr, sizeof(mbr)) == -1 || fsync(fd) == -1) {
+		warn("cannot write GPT");
+		return -1;
+	}
+
+	printf("Created GPT with APFS partition at sector %llu (%llu sectors)\n",
+	    (unsigned long long)first, (unsigned long long)part_sectors);
+	*offsetp = (off_t)(first * GPT_SECTOR_SIZE);
+	*sizep = part_sectors * GPT_SECTOR_SIZE;
+	return 0;
+}
+
+static int
+gpt_apfs_partition(int fd, uint64_t media_size, off_t *offsetp,
+    uint64_t *sizep)
+{
+	uint8_t mbr[GPT_SECTOR_SIZE], hdr[GPT_SECTOR_SIZE];
+	uint64_t total = media_size / GPT_SECTOR_SIZE;
+
+	if (total < GPT_FIRST_LBA + GPT_ENTRY_SECTORS + 2 +
+	    APFS_MIN_BLOCKS * (APFS_BLOCK_SIZE / GPT_SECTOR_SIZE)) {
+		warnx("device is too small for a GPT and an APFS partition");
+		return -1;
+	}
+	if (read_bytes(fd, 0, mbr, sizeof(mbr)) == -1 ||
+	    read_bytes(fd, GPT_SECTOR_SIZE, hdr, sizeof(hdr)) == -1) {
+		warn("cannot read partition table");
+		return -1;
+	}
+	if (memcmp(hdr, GPT_SIGNATURE, sizeof(((gpt_header_t *)0)->signature)) == 0)
+		return gpt_find_apfs(fd, hdr, total, offsetp, sizep);
+	if (mbr[GPT_MBR_SIG_OFF] == 0x55 && mbr[GPT_MBR_SIG_OFF + 1] == 0xaa &&
+	    gpt_mbr_has_partitions(mbr)) {
+		warnx("device has an MBR partition table; refusing to overwrite it");
+		return -1;
+	}
+	return gpt_create(fd, total, offsetp, sizep);
 }
 
 static int
@@ -756,7 +1054,7 @@ int
 main(int argc, char *argv[])
 {
 	struct stat st;
-	uint64_t media_size, block_count;
+	uint64_t media_size, part_size, block_count, tail_bytes;
 	const char *volname = "Untitled";
 	int ch, fd, rv;
 
@@ -781,20 +1079,23 @@ main(int argc, char *argv[])
 		err(EXIT_FAILURE, "cannot stat %s", argv[0]);
 	if (get_media_size(fd, &st, &media_size) == -1)
 		err(EXIT_FAILURE, "cannot determine media size of %s", argv[0]);
-	if (media_size % APFS_BLOCK_SIZE != 0) {
-		warnx("target size must be a multiple of %u bytes",
-		    APFS_BLOCK_SIZE);
-		(void)close(fd);
-		return EXIT_FAILURE;
-	}
-	block_count = media_size / APFS_BLOCK_SIZE;
+	if (gpt_apfs_partition(fd, media_size, &apfs_part_offset,
+	    &part_size) == -1)
+		errx(EXIT_FAILURE, "cannot prepare an APFS partition on %s",
+		    argv[0]);
+	block_count = part_size / APFS_BLOCK_SIZE;
+	tail_bytes = part_size % APFS_BLOCK_SIZE;
 	rv = format_apfs(fd, block_count, volname);
 	if (close(fd) == -1 && rv == 0)
 		err(EXIT_FAILURE, "cannot close %s", argv[0]);
-	if (rv == 0)
+	if (rv == 0) {
 		printf("Created APFS container with volume \"%s\" on %s "
 		    "(%llu blocks, %u-byte blocks)\n", volname, argv[0],
 		    (unsigned long long)block_count, APFS_BLOCK_SIZE);
+		if (tail_bytes != 0)
+			printf("ignoring %llu trailing bytes not used by the "
+			    "container\n", (unsigned long long)tail_bytes);
+	}
 	return rv == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
