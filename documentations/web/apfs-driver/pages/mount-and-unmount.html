@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>APFS Driver: Mount and Unmount Lifecycle</title>
+  <link rel="stylesheet" href="../../style.css">
+</head>
+<body>
+<header>
+  <h1>Mount and Unmount Lifecycle</h1>
+  <p>NetBSD APFS driver: <code>apfs_mount</code>, <code>apfs_unmount</code>, and the sync path.</p>
+  <nav>
+    <a href="../index.html">Back to APFS driver index</a>
+  </nav>
+</header>
+
+<main>
+
+<section id="apple-reference">
+  <h2>Apple reference concept</h2>
+  <p>
+    The Apple File System Reference (<code>apfs_ref.txt</code>, container chapter) describes mounting under the heading
+    <strong>Mounting an Apple File System Partition</strong> (pp. 26 to 27). The steps that matter for this page are:
+  </p>
+  <ul>
+    <li>Step 5: read the ephemeral objects listed in the checkpoint. The spec says: "If any of the ephemeral objects is malformed, the checkpoint that contains that object is malformed; go back to the previous step and mount from an older checkpoint."</li>
+    <li>Step 5 note (p. 27): "The details of this step vary. For example, if you're mounting the partition read-only and performance isn't a consideration, you can skip this step and read from the checkpoint every time you need to access an ephemeral object."</li>
+    <li>Step 6: "Locate the container object map using the <code>nx_omap_oid</code> field of the container superblock."</li>
+    <li>Step 7: "Read the list of volumes from the <code>nx_fs_oid</code> field of the container superblock."</li>
+    <li>Steps 8 and 9: resolve each volume superblock and its root tree through the object map, using <code>apfs_root_tree_oid</code> and <code>apfs_omap_oid</code>.</li>
+  </ul>
+  <p>
+    The container superblock fields that carry feature state are <code>nx_features</code>, <code>nx_readonly_compatible_features</code>, and <code>nx_incompatible_features</code> (p. 27). The mount code read for this page does not check any of them (see Known limitations). The spec text on how to treat unsupported features was not yet located in the reference copy and is not quoted here.
+  </p>
+</section>
+
+<section id="on-disk-structures">
+  <h2>On-disk structures</h2>
+  <p>Field names and sizes are taken from <code>sys/fs/apfs/apfs.h</code>. Sizes are for the fields as declared (little-endian on disk).</p>
+  <table>
+    <thead>
+      <tr><th>Struct</th><th>Field</th><th>Type</th><th>Size (bytes)</th><th>Used by mount for</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>obj_phys_t</code></td><td><code>o_cksum</code></td><td><code>uint8_t[MAX_CKSUM_SIZE]</code></td><td>8</td><td>Fletcher-64 check (see <a href="checksums-and-object-types.html">checksums and object types</a>)</td></tr>
+      <tr><td><code>obj_phys_t</code></td><td><code>o_oid</code>, <code>o_xid</code></td><td><code>oid_t</code>, <code>xid_t</code></td><td>8 + 8</td><td>Object identity and transaction</td></tr>
+      <tr><td><code>obj_phys_t</code></td><td><code>o_type</code>, <code>o_subtype</code></td><td><code>uint32_t</code></td><td>4 + 4</td><td>Type check (<code>OBJECT_TYPE_MASK</code>)</td></tr>
+      <tr><td><code>nx_superblock_t</code></td><td><code>nx_o</code></td><td><code>obj_phys_t</code></td><td>32</td><td>Header of block 0 copy and checkpoint copy</td></tr>
+      <tr><td><code>nx_superblock_t</code></td><td><code>nx_magic</code></td><td><code>uint32_t</code></td><td>4</td><td>Must equal <code>NX_MAGIC</code> (<code>0x4253584e</code>)</td></tr>
+      <tr><td><code>nx_superblock_t</code></td><td><code>nx_block_size</code></td><td><code>uint32_t</code></td><td>4</td><td>Container block size, 4096 to 65536</td></tr>
+      <tr><td><code>nx_superblock_t</code></td><td><code>nx_block_count</code></td><td><code>uint64_t</code></td><td>8</td><td>Reported as <code>f_blocks</code></td></tr>
+      <tr><td><code>nx_superblock_t</code></td><td><code>nx_xp_desc_base</code>, <code>nx_xp_desc_len</code>, <code>nx_xp_desc_index</code></td><td><code>paddr_t</code>, <code>uint32_t</code></td><td>8 + 4 + 4</td><td>Checkpoint ring location (<a href="checkpoints.html">checkpoints</a>)</td></tr>
+      <tr><td><code>nx_superblock_t</code></td><td><code>nx_omap_oid</code></td><td><code>oid_t</code></td><td>8</td><td>Container object map</td></tr>
+      <tr><td><code>nx_superblock_t</code></td><td><code>nx_max_file_systems</code></td><td><code>uint32_t</code></td><td>4</td><td>Checked against <code>NX_MAX_FILE_SYSTEMS</code> (100)</td></tr>
+      <tr><td><code>nx_superblock_t</code></td><td><code>nx_fs_oid[NX_MAX_FILE_SYSTEMS]</code></td><td><code>oid_t[100]</code></td><td>800</td><td>Volume slots scanned at mount</td></tr>
+      <tr><td><code>apfs_superblock_t</code></td><td><code>apfs_o</code>, <code>apfs_magic</code></td><td><code>obj_phys_t</code>, <code>uint32_t</code></td><td>32 + 4</td><td>Must equal <code>APFS_MAGIC</code> (<code>0x42535041</code>)</td></tr>
+      <tr><td><code>apfs_superblock_t</code></td><td><code>apfs_fs_flags</code></td><td><code>uint64_t</code></td><td>8</td><td>Requires <code>APFS_FS_UNENCRYPTED</code> (<code>0x1</code>)</td></tr>
+      <tr><td><code>apfs_superblock_t</code></td><td><code>apfs_omap_oid</code>, <code>apfs_root_tree_oid</code></td><td><code>oid_t</code></td><td>8 + 8</td><td>Volume object map and root file-system tree</td></tr>
+      <tr><td><code>apfs_superblock_t</code></td><td><code>apfs_incompatible_features</code></td><td><code>uint64_t</code></td><td>8</td><td>Tested for <code>APFS_INCOMPAT_SEALED_VOLUME</code> (<code>0x20</code>)</td></tr>
+      <tr><td><code>apfs_superblock_t</code></td><td><code>apfs_role</code></td><td><code>uint16_t</code></td><td>2</td><td>Must be <code>APFS_VOL_ROLE_SYSTEM</code> for a sealed volume</td></tr>
+      <tr><td><code>apfs_superblock_t</code></td><td><code>apfs_integrity_meta_oid</code>, <code>apfs_fext_tree_oid</code></td><td><code>oid_t</code></td><td>8 + 8</td><td>Sealed-volume metadata (see <a href="snapshots-clones-encryption-status.html">snapshots, clones, encryption status</a>)</td></tr>
+      <tr><td><code>apfs_superblock_t</code></td><td><code>apfs_fs_reserve_block_count</code></td><td><code>uint64_t</code></td><td>8</td><td>Used as both <code>f_bfree</code> and <code>f_bavail</code> in <code>apfs_statvfs</code></td></tr>
+    </tbody>
+  </table>
+  <p>
+    The in-memory mount state is <code>struct apfsmount</code> (allocated with <code>kmem_zalloc</code>). The fields this page relies on are <code>am_nx</code> (a copy of the container superblock), <code>am_sb</code> (a copy of the selected volume superblock), <code>am_checkpoint_xid</code>, <code>am_checkpoint_degraded</code>, <code>am_block_size</code>, <code>am_block_shift</code>, <code>am_devvp</code>, <code>am_dev</code>, <code>am_lock</code>, and <code>am_sealed</code>.
+  </p>
+</section>
+
+<section id="netbsd-implementation">
+  <h2>NetBSD implementation</h2>
+
+  <h3>Entry points</h3>
+  <p>
+    <code>apfs_vfsops</code> (<code>sys/fs/apfs/apfs_vfsops.c</code>, line 29) binds <code>.vfs_mount = apfs_mount</code>, <code>.vfs_unmount = apfs_unmount</code>, <code>.vfs_sync = apfs_sync</code>, and <code>.vfs_start = apfs_start</code>. <code>apfs_start</code> (line 543) returns 0 and does nothing.
+  </p>
+
+  <h3>Mount call flow (<code>apfs_mount</code>, lines 164 to 540)</h3>
+  <ol>
+    <li>Argument checks, lines 178 to 185: <code>args</code> must be non-NULL and <code>*data_len</code> must be at least <code>sizeof *args</code>.</li>
+    <li>Rejects <code>MNT_UPDATE</code> with <code>EOPNOTSUPP</code>, lines 187 to 188. A remount is not supported; the volume must be unmounted and mounted again.</li>
+    <li>Resolves the device with <code>namei_simple_user</code>, lines 191 to 196, and requires <code>VBLK</code> and a <code>bdevsw</code> entry, lines 198 to 209.</li>
+    <li>Chooses open mode. <code>FREAD</code> always; <code>FWRITE</code> added unless <code>MNT_RDONLY</code> is set, lines 212 to 214. The device is opened under <code>vn_lock(LK_EXCLUSIVE)</code> with <code>VOP_OPEN</code>, lines 216 to 224.</li>
+    <li>Reads APFS block 0 as 4096 bytes with <code>bread</code>, lines 227 to 232. Checks <code>nx_magic</code> (lines 235 to 241) and the object type (lines 243 to 249). Validates <code>nx_block_size</code> is between 4096 and 65536 and a multiple of <code>DEV_BSIZE</code>, lines 251 to 259.</li>
+    <li>If the block size is not 4096, re-reads the full superblock at the real size, lines 261 to 271, and repeats the magic and type checks, lines 272 to 280.</li>
+    <li>Verifies the container checksum with <code>apfs_fletcher64</code> over <code>block_size</code> bytes, lines 281 to 288, and checks <code>nx_max_file_systems</code>, lines 289 to 296.</li>
+    <li>Allocates <code>amp</code>, copies the container superblock into <code>amp-&gt;am_nx</code>, initializes <code>am_lock</code> and the reservation pool (<code>apfs_resv_init</code>), lines 298 to 309.</li>
+    <li>Calls <code>apfs_select_checkpoint(amp)</code>, line 312. On failure the allocation is freed and the device is closed, lines 313 to 320. The body of <code>apfs_select_checkpoint</code> is defined outside <code>apfs_vfsops.c</code> and was not read for this page.</li>
+    <li>Degraded checkpoint gate, lines 321 to 335: if <code>am_checkpoint_degraded</code> is set and the mount is read-write, the mount fails with <code>EROFS</code>; if read-only, a warning is printed and the mount continues.</li>
+    <li>Space Manager validation, lines 340 to 348: <code>apfs_validate_spaceman</code> is called. A failure only prints a message; a read-write mount continues even when <code>am_spaceman_write_safe</code> is false.</li>
+    <li>Volume search, lines 354 to 491: loops over <code>max_file_systems</code> slots. For each nonzero <code>nx_fs_oid[i]</code>, it resolves the volume superblock via <code>apfs_omap_lookup</code>, validates checksum, <code>o_oid</code>, <code>OBJ_FS</code>, and <code>APFS_MAGIC</code> (lines 382 to 396), copies it to <code>amp-&gt;am_sb</code> (line 398), and then:
+      <ul>
+        <li>rejects encrypted volumes (<code>APFS_FS_UNENCRYPTED</code> clear) with <code>EOPNOTSUPP</code>, lines 401 to 408;</li>
+        <li>calls <code>apfs_load_integrity</code> (line 410, defined at lines 77 to 161) to load sealed-volume metadata;</li>
+        <li>resolves and reads the root file-system tree node, lines 420 to 431, and validates its header, flags, and (for hashed trees) its root hash, lines 434 to 486.</li>
+      </ul>
+      The first slot that passes all checks ends the loop with <code>error = 0</code>, line 490.
+    </li>
+    <li>Sealed read-write refusal, lines 506 to 513: a sealed volume requested read-write fails with <code>EROFS</code>.</li>
+    <li>Publishes the mount: sets <code>mp-&gt;mnt_data = amp</code>, <code>f_namemax = 255</code>, <code>mnt_fs_bshift</code>, <code>MNT_LOCAL</code>, and calls <code>vfs_getnewfsid</code>, lines 515 to 520, then <code>set_statvfs_info</code>, lines 522 to 530.</li>
+    <li>Failure exit <code>error_close</code>, lines 534 to 539: <code>VOP_CLOSE</code> with the same <code>mode</code> used at open, then <code>vrele(devvp)</code>.</li>
+  </ol>
+
+  <h3>Unmount call flow (<code>apfs_unmount</code>, lines 549 to 578)</h3>
+  <ol>
+    <li><code>MNT_FORCE</code> maps to <code>FORCECLOSE</code>, lines 555 to 556.</li>
+    <li>If the mount is read-write (<code>MNT_RDONLY</code> clear), calls <code>apfs_vfsops_sync(mp, MNT_WAIT, cred)</code>, lines 558 to 559. A failure is kept in <code>sync_error</code> and logged with <code>printf</code>, lines 560 to 562.</li>
+    <li>Calls <code>apfs_cache_flush(amp)</code>, line 565, in both read-only and read-write mounts. The call is not inside the <code>MNT_RDONLY</code> test. <code>apfs_cache_flush</code> (<code>apfs_subr.c</code>, lines 175 to 188) issues <code>DIOCCACHESYNC</code> on <code>am_devvp</code> with <code>VOP_IOCTL</code>. A failure is kept in <code>flush_error</code> and logged, lines 566 to 568.</li>
+    <li>Refusal check, after the flush and before <code>vflush</code>. If either the sync or the flush failed and <code>MNT_FORCE</code> is not set, the function traces the refusal and returns the error. The volume stays mounted and the device stays open. A forced unmount logs the failure and continues.</li>
+    <li><code>vflush(mp, NULLVP, flags)</code>, after the refusal check. If this fails, the function returns the error and the device stays open.</li>
+    <li>Closes the device under <code>LK_EXCLUSIVE</code>: <code>VOP_CLOSE</code> with <code>FREAD</code> for read-only mounts and <code>FREAD|FWRITE</code> otherwise, lines 567 to 569.</li>
+    <li>Releases <code>am_devvp</code> (<code>vrele</code>), destroys the reservation pool, destroys <code>am_lock</code>, frees <code>amp</code>, and clears <code>mp-&gt;mnt_data</code>, lines 571 to 577.</li>
+  </ol>
+
+  <h3>Sync path (<code>apfs_vfsops_sync</code>, lines 608 to 639; <code>apfs_sync</code>, lines 641 to 645)</h3>
+  <ol>
+    <li><code>apfs_sync</code> delegates directly to <code>apfs_vfsops_sync</code>.</li>
+    <li>Returns 0 when <code>amp</code> is NULL or the mount is read-only, lines 614 to 618.</li>
+    <li>Reads <code>am_resv_pool.rp_total_reserved</code> under <code>rp_lock</code>, lines 620 to 622. If nonzero, begins and commits a transaction with <code>apfs_tx_begin</code> and <code>apfs_tx_commit</code>, lines 624 to 630.</li>
+    <li>Flushes the device with <code>VOP_FSYNC(FSYNC_WAIT)</code> under <code>LK_EXCLUSIVE</code> on <code>am_devvp</code>, lines 632 to 636.</li>
+  </ol>
+
+  <h3>Locking summary</h3>
+  <ul>
+    <li><code>am_devvp</code> is locked <code>LK_EXCLUSIVE</code> around <code>VOP_OPEN</code>, <code>VOP_CLOSE</code>, and <code>VOP_FSYNC</code>.</li>
+    <li><code>am_resv_pool.rp_lock</code> protects the reservation counter read in sync.</li>
+    <li><code>am_lock</code> is initialized at mount and destroyed at unmount; the mount and unmount paths in this file do not take it around the fields they read.</li>
+  </ul>
+
+  <figure>
+    <img src="../images/mount-checkpoint-selection.svg" alt="Flow from device open through container superblock check, checkpoint selection, volume search and root tree check, to published mount">
+    <figcaption>Mount-time flow in <code>apfs_mount</code>. Read-only and read-write exits are shown separately.</figcaption>
+  </figure>
+</section>
+
+<section id="read-only-vs-read-write">
+  <h2>Read-only vs read-write behavior</h2>
+  <p>
+    The mount-level decisions are summarized here; the full data-path comparison is on the <a href="read-only-vs-read-write.html">read-only vs read-write page</a>.
+  </p>
+  <table>
+    <thead>
+      <tr><th>Condition</th><th>Read-only (<code>MNT_RDONLY</code>)</th><th>Read-write</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Device open mode</td><td><code>FREAD</code></td><td><code>FREAD | FWRITE</code></td></tr>
+      <tr><td>Degraded checkpoint (missing ephemeral objects)</td><td>Warning, mount continues</td><td><code>EROFS</code>, mount fails</td></tr>
+      <tr><td>Space Manager validation failure</td><td>Warning</td><td>Warning, mount continues (see limitations)</td></tr>
+      <tr><td>Sealed volume</td><td>Mount continues only if the root tree is hashed and its root node hash matches the sealed root hash (lines 443 to 459)</td><td><code>EROFS</code>, mount fails (lines 506 to 513)</td></tr>
+      <tr><td>Unmount sync</td><td>Skipped</td><td><code>apfs_vfsops_sync(MNT_WAIT)</code>. A failure is logged, and a non-forced unmount is refused with that error</td></tr>
+      <tr><td>Unmount cache flush (<code>apfs_cache_flush</code>, line 565)</td><td>Called</td><td>Called. A failure is logged, and a non-forced unmount is refused with that error</td></tr>
+      <tr><td>Sync (<code>apfs_vfsops_sync</code>)</td><td>Returns 0 immediately</td><td>Commits pending reservations, then <code>VOP_FSYNC</code></td></tr>
+      <tr><td>Remount (<code>MNT_UPDATE</code>)</td><td colspan="2"><code>EOPNOTSUPP</code> in both cases</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section id="known-limitations">
+  <h2>Known limitations and open questions</h2>
+  <ul>
+    <li><strong>Feature flags are not checked in the mount path.</strong> <code>apfs_mount</code> (lines 164 to 540) does not read <code>nx_features</code>, <code>nx_readonly_compatible_features</code>, <code>nx_incompatible_features</code>, or the volume's <code>apfs_features</code> or <code>apfs_readonly_compatible_features</code>. The only volume feature gate it applies is <code>apfs_incompatible_features</code> with <code>APFS_INCOMPAT_SEALED_VOLUME</code>, inside <code>apfs_load_integrity</code> (lines 86 to 92). The spec's read-only-compatible rule (mount read-only) is therefore not implemented at mount time.</li>
+    <li><strong>Space Manager failure does not block read-write.</strong> Lines 344 to 348 allow a read-write mount when <code>apfs_validate_spaceman</code> fails or <code>am_spaceman_write_safe</code> is false; they print a warning only.</li>
+    <li><strong>Encrypted volumes are rejected.</strong> Lines 401 to 408 skip any volume without <code>APFS_FS_UNENCRYPTED</code> (<code>0x1</code>), setting <code>EOPNOTSUPP</code>; the loop then tries later slots. The mount path has no keybag or key handling. See <a href="snapshots-clones-encryption-status.html">snapshots, clones, encryption status</a>.</li>
+    <li><strong>Remount is unsupported.</strong> <code>MNT_UPDATE</code> returns <code>EOPNOTSUPP</code>, so changing a volume from read-only to read-write requires unmount and mount.</li>
+    <li><strong>Sync error at unmount is logged and can refuse the unmount.</strong> <code>apfs_unmount</code> calls <code>apfs_vfsops_sync(mp, MNT_WAIT, l-&gt;l_cred)</code> at line 559 only on read-write mounts. A failure is logged. A non-forced unmount returns the error and stays mounted; a forced unmount proceeds.</li>
+    <li><strong>Cache flush error at unmount is logged and can refuse the unmount.</strong> <code>apfs_unmount</code> calls <code>apfs_cache_flush(amp)</code> at line 565 for both read-only and read-write mounts. A failure is logged. A non-forced unmount returns the error and stays mounted; a forced unmount proceeds. <code>apfs_cache_flush</code> (<code>apfs_subr.c</code> line 186) prints its own <code>DIOCCACHESYNC</code> error as well.</li>
+    <li><strong>Sync does not walk vnodes.</strong> <code>apfs_vfsops_sync</code> (lines 608 to 639) commits pending reservations, if any, then calls <code>VOP_FSYNC</code> on <code>am_devvp</code>. It does not iterate the mount's vnode list, and it ignores its <code>waitfor</code> argument. Whether dirty file data reaches disk before <code>vflush</code> in <code>apfs_unmount</code> is not established by this reading; see the <a href="vfs-vnode-ops.html">VFS vnode operations page</a>.</li>
+    <li><strong>Only the first valid volume is mounted.</strong> The loop at lines 354 to 491 breaks at the first slot that passes all checks; other volumes in the container are ignored. If no slot passes, the last slot's error is returned (lines 497 to 504).</li>
+    <li><strong>Failure after publish.</strong> If <code>set_statvfs_info</code> fails (lines 522 to 530), the code frees <code>amp</code>, sets <code>mp-&gt;mnt_data</code> to NULL, and jumps to <code>error_close</code>. The <code>MNT_LOCAL</code> flag and the new fsid set earlier (lines 515 to 520) are not undone.</li>
+    <li><strong>Unverified helpers.</strong> <code>apfs_select_checkpoint</code> and <code>apfs_validate_spaceman</code> are called from this file but their bodies were not read for this page. Their behavior is described only as far as the call sites show. <code>apfs_cache_flush</code> was read (see the unmount call flow above).</li>
+  </ul>
+</section>
+
+<section id="related">
+  <h2>Related pages</h2>
+  <ul>
+    <li><a href="container-superblock.html">Container superblock</a></li>
+    <li><a href="checkpoints.html">Checkpoints</a></li>
+    <li><a href="object-maps.html">Object maps</a></li>
+    <li><a href="space-manager.html">Space manager</a></li>
+    <li><a href="volume-superblock.html">Volume superblock</a></li>
+    <li><a href="filesystem-tree.html">File-system tree</a></li>
+    <li><a href="commit-path.html">Commit path</a></li>
+    <li><a href="read-only-vs-read-write.html">Read-only vs read-write</a></li>
+    <li><a href="checksums-and-object-types.html">Checksums and object types</a></li>
+    <li><a href="testing.html">Testing</a></li>
+    <li><a href="glossary.html">Glossary</a></li>
+  </ul>
+</section>
+
+</main>
+
+<footer>
+  <p><a href="../index.html">Back to APFS driver index</a></p>
+</footer>
+</body>
+</html>

@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>APFS Driver: Checksums and Object Types</title>
+  <link rel="stylesheet" href="../../style.css">
+</head>
+<body>
+<header>
+  <h1>Checksums and Object Types</h1>
+  <p>NetBSD APFS driver: the object header, the Fletcher-64 checksum, and the object type and storage fields that the driver checks on read and sets on write.</p>
+  <nav>
+    <a href="../index.html">Back to APFS driver index</a>
+  </nav>
+</header>
+
+<main>
+
+<section id="apple-reference">
+  <h2>Apple reference concept</h2>
+  <p>
+    Every APFS on-disk object starts with the same 32-byte header, <code>obj_phys_t</code>. The header holds an 8-byte
+    checksum, the object identifier (OID), the transaction identifier (XID), a 32-bit type, and a 32-bit subtype. The
+    checksum covers the whole block, and the type field carries both the object type and the storage class. Storage is
+    ephemeral, physical, or virtual, and the reference describes how each class is resolved through the object maps and
+    the checkpoint.
+  </p>
+  <p>
+    The checksum algorithm, the reserved bit layout of the type field, and the storage classes are the parts this page
+    checks against the driver. The spec page numbers were not recorded in this pass; see the open questions.
+  </p>
+</section>
+
+<section id="on-disk-structures">
+  <h2>On-disk structures</h2>
+  <p>
+    The header is <code>obj_phys_t</code>, declared in <code>sys/fs/apfs/apfs.h</code> at lines 54 to 60, and is not packed.
+    Its fields, in order, are:
+  </p>
+  <table>
+    <thead>
+      <tr><th>Field</th><th>Type</th><th>Offset</th><th>Size</th><th>Meaning</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>o_cksum</code></td><td><code>uint8_t[MAX_CKSUM_SIZE]</code></td><td>0</td><td>8</td><td>Fletcher-64 checksum of the block, stored little-endian</td></tr>
+      <tr><td><code>o_oid</code></td><td><code>oid_t</code></td><td>8</td><td>8</td><td>Object identifier</td></tr>
+      <tr><td><code>o_xid</code></td><td><code>xid_t</code></td><td>16</td><td>8</td><td>Transaction identifier that wrote the object</td></tr>
+      <tr><td><code>o_type</code></td><td><code>uint32_t</code></td><td>24</td><td>4</td><td>Object type in the low 16 bits (<code>OBJECT_TYPE_MASK</code>), flags in the high 16 bits (<code>OBJECT_TYPE_FLAGS_MASK</code>), with the storage class in the top two bits</td></tr>
+      <tr><td><code>o_subtype</code></td><td><code>uint32_t</code></td><td>28</td><td>4</td><td>Subtype, used for B-tree nodes to name the tree type they belong to</td></tr>
+    </tbody>
+  </table>
+  <p>
+    The offsets and sizes follow from the declaration: 8 + 8 + 8 + 4 + 4 = 32 bytes. The driver's <code>apfs_obj_init</code>
+    writes the fields little-endian, so the layout above is the on-disk layout.
+  </p>
+
+  <h3>Type values used by the driver</h3>
+  <p>
+    The values are defined in <code>sys/fs/apfs/apfs.h</code> at lines 66 to 80. The driver uses these:
+  </p>
+  <table>
+    <thead>
+      <tr><th>Define</th><th>Value</th><th>Used for</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>OBJ_CONTAINER_SUPERBLOCK</code></td><td><code>0x1</code></td><td>Container superblock (<code>nx_superblock_t</code>)</td></tr>
+      <tr><td><code>OBJ_BTREE</code></td><td><code>0x2</code></td><td>B-tree root object</td></tr>
+      <tr><td><code>OBJ_BTREE_NODE</code></td><td><code>0x3</code></td><td>B-tree non-root node</td></tr>
+      <tr><td><code>OBJ_SPACEMAN</code></td><td><code>0x5</code></td><td>Space Manager (<code>spaceman_phys_t</code>)</td></tr>
+      <tr><td><code>OBJ_SPACEMAN_CAB</code></td><td><code>0x6</code></td><td>Chunk-address block</td></tr>
+      <tr><td><code>OBJ_SPACEMAN_CIB</code></td><td><code>0x7</code></td><td>Chunk-info block</td></tr>
+      <tr><td><code>OBJ_SPACEMAN_BITMAP</code></td><td><code>0x8</code></td><td>Allocation bitmap block</td></tr>
+      <tr><td><code>OBJECT_TYPE_SPACEMAN_FREE_QUEUE</code></td><td><code>0x9</code></td><td>Free-queue B-tree root (see the <a href="free-queue-and-reaper.html">free queue page</a>)</td></tr>
+      <tr><td><code>OBJ_OMAP</code></td><td><code>0xb</code></td><td>Object map (see the <a href="object-maps.html">object maps page</a>)</td></tr>
+      <tr><td><code>OBJ_CHECKPOINT_MAP</code></td><td><code>0xc</code></td><td>Checkpoint map block (see the <a href="checkpoints.html">checkpoints page</a>)</td></tr>
+      <tr><td><code>OBJ_FS</code></td><td><code>0xd</code></td><td>Volume superblock</td></tr>
+      <tr><td><code>OBJ_FSTREE</code></td><td><code>0xe</code></td><td>Filesystem tree root</td></tr>
+    </tbody>
+  </table>
+  <p>
+    The storage class is in the top two bits: <code>OBJ_EPHEMERAL</code> (<code>0x80000000</code>) and
+    <code>OBJ_PHYSICAL</code> (<code>0x40000000</code>), with <code>OBJ_STORAGE_MASK</code> (<code>0xc0000000</code>) covering both.
+    A value with both bits set, or with neither bit set, is not a defined storage class.
+  </p>
+  <p>
+    <code>OBJECT_TYPE_INTEGRITY_META</code> (<code>0x1e</code>) is also defined (<code>apfs.h</code> line 147), along with
+    the <code>integrity_meta_phys_t</code> structure (lines 149 to 157, packed). That structure is for sealed volumes; see the
+    <a href="read-only-vs-read-write.html">read-only vs read-write page</a> for the mount-time behavior.
+  </p>
+</section>
+
+<section id="netbsd-implementation">
+  <h2>Implementation in NetBSD</h2>
+
+  <h3>Checksum (<code>sys/fs/apfs/apfs_subr.c</code>)</h3>
+  <ul>
+    <li><code>apfs_fletcher64</code> (lines 67 to 89) computes the checksum over <code>len</code> bytes. It reads the buffer as 32-bit little-endian words, skips the first 8 bytes (the stored checksum), and accumulates two running sums. The result is the two complemented residues, packed with the second in the high 32 bits (lines 84 to 88).</li>
+    <li>The function takes the block length from the caller. It does not check that <code>len</code> is a multiple of 4. In the callers, <code>len</code> is always <code>amp-&gt;am_block_size</code>.</li>
+    <li><code>apfs_obj_set_cksum</code> (lines 206 to 219) clears the checksum field, computes the checksum over the whole block, and stores the result little-endian in <code>o_cksum</code>.</li>
+    <li><code>apfs_checksum_valid</code> (lines 221 to 229) reads the stored checksum, recomputes it, and compares. It is used on read in the checkpoint code, the object-map code, the B-tree code, and the Space Manager validator. Its return value is a plain <code>bool</code>.</li>
+    <li><code>apfs_obj_init</code> (lines 190 to 204) clears the checksum, then sets OID, XID, type, and subtype with <code>htole64</code> and <code>htole32</code>. It is called before <code>apfs_obj_set_cksum</code> in the B-tree write paths (for example at lines 2771 to 2773 and 3518 to 3519), so the checksum is computed over the final header.</li>
+  </ul>
+
+  <h3>Type and storage checks on read</h3>
+  <ul>
+    <li>The checkpoint-map validator (<code>apfs_checkpoint_maps_valid</code>, <code>apfs_subr.c</code> lines 231 onward) compares <code>o_type</code> after masking with <code>OBJECT_TYPE_MASK</code> against <code>OBJ_CHECKPOINT_MAP</code> (lines 287 to 289), and checks <code>o_xid</code>. It calls <code>apfs_checksum_valid</code> at line 310.</li>
+    <li>The Space Manager and chunk-info checks compare the masked type against <code>OBJ_SPACEMAN</code> (line 867 and line 1212) and <code>OBJ_SPACEMAN_CIB</code> (line 939). The checksum is checked at lines 864 and 1208 and 938.</li>
+    <li>The object-map reader checks the type against <code>OBJ_OMAP</code> at line 1708 and computes the checksum at line 1694 with <code>apfs_fletcher64</code>, comparing it to the stored value.</li>
+    <li>The B-tree node reader checks the masked type against <code>OBJ_BTREE</code> (line 2308) and the node type at line 2341, and checks the checksum at line 2366.</li>
+    <li>The storage bits are checked only in the checkpoint-map validator. Lines 341 to 342 accept a storage value of <code>OBJ_EPHEMERAL</code> or <code>OBJ_PHYSICAL</code>, the test at lines 344 to 345 rejects the entry otherwise, and line 387 compares the storage bits of the mapped object's header with the entry's storage value. The object-map reader (lines 1706 to 1716) does not check the storage bits. In <code>apfs_subr.c</code>, line 1963 (in <code>apfs_btree_update_mapping</code>) sets the type to <code>OBJ_EPHEMERAL</code> for a B-tree in an ephemeral tree before it registers the mapping.</li>
+  </ul>
+
+  <h3>Type on write</h3>
+  <ul>
+    <li>B-tree node splits and new roots keep the tree-type flags from the old node and replace only the type bits, using <code>(type &amp; ~OBJECT_TYPE_MASK) | OBJ_BTREE_NODE</code> or <code>| OBJ_BTREE</code>. Examples: <code>apfs_subr.c</code> lines 2911, 2970, 3016, and 3516.</li>
+    <li>The Space Manager and chunk-info blocks are written with the object type set through <code>apfs_obj_init</code> and the checksum set through <code>apfs_obj_set_cksum</code>.</li>
+  </ul>
+</section>
+
+<section id="read-only-vs-read-write">
+  <h2>Read-only vs read-write behavior</h2>
+  <p>
+    The checksum check runs on read whatever the mount mode. The checksum is set on write, which only happens through the
+    commit path (see the <a href="commit-path.html">commit path page</a>), so a read-only mount never sets a checksum.
+  </p>
+</section>
+
+<section id="locking-and-ordering">
+  <h2>Locking and ordering</h2>
+  <ul>
+    <li>The checksum functions take no lock. They work on a buffer the caller holds.</li>
+    <li><code>apfs_obj_set_cksum</code> must run after every field of the header is set. <code>apfs_obj_init</code> is called before it at each write site that was read.</li>
+  </ul>
+</section>
+
+<section id="limits">
+  <h2>Limits and what is not implemented</h2>
+  <ul>
+    <li><strong>Only Fletcher-64 is implemented.</strong> The driver has no code for other checksum algorithms in the object header. The hash functions in <code>apfs_subr.c</code> (lines 40 to 65) are for the sealed-volume integrity hashes, a different mechanism.</li>
+    <li><strong>The checksum is checked on some reads, not all.</strong> Each read path listed above checks the checksum, but not every block read was checked in this pass.</li>
+    <li><strong>Storage class is not decoded in one place.</strong> The validator at line 341 checks the storage bits for a checkpoint entry. Other readers mask the type with <code>OBJECT_TYPE_MASK</code> and ignore the storage bits, so an object with an unexpected storage class is accepted there.</li>
+    <li><strong>The subtype is not checked.</strong> No read path in the code read compares <code>o_subtype</code> to an expected value, except where the B-tree code reads the tree subtype (line 2151).</li>
+  </ul>
+</section>
+
+<section id="open-questions">
+  <h2>Open questions</h2>
+  <ul>
+    <li>The spec page numbers for the object header and the type table were not recorded. The Apple reference section above is general and needs checking against the PDF.</li>
+    <li>Whether <code>apfs_fletcher64</code> matches the Apple definition for all block sizes was not tested. The code computes over <code>am_block_size</code> bytes, and the Apple reference should be checked for the defined block length.</li>
+    <li>The exact set of read paths that call <code>apfs_checksum_valid</code> was not listed in full. The lines cited above are the ones read.</li>
+  </ul>
+</section>
+
+<section id="related">
+  <h2>Related pages</h2>
+  <ul>
+    <li><a href="object-model.html">Object model</a></li>
+    <li><a href="container-superblock.html">Container superblock</a></li>
+    <li><a href="checkpoints.html">Checkpoints</a></li>
+    <li><a href="object-maps.html">Object maps</a></li>
+    <li><a href="space-manager.html">Space manager</a></li>
+  </ul>
+</section>
+
+</main>
+
+<footer>
+  <p><a href="../index.html">Back to APFS driver index</a></p>
+</footer>
+</body>
+</html>

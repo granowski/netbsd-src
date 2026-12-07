@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>APFS Driver: Filesystem Tree</title>
+  <link rel="stylesheet" href="../../style.css">
+</head>
+<body>
+<header>
+  <h1>Filesystem Tree</h1>
+  <p>NetBSD APFS driver: the volume fs-tree, the key encoding, the record types the driver uses, and how records are looked up and iterated.</p>
+  <nav>
+    <a href="../index.html">Back to APFS driver index</a>
+  </nav>
+</header>
+
+<main>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <p>
+    The Apple File System Reference describes the file-system tree of a volume as a B-tree whose records are all
+    file-system objects: inodes, directory records, file extents, and extended attributes. Every record starts with a
+    <code>j_key_t</code> header. Its only field, <code>obj_id_and_type</code>, packs an object identifier in the low
+    60 bits (<code>OBJ_ID_MASK</code>) and a record type in the high 4 bits (<code>OBJ_TYPE_MASK</code>, shifted by
+    <code>OBJ_TYPE_SHIFT</code>). The reference lists the file-system record types in its File-System Objects section
+    (the enumeration around lines 2859 to 2926 of the extracted text), including <code>APFS_TYPE_INODE</code> (3),
+    <code>APFS_TYPE_DIR_REC</code> (9), and <code>APFS_TYPE_FILE_EXTENT</code> (8).
+  </p>
+  <p>
+    The reference defines the key of a file extent record as <code>j_file_extent_key_t</code>, which has an
+    <code>hdr</code> followed by <code>logical_addr</code>. Directory keys are <code>j_drec_hashed_key_t</code>, which add
+    <code>name_len_and_hash</code> and the name. The volume superblock holds the root of the fs-tree as a virtual object
+    identifier, which is translated through the volume object map.
+  </p>
+</section>
+
+<section id="netbsd-implementation">
+  <h2>Implementation in NetBSD</h2>
+
+  <h3>Volume root pointers: <code>sys/fs/apfs/apfs.h</code></h3>
+  <ul>
+    <li><code>apfs_omap_oid</code> is at <code>apfs.h:184</code>. <code>apfs_root_tree_oid</code> is at <code>apfs.h:185</code>.
+      These are the two fields the driver reads for every fs-tree operation, for example in
+      <code>apfs_vop_read</code> (<code>apfs_vnops.c:539-541</code>) and <code>apfs_vop_lookup</code>
+      (<code>apfs_vnops.c:269-271</code>).</li>
+    <li><code>APFS_ROOT_INO</code> is defined as 2 at <code>apfs.h:375</code>.</li>
+  </ul>
+
+  <h3>Key and type constants</h3>
+  <ul>
+    <li><code>j_key_t</code> is at <code>apfs.h:377-379</code>. <code>j_extent_key_t</code> (<code>obj_id_and_type</code> plus
+      <code>logical_addr</code>) is at <code>apfs.h:381-384</code>.</li>
+    <li><code>OBJ_ID_MASK</code> is <code>0x0fffffffffffffff</code>, <code>OBJ_TYPE_MASK</code> is <code>0xf000000000000000</code>,
+      and <code>OBJ_TYPE_SHIFT</code> is 60 (<code>apfs.h:386-388</code>).</li>
+    <li>The macro <code>APFS_KEY(oid, type)</code> at <code>apfs.h:389-391</code> builds the packed header value. It is used
+      directly in <code>apfs_vop_read</code> (<code>apfs_vnops.c:535-536</code>).</li>
+    <li>Types used by the driver (<code>apfs.h:371-374</code>): <code>APFS_TYPE_ANY</code> 0x0, <code>APFS_TYPE_INODE</code> 0x3,
+      <code>APFS_TYPE_DIR_REC</code> 0x9, and <code>APFS_TYPE_EXTENT</code> 0x8. The value 0x8 is named
+      <code>APFS_TYPE_FILE_EXTENT</code> in the Apple reference, and the reference's <code>APFS_TYPE_EXTENT</code> is 2. The
+      driver does not use the value 2 at all. See the limits section.</li>
+  </ul>
+
+  <h3>Key comparison: <code>apfs_key_compare</code> (<code>apfs_subr.c</code>, lines 1790 to 1856)</h3>
+  <ul>
+    <li>The object identifier (masked with <code>OBJ_ID_MASK</code>) is compared first, then the record type.</li>
+    <li>For <code>APFS_TYPE_DIR_REC</code>, the comparison uses the hash field (<code>DREC_HASH_MASK</code>, lines 1833-1834),
+      then the name length (<code>DREC_NLEN_MASK</code>, lines 1839-1840), then the name bytes.</li>
+    <li>For <code>APFS_TYPE_EXTENT</code>, the comparison branch starts at line 1846. Keys with the same object identifier
+      are ordered by <code>logical_addr</code>.</li>
+  </ul>
+
+  <h3>Search: <code>apfs_btree_search</code> (<code>apfs_subr.c</code>, line 1974)</h3>
+  <ul>
+    <li>Signature takes the object map, the tree root, the key, and optional output buffers for the value and the found key.
+      Passing <code>NULL</code> for <code>found_key</code> is the lookup case (<code>apfs_vnops.c:269-273</code>).</li>
+    <li>In an index node, the child is chosen from the entry at <code>last_match</code>, or at <code>low - 1</code> when there is
+      no exact match (<code>apfs_subr.c:2202-2203</code>). That is a floor search: the nearest key at or below the target is
+      used. The child OID is resolved with <code>apfs_btree_resolve_child</code> (<code>apfs_subr.c:2225-2226</code>).</li>
+    <li>On a leaf match, the value is copied into the caller buffer (<code>apfs_subr.c:2188-2189</code>). The found key is
+      copied out only when the caller passed a buffer (<code>apfs_subr.c:2192-2197</code>), and an oversized key returns
+      <code>EOVERFLOW</code>.</li>
+  </ul>
+
+  <h3>Iteration: <code>apfs_btree_iterate</code> (<code>apfs_subr.c</code>, line 2239)</h3>
+  <ul>
+    <li>Resolves the root through <code>apfs_omap_lookup</code> when <code>tree_oid</code> differs from <code>omap_oid</code>
+      (<code>apfs_subr.c:2267-2272</code>).</li>
+    <li>Requires <code>BTNODE_ROOT</code> on the root node (<code>apfs_subr.c:2279-2283</code>) and reads the
+      <code>btree_info_t</code> from the end of the block (<code>apfs_subr.c:2284-2285</code>).</li>
+    <li>Rejects a tree whose <code>bt_node_size</code> differs from <code>am_block_size</code> or whose <code>bt_node_count</code>
+      is zero (<code>apfs_subr.c:2290-2296</code>).</li>
+    <li>Calls the callback <code>cb</code> for each leaf entry from the start key onward. The directory reader
+      <code>apfs_vop_readdir</code> uses this with <code>apfs_readdir_cb</code> (<code>apfs_vnops.c:853</code>).</li>
+  </ul>
+
+  <h3>Directory walk: <code>apfs_readdir_cb</code> (<code>apfs_vnops.c</code>, line 853)</h3>
+  <ul>
+    <li>Reads the object identifier and type from the key header (<code>apfs_vnops.c:871-873</code>).</li>
+    <li>Ends the walk with <code>EJUSTRETURN</code> once the key OID is above the directory OID, or equal to it with a type
+      above <code>APFS_TYPE_DIR_REC</code> (<code>apfs_vnops.c:874-878</code>). Other keys of other objects are skipped
+      (<code>apfs_vnops.c:879-880</code>).</li>
+  </ul>
+
+  <h3>Object lookup for a file: <code>apfs_loadvnode</code> (<code>apfs_vfsops.c</code>, line 730)</h3>
+  <ul>
+    <li>Called through <code>apfs_vget</code> (<code>apfs_vfsops.c:714</code>). The inode size is replaced by the data stream
+      size when a <code>j_dstream_t</code> is present (<code>apfs_vfsops.c:798-802</code>).</li>
+  </ul>
+
+  <figure class="diagram">
+    <img src="../images/filesystem-tree.png" alt="Volume superblock root pointers, the omap translation of the fs-tree root, index and leaf nodes, and the j_key_t encoding of object identifier and type">
+    <figcaption>The fs-tree root is reached through the volume superblock and the object map. Leaf keys pack the object identifier and the record type into one 64-bit word.</figcaption>
+  </figure>
+  <p>SVG source: <a href="../images/filesystem-tree.svg">images/filesystem-tree.svg</a></p>
+</section>
+
+<section id="read-only-vs-read-write">
+  <h2>Read-only vs read-write behavior</h2>
+  <p>
+    The search and iteration functions do not check <code>MNT_RDONLY</code>. Both lookup and read work on a read-only mount.
+    The write paths check the flag before they touch the tree: <code>apfs_vop_create</code> returns <code>EROFS</code>
+    (<code>apfs_vnops.c:314-315</code>), and <code>apfs_vop_write</code> does the same (<code>apfs_vnops.c:614-615</code>).
+  </p>
+</section>
+
+<section id="locking-and-ordering">
+  <h2>Locking and ordering</h2>
+  <ul>
+    <li><code>apfs_btree_search</code> and <code>apfs_btree_iterate</code> take no lock. The root OIDs are read from
+      <code>amp-&gt;am_sb</code> at the call site (for example <code>apfs_vnops.c:270-271</code>).</li>
+    <li>Object map lookups inside iteration use <code>amp-&gt;am_checkpoint_xid</code> (<code>apfs_subr.c:2269</code>). A
+      walk does not capture one snapshot of the whole tree.</li>
+    <li>Writes to the tree happen inside a transaction (<code>apfs_tx_begin</code> through <code>apfs_tx_commit</code>).
+      Reads outside a transaction do not hold <code>am_lock</code>.</li>
+  </ul>
+</section>
+
+<section id="limits">
+  <h2>Limits and what is not implemented</h2>
+  <ul>
+    <li>Physical and ephemeral tree flags together are rejected (<code>apfs_subr.c:2290-2291</code>). Hashed trees are only
+      accepted in the no-header form (<code>apfs_subr.c:2292-2294</code>).</li>
+    <li>The driver does not define <code>APFS_TYPE_FILE_EXTENT</code>. It uses <code>APFS_TYPE_EXTENT</code> (0x8) for file
+      extents, which is the value the reference calls <code>APFS_TYPE_FILE_EXTENT</code>. Extended attribute records
+      (<code>APFS_TYPE_XATTR</code>) and sibling records are not defined in <code>apfs.h</code>.</li>
+    <li>The extent value read by <code>apfs_vop_read</code> is the 16-byte <code>j_phys_ext_val_t</code> (<code>apfs.h:466-469</code>).
+      It has no <code>crypto_id</code> field. See the file extents page.</li>
+    <li>In the read path (<code>apfs_vop_read</code>, <code>apfs_vnops.c:539-566</code>), the found key is used without checking
+      its object identifier. The extent comparison orders keys by object identifier first (<code>apfs_subr.c:1846</code>),
+      so a floor match can belong to a lower-numbered object. Reading the code, the range test at
+      <code>apfs_vnops.c:565-566</code> would then accept another object's extent. This was not reproduced at runtime.</li>
+  </ul>
+</section>
+
+<section id="open-questions">
+  <h2>Open questions</h2>
+  <ul>
+    <li>The leaf branch of <code>apfs_btree_search</code> (before <code>apfs_subr.c:2187</code>) was not read in full. Whether it
+      returns the floor entry for a key that is absent from the leaf, rather than <code>ENOENT</code>, needs confirmation.</li>
+    <li><code>apfs_extent_lookup</code> (<code>apfs_subr.c:5095</code>) iterates from the start key of one object. The collector
+      <code>apfs_collect_extents_cb</code> (<code>apfs_subr.c:4988-4998</code>) always returns 0, so the walk does not stop at the
+      end of that object's keys. Whether <code>apfs_btree_iterate</code> stops by itself was not checked.</li>
+    <li>The Apple reference gives the key of a directory record as <code>J_DREC_HASH_MASK</code> 0xfffff400, while
+      <code>apfs.h:449</code> uses <code>DREC_HASH_MASK</code> 0xfffffc00. The reference text may contain an extraction
+      error. The difference was not resolved against the Apple header.</li>
+  </ul>
+</section>
+
+<section id="related">
+  <h2>Related pages</h2>
+  <ul>
+    <li><a href="filesystem-tree.html">Filesystem tree</a> (this page)</li>
+    <li><a href="inodes-and-directories.html">Inodes and directories</a></li>
+    <li><a href="file-extents-and-data.html">File extents and data</a></li>
+    <li><a href="btree-nodes.html">B-tree nodes</a></li>
+    <li><a href="vfs-vnode-ops.html">VFS vnode operations</a></li>
+    <li><a href="name-hashing-and-unicode.html">Name hashing and Unicode</a></li>
+    <li><a href="transactions-and-reservations.html">Transactions and reservations</a></li>
+  </ul>
+</section>
+
+</main>
+
+<footer>
+  <p><a href="../index.html">Back to APFS driver index</a></p>
+</footer>
+</body>
+</html>

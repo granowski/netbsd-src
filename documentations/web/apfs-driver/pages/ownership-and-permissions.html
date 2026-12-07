@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>APFS Driver: Ownership and Permissions</title>
+  <link rel="stylesheet" href="../../style.css">
+</head>
+<body>
+<header>
+  <h1>Ownership and Permissions</h1>
+  <p>NetBSD APFS driver: how owner, group, and mode are stored in the inode record, assigned at create time, checked in setattr, and enforced on access.</p>
+  <nav>
+    <a href="../index.html">Back to APFS driver index</a>
+  </nav>
+</header>
+
+<main>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <p>
+    Every file-system object the driver creates has an owner user identifier, an owner group identifier, and a mode. In the
+    NetBSD driver these live in the inode value record, <code>j_inode_val_t</code>, as the fields <code>owner</code>,
+    <code>group</code>, and <code>mode</code>. The owner and group are 32-bit unsigned values and the mode is a 16-bit value
+    that holds the permission bits and the file type bits.
+  </p>
+  <p>
+    The driver treats ownership as an ordinary BSD ownership model. New objects take the creator's effective user and group
+    identifiers. Ownership and mode changes go through the generic <code>genfs</code> policy helpers for non-root callers.
+    The driver does not define its own ACL, and it does not read the parent directory's owner or group when it creates an
+    object.
+  </p>
+  <p>
+    The sentinel <code>VNOVAL</code> means "no value supplied". It is defined in <code>sys/sys/vnode.h</code> as
+    <code>(-1)</code>. In a <code>vattr</code>, it marks an attribute that the caller did not ask to change. It is not a
+    marker that the driver writes into a stored inode. Creation rejects a <code>VNOVAL</code> uid or gid, and setattr skips
+    any field that is <code>VNOVAL</code>.
+  </p>
+  <p>
+    <strong>Status:</strong> this page describes the NetBSD source as read. The code was not built, mounted, or exercised on
+    a live volume for this page, so no behavior here is observed. Claims that rest on a function that was not read are
+    listed under open questions.
+  </p>
+</section>
+
+<section id="netbsd-implementation">
+  <h2>Implementation in NetBSD</h2>
+
+  <h3>Structures and fields</h3>
+  <ul>
+    <li><code>j_inode_val_t</code> in <code>sys/fs/apfs/apfs.h</code> holds the fields used here: <code>owner</code> (line 408, <code>uint32_t</code>), <code>group</code> (line 409, <code>uint32_t</code>), and <code>mode</code> (line 410, <code>uint16_t</code>). The same struct also carries <code>bsd_flags</code> (line 407), which is written as zero at create time.</li>
+    <li>The in-memory copy of the inode is <code>apnode-&gt;a_ino</code>, a <code>j_inode_val_t</code> held in <code>struct apfsnode</code>. The functions below read and write owner, group, and mode through this copy.</li>
+    <li><code>VNOVAL</code> is <code>(-1)</code> (<code>sys/sys/vnode.h</code>, line 379). The driver compares it as <code>(uid_t)VNOVAL</code>, <code>(gid_t)VNOVAL</code>, and <code>(mode_t)VNOVAL</code>.</li>
+  </ul>
+
+  <h3>Create: <code>apfs_vop_create</code> (<code>apfs_vnops.c</code>, lines 301 to 345)</h3>
+  <ol>
+    <li>Returns <code>EROFS</code> when the parent mount has <code>MNT_RDONLY</code> (lines 314 and 315).</li>
+    <li>Returns <code>ENAMETOOLONG</code> when the component is 256 bytes or longer (lines 317 and 318). The name is copied into a local 256-byte buffer.</li>
+    <li>Calls <code>apfs_create_file</code> with <code>vap-&gt;va_mode</code>, <code>kauth_cred_geteuid(cnp-&gt;cn_cred)</code>, and <code>kauth_cred_getegid(cnp-&gt;cn_cred)</code> (lines 325 to 327). The owner and group are the caller's effective identifiers, taken from the credential in the component name, not from the parent directory.</li>
+    <li>On success, looks the new inode up with <code>vcache_get</code> (line 335) and returns it through <code>*ap-&gt;a_vpp</code>.</li>
+  </ol>
+  <p>
+    The function does not look at <code>vap-&gt;va_uid</code> or <code>vap-&gt;va_gid</code>. The create path therefore ignores any owner or group the caller put in the attribute structure.
+  </p>
+
+  <h3>Create: <code>apfs_create_file</code> (<code>apfs_subr.c</code>, lines 4751 to 4857)</h3>
+  <ol>
+    <li>Rejects a <code>uid</code> or <code>gid</code> equal to <code>(uid_t)VNOVAL</code> or <code>(gid_t)VNOVAL</code> with <code>EINVAL</code> (lines 4764 and 4765). This check runs before the name hash and before any transaction starts.</li>
+    <li>Computes the directory hash of the name with <code>apfs_name_hash</code> (lines 4767 to 4770). See the name hashing page for the hash itself.</li>
+    <li>Starts a transaction with <code>apfs_tx_begin</code> (line 4777). Allocates the new object identifier from the volume superblock (lines 4784 and 4785).</li>
+    <li>Fills the inode record (lines 4792 to 4806). The owner is written as <code>htole32(uid)</code> (line 4803), the group as <code>htole32(gid)</code> (line 4804), and the mode as <code>htole16((mode &amp; 07777) | S_IFREG)</code> (line 4805). The mode argument is masked to the permission bits, and the regular-file type bit is forced on.</li>
+    <li>Inserts the inode record and the directory record into the root tree with <code>apfs_btree_insert_record</code> (lines 4811 and 4834), aborting the transaction on error (lines 4813 to 4816 and 4837 to 4840).</li>
+    <li>Updates the volume superblock counters and commits with <code>apfs_tx_commit</code> (lines 4843 to 4847).</li>
+  </ol>
+
+  <h3>Write-back: <code>apfs_update_inode</code> (<code>apfs_subr.c</code>, lines 4859 to 4944)</h3>
+  <ul>
+    <li>Takes the transaction, reads the existing inode value with <code>apfs_btree_search</code> (lines 4881 and 4882), and copies the in-memory fields into it. Owner, group, and mode are written as <code>htole32(apnode-&gt;a_ino.owner)</code>, <code>htole32(apnode-&gt;a_ino.group)</code>, and <code>htole16(apnode-&gt;a_ino.mode)</code> (lines 4902 to 4904).</li>
+    <li>If the search does not return a full inode value, the function zeroes a buffer the size of <code>j_inode_val_t</code> and writes the in-memory fields into it (lines 4884 to 4891). The owner, group, and mode in that case come from the in-memory copy, not from disk.</li>
+    <li>There is no <code>VNOVAL</code> check in this function. Whatever value is in the in-memory copy is written to disk.</li>
+    <li>The record is written back with <code>apfs_btree_insert_record</code> (lines 4936 and 4937), which replaces the existing record for the same key in the transaction.</li>
+  </ul>
+
+  <h3>Setattr: <code>apfs_vop_setattr</code> (<code>apfs_vnops.c</code>, lines 418 to 516)</h3>
+  <ol>
+    <li>Returns <code>EROFS</code> when the mount is read-only (lines 428 and 429). This check comes before any owner, group, or mode check.</li>
+    <li>For a caller whose effective uid is not 0 (line 431), and only when <code>va_uid</code> or <code>va_gid</code> is set (line 432), builds the target uid and gid. A <code>VNOVAL</code> field is replaced by the stored owner or group (lines 433 to 436).</li>
+    <li>Calls <code>genfs_can_chown</code> with the stored owner and group and the target owner and group (lines 438 to 440). Returns its error on failure (lines 441 and 442).</li>
+    <li>For the same non-root caller, when <code>va_mode</code> is set (line 445), calls <code>genfs_can_chmod</code> with the stored owner and group and the requested mode (lines 446 to 448). Returns its error on failure (lines 449 and 450).</li>
+    <li>If <code>va_size</code> is set, truncates the file before any owner or mode field is changed (lines 454 to 462). Directories return <code>EISDIR</code>.</li>
+    <li>Saves the current owner, group, mode, and times (lines 465 to 470), then applies <code>va_uid</code> (lines 471 to 474) and <code>va_gid</code> (lines 475 to 478) when they are not <code>VNOVAL</code>. The mode is applied as <code>(mode &amp; ~07777) | (va_mode &amp; 07777)</code> (lines 479 to 482), so the type bits are kept.</li>
+    <li>Applies <code>va_atime</code> and <code>va_mtime</code> when their <code>tv_sec</code> is not <code>VNOVAL</code> (lines 483 to 490). In the lines read, no time-permission check is made for these fields.</li>
+    <li>When any attribute changed, sets <code>change_time</code> from <code>nanotime</code> (lines 492 to 495), begins a transaction (line 497), calls <code>apfs_update_inode</code> (line 499), and commits (line 501) or aborts (line 503).</li>
+    <li>On any transaction failure, restores the saved owner, group, mode, access time, modification time, and change time (lines 505 to 512).</li>
+  </ol>
+
+  <h3>Access: <code>apfs_vop_access</code> (<code>apfs_vnops.c</code>, lines 365 to 374)</h3>
+  <p>
+    Calls <code>genfs_can_access</code> with the stored owner, the stored group, and the stored mode. The ACL argument is <code>NULL</code> (lines 372 and 373), so no ACL is evaluated. The access mode from the caller is passed through unchanged.
+  </p>
+
+  <h3>Reporting: <code>apfs_vop_getattr</code> (<code>apfs_vnops.c</code>, lines 376 to 416)</h3>
+  <p>
+    Fills the <code>vattr</code> from the in-memory inode. The owner is returned as <code>va_uid</code> (line 391), the group as <code>va_gid</code> (line 392), and the stored mode as <code>va_mode</code> (line 389). The mode returned includes the file type bits, because the stored value does.
+  </p>
+
+  <h3>Generic helpers (<code>sys/miscfs/genfs</code>)</h3>
+  <ul>
+    <li><code>genfs.h</code> declares <code>genfs_can_access</code> (lines 58 and 59), <code>genfs_can_chmod</code> (line 64), and <code>genfs_can_chown</code> (lines 65 and 66).</li>
+    <li><code>genfs_can_access</code> (<code>genfs_vnops.c</code>, lines 685 to 744) checks the owner class first when the caller's effective uid matches the file uid. In that case it grants <code>VADMIN</code> together with the owner read, write, and execute bits (lines 703 to 713). Otherwise it checks the group class with <code>kauth_cred_groupmember</code> (lines 717 to 729), then the other class (lines 732 to 737). The requested access is granted only if all requested bits are in the granted set (lines 740 and 741). Otherwise it returns <code>EPERM</code> when <code>VADMIN</code> was requested, and <code>EACCES</code> in every other case (line 743).</li>
+    <li><code>genfs_can_chmod</code> (<code>genfs_vnops.c</code>, lines 1198 to 1236) first calls <code>VOP_ACCESSX</code> with <code>VWRITE_ACL</code> (line 1207). It then returns <code>EFTYPE</code> for the sticky bit on non-directories (lines 1213 and 1214), checks setgid group membership with <code>kauth_cred_ismember_gid</code> (lines 1220 to 1227), and denies setuid unless the caller is the owner (lines 1232 and 1233).</li>
+    <li><code>genfs_can_chown</code> (<code>genfs_vnops.c</code>, lines 1254 to 1300) first calls <code>VOP_ACCESSX</code> with <code>VWRITE_OWNER</code> (line 1263). It then allows the call only when the caller is the file owner and does not change the uid (lines 1270 and 1274). A no-op group change is allowed (lines 1280 and 1281). Otherwise the new group must be the caller's effective gid (lines 1286 and 1287) or a group the caller is a member of (lines 1292 to 1296). Anything else returns <code>EPERM</code> (line 1299).</li>
+  </ul>
+  <p>
+    The <code>VOP_ACCESSX</code> calls in the two helpers go back into the driver's <code>apfs_vop_access</code>, so the owner, group, and mode stored in the inode decide whether a chown or chmod is even allowed to be checked.
+  </p>
+</section>
+
+<section id="read-only-vs-read-write">
+  <h2>Read-only vs read-write behavior</h2>
+  <ul>
+    <li><code>apfs_vop_create</code> returns <code>EROFS</code> when the mount is read-only, before it reads any credential or name (<code>apfs_vnops.c</code>, lines 314 and 315).</li>
+    <li><code>apfs_vop_setattr</code> returns <code>EROFS</code> before any owner, group, or mode check (<code>apfs_vnops.c</code>, lines 428 and 429).</li>
+    <li><code>apfs_vop_access</code> and <code>apfs_vop_getattr</code> do not check the mount flags in the lines read. They only read stored values and return them.</li>
+    <li><code>apfs_create_file</code> and <code>apfs_update_inode</code> do not check the mount flags themselves. They rely on the VOP callers to refuse read-only mounts. Whether every other caller does so was not traced.</li>
+  </ul>
+</section>
+
+<section id="locking-and-ordering">
+  <h2>Locking and ordering</h2>
+  <ul>
+    <li><code>apfs_vop_setattr</code> changes the in-memory owner, group, and mode (<code>apfs_vnops.c</code>, lines 471 to 482) before it begins a transaction. The on-disk inode is updated only inside the transaction by <code>apfs_update_inode</code> (lines 497 to 499).</li>
+    <li>The permission checks in <code>apfs_vop_setattr</code> (lines 431 to 451) run before the truncate (lines 454 to 462) and before any in-memory field is changed. A failed check therefore leaves the inode unchanged, apart from the truncate, which only happens after the checks pass.</li>
+    <li>If the transaction fails, the saved values are restored (lines 505 to 512). A truncate that ran earlier in the same call is not undone by that restore, because the restore covers only the owner, group, mode, and times.</li>
+    <li><code>apfs_create_file</code> computes the hash (lines 4767 to 4770), begins its transaction at line 4777, and commits at line 4847. The inode record and the directory record are written in that one transaction.</li>
+    <li><code>apfs_vop_setattr</code> and <code>apfs_vop_create</code> do not take <code>am_lock</code> directly in the lines read. The transaction begin takes it (see the commit path page). Whether the vnode lock is held by the VFS layer around these calls was not traced in this file.</li>
+  </ul>
+</section>
+
+<section id="limits">
+  <h2>Limits and what is not implemented</h2>
+  <ul>
+    <li><strong>No parent-directory inheritance.</strong> New objects take the creator's effective uid and gid only. The parent directory's owner, group, and mode bits are not read by <code>apfs_vop_create</code> or <code>apfs_create_file</code>. There is no setgid-directory inheritance.</li>
+    <li><strong>The mode argument is masked.</strong> <code>apfs_create_file</code> keeps only <code>07777</code> from the requested mode (line 4805), and then forces <code>S_IFREG</code>. Directories, symbolic links, and device nodes are not created by this path. <code>apfs_vop_mknod</code> returns <code>EOPNOTSUPP</code> (<code>apfs_vnops.c</code>, lines 348 to 350).</li>
+    <li><strong>No ACLs.</strong> <code>apfs_vop_access</code> passes <code>NULL</code> for the ACL (<code>apfs_vnops.c</code>, line 373). The <code>genfs_can_access_acl_posix1e</code> variant is not used by this driver.</li>
+    <li><strong>Time changes are not permission-checked here.</strong> In <code>apfs_vop_setattr</code> (lines 483 to 490), <code>va_atime</code> and <code>va_mtime</code> are applied for any caller. <code>genfs_can_chtimes</code> is declared in <code>genfs.h</code> but is not called from the lines read in the APFS driver.</li>
+    <li><strong>No setuid or setgid clearing on chown.</strong> The setattr path does not clear the setuid or setgid bits when the owner or group changes (lines 471 to 482). The mode update keeps the stored bits unless the caller changes them.</li>
+    <li><strong>Mode changes on the stored mode.</strong> The mode update at line 480 keeps the bits above <code>07777</code> from the stored value, so the file type bits survive a chmod.</li>
+    <li><strong>No recovery of <code>VNOVAL</code> values.</strong> Nothing in the lines read rewrites a stored owner or group that is <code>VNOVAL</code>. Creation rejects <code>VNOVAL</code> input, so the driver's own create path never stores it, but an inode written by another tool could hold it.</li>
+    <li><strong>The Apple File System Reference was not read for this page.</strong> The statements here come from the NetBSD source only.</li>
+  </ul>
+</section>
+
+<section id="open-questions">
+  <h2>Open questions</h2>
+  <ul>
+    <li><strong>Root and access checks.</strong> <code>genfs_can_access</code> (<code>genfs_vnops.c</code>, lines 685 to 744) has no uid 0 exemption. The owner, group, and mode bits therefore apply to root through <code>apfs_vop_access</code> as far as this file shows. Whether the generic VFS access layer exempts root before it calls <code>VOP_ACCESS</code> was not traced.</li>
+    <li><strong>Root in setattr.</strong> Root (effective uid 0) skips the chown and chmod checks at lines 431 to 451. Whether root can set the owner, group, and mode to any value without further checks follows from the code read, but the generic <code>VOP_SETATTR</code> caller was not traced.</li>
+    <li><strong>Behavior on a stored <code>VNOVAL</code> owner.</strong> A non-root caller whose effective uid does not match the stored owner gets <code>EPERM</code> from <code>genfs_can_chown</code> when changing ownership, because the stored value is compared directly (<code>genfs_vnops.c</code>, lines 1270 and 1274). This follows from the code and was not run.</li>
+    <li><strong>Vnode lock around setattr.</strong> The lines read do not show whether the vnode lock is held by the caller of <code>apfs_vop_setattr</code>. The write to <code>apnode-&gt;a_ino</code> is done without a driver lock in those lines.</li>
+    <li><strong>Not built or run.</strong> This page has not been compiled or exercised on a NetBSD system with an APFS volume. The descriptions are based on reading the source.</li>
+  </ul>
+</section>
+
+<section id="related">
+  <h2>Related pages</h2>
+  <ul>
+    <li><a href="inodes-and-directories.html">Inodes and directories</a></li>
+    <li><a href="btrees.html">B-Trees</a></li>
+    <li><a href="volume-superblock.html">Volume superblock</a></li>
+    <li><a href="commit-path.html">Commit path</a></li>
+    <li><a href="read-only-vs-read-write.html">Read-only vs read-write</a></li>
+    <li><a href="name-hashing-and-unicode.html">Name hashing and Unicode</a></li>
+  </ul>
+</section>
+
+</main>
+
+<footer>
+  <p><a href="../index.html">Back to APFS driver index</a></p>
+</footer>
+</body>
+</html>

@@ -1,0 +1,382 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>mkfs.apfs: create an APFS container on NetBSD</title>
+  <link rel="stylesheet" href="../style.css">
+</head>
+<body>
+  <header>
+    <h1>mkfs.apfs: create an APFS container</h1>
+    <p class="lead">A beginner's guide to <code>mkfs.apfs</code>, the NetBSD tool
+      that writes an empty Apple File System (APFS) container, with one volume,
+      inside an APFS partition on a disk image file or a disk.</p>
+    <nav aria-label="On this page">
+      <ul>
+        <li><a href="#what">What it does</a></li>
+        <li><a href="#before">Before you start</a></li>
+        <li><a href="#usage">Usage and options</a></li>
+        <li><a href="#partition">Partition table (GPT)</a></li>
+        <li><a href="#examples">Step-by-step examples</a></li>
+        <li><a href="#messages">Messages and errors</a></li>
+        <li><a href="#layout">What gets written to the disk</a></li>
+        <li><a href="#limits">Limits and status</a></li>
+        <li><a href="#glossary">Glossary</a></li>
+      </ul>
+    </nav>
+  </header>
+
+  <main>
+    <h2 id="what">What it does</h2>
+    <p>An APFS <strong>container</strong> is a storage area. Inside it, an APFS
+      <strong>volume</strong> is what you actually store files in. Think of the
+      container as the disk and the volume as a folder tree on it.</p>
+    <p><code>mkfs.apfs</code> takes a target (an image file or a disk) and
+      makes sure it has a GUID Partition Table (GPT) with one APFS partition. It
+      then writes the bookkeeping that makes that partition a valid, empty APFS
+      container with one volume. After it finishes, the volume contains only the
+      root directory.</p>
+    <p>The command is also installed as <code>newfs_apfs</code>. Both names run
+      the same program.</p>
+
+    <div class="box warn">
+      <p><strong>Warning: this erases the target.</strong> Everything already on
+        the target is overwritten. Check the device or file name twice before you
+        press Enter. Never point the command at a disk that holds data you want
+        to keep.</p>
+    </div>
+
+    <h2 id="before">Before you start</h2>
+    <ul>
+      <li>You need a NetBSD system with the <code>newfs_apfs</code> program
+        installed.</li>
+      <li>You need a target: either an image file you create yourself, or a disk
+        you are willing to erase.</li>
+      <li>You need permission to write to the target. Use <code>root</code> for
+        disk devices.</li>
+      <li>The APFS space must be at least 1 MiB (256 blocks of 4096 bytes), plus
+        about 37 KiB for the GPT structures on a new disk. Image files you create
+        with <code>dd</code> in whole megabytes are large enough.</li>
+    </ul>
+
+    <h2 id="usage">Usage and options</h2>
+    <pre><code>mkfs.apfs [-v volume_name] device</code></pre>
+    <p>The program takes one required argument and one optional flag.</p>
+
+    <h3>Arguments and options</h3>
+    <table>
+      <thead><tr><th>Item</th><th>Required?</th><th>Meaning</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><code>device</code></td>
+          <td>Yes</td>
+          <td>The target to format. This can be a regular image file, a disk
+            device such as <code>/dev/rwd1d</code>. It must be the last argument.
+            Format a whole disk or an image file, not a disklabel partition. See
+            the partition table section.</td>
+        </tr>
+        <tr>
+          <td><code>-v volume_name</code></td>
+          <td>No</td>
+          <td>The name of the volume. It must be 1 to 255 bytes long. If you
+            leave it out, the name is <code>Untitled</code>.</td>
+        </tr>
+      </tbody>
+    </table>
+    <p>There are no other options. Any other flag prints the usage line and
+      exits with an error.</p>
+
+    <div class="box">
+      <p><strong>Good to know:</strong> the arguments must be in this order.
+        Put <code>-v</code> and its name before the device name, as in
+        <code>mkfs.apfs -v Photos disk.img</code>.</p>
+    </div>
+
+    <h3>What the program does with the size</h3>
+    <ul>
+      <li>For an image file, the size is the file length.</li>
+      <li>For a disk, the size is the disk's reported media size.</li>
+      <li>The APFS partition is placed inside the target's GPT. The container
+        uses the largest whole number of 4096-byte blocks that fits in that
+        partition.</li>
+      <li>Leftover bytes that do not fill a 4096-byte block are ignored, and the
+        tool prints how many were ignored. A partition created or reused by the
+        GPT step is always a whole number of blocks, so this message does not
+        appear for those targets.</li>
+    </ul>
+
+    <h2 id="partition">Partition table (GPT)</h2>
+    <p>The container is always written inside an APFS partition. Before it writes
+      anything, <code>mkfs.apfs</code> reads the first two sectors of the target
+      and chooses one of these paths:</p>
+    <table>
+      <thead><tr><th>What it finds</th><th>What happens</th></tr></thead>
+      <tbody>
+        <tr>
+          <td>A valid GPT with an APFS partition</td>
+          <td>Reuses that partition. The partition table is not changed.</td>
+        </tr>
+        <tr>
+          <td>No partition table (a raw target)</td>
+          <td>Writes a protective MBR and a new GPT with one partition named
+            <code>APFS</code>. The partition starts at sector 40 (20 KiB) and runs
+            to the last usable sector, rounded down to a multiple of 8 sectors.
+            The primary and backup GPT are both written. The tool prints
+            <code>Created GPT with APFS partition at sector 40</code>.</td>
+        </tr>
+        <tr>
+          <td>An MBR partition table with at least one partition</td>
+          <td>Refuses. Nothing is written.</td>
+        </tr>
+        <tr>
+          <td>A GPT with a bad header or entry checksum, an unsupported entry
+            size, or no APFS partition</td>
+          <td>Refuses. Nothing is written.</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="box warn">
+      <p><strong>Known gap:</strong> the tool does not detect a BSD disklabel. On
+        a disk that has a disklabel and no MBR partitions, the new protective MBR
+        and GPT are written over the start of the disk, which can destroy the
+        disklabel and its partitions. Keep a copy of the label first, or use an
+        image file.</p>
+    </div>
+
+    <div class="box">
+      <p><strong>Partition nodes:</strong> if you give a partition device that has
+        no GPT of its own, the GPT is written at the start of that partition, not
+        at the start of the enclosing disk. For that reason, format a whole disk
+        or an image file.</p>
+    </div>
+
+    <h2 id="examples">Step-by-step examples</h2>
+
+    <h3>Example 1: create a practice image file</h3>
+    <p>This is the safest way to learn. It creates a 64 MiB file of zeros, then
+      formats it. No real disk is touched.</p>
+    <ol class="steps">
+      <li>Create an empty 64 MiB file named <code>practice.img</code>:
+        <pre><code>dd if=/dev/zero of=practice.img bs=1m count=64</code></pre></li>
+      <li>Format it with the default volume name:
+        <pre><code>mkfs.apfs practice.img</code></pre></li>
+      <li>Format it again with a volume name of your choice:
+        <pre><code>mkfs.apfs -v Photos practice.img</code></pre>
+        The first run also creates the partition table. Later runs find the
+        existing APFS partition and rewrite only the container inside it.</li>
+    </ol>
+    <p>On success, the program prints a line like the one below. The first run
+      on a new file also prints the GPT line above it, and later runs do not:</p>
+    <pre><code>Created GPT with APFS partition at sector 40 (130992 sectors)
+Created APFS container with volume "Photos" on practice.img (16374 blocks, 4096-byte blocks)</code></pre>
+
+    <h3>Example 2: format a whole disk</h3>
+    <div class="box warn">
+      <p>This erases the disk. Replace <code>/dev/rwd1d</code> with the name of
+        your own disk. Device names vary by system, so double-check the name with
+        <code>disklabel</code> or your system's disk listing first.</p>
+    </div>
+    <ol class="steps">
+      <li>Confirm the target name and size on your system.</li>
+      <li>Format it with a volume name:
+        <pre><code>mkfs.apfs -v Backup /dev/rwd1d</code></pre></li>
+      <li>Check the new partition table:
+        <pre><code>gpt show /dev/rwd1d</code></pre>
+        You should see one partition of the APFS type.</li>
+    </ol>
+    <p>Use the raw character device name (often the one with an <code>r</code>
+      prefix) when the program asks for a disk. The tool reads the size from it
+      directly.</p>
+
+    <h3>Example 3: what a mistake looks like</h3>
+    <p>If you pass the wrong number of arguments, you see the usage line:</p>
+    <pre><code>usage: mkfs.apfs [-v volume_name] device</code></pre>
+    <p>Nothing is written in this case. The program stops before it opens the
+      target.</p>
+
+    <h2 id="messages">Messages and errors</h2>
+    <p>The table below lists the messages the tool prints, what they mean, and
+      what to do.</p>
+    <table>
+      <thead><tr><th>Message</th><th>What it means</th><th>What to do</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><code>usage: ...</code></td>
+          <td>Wrong arguments or an unknown option.</td>
+          <td>Check the usage line and try again.</td>
+        </tr>
+        <tr>
+          <td><code>cannot open ...</code></td>
+          <td>The target could not be opened for writing.</td>
+          <td>Check the name, the permissions, and that the file or disk exists.
+            Use <code>root</code> for disks.</td>
+        </tr>
+        <tr>
+          <td><code>cannot determine media size of ...</code></td>
+          <td>The target is not a regular file, block device, or character
+            device, or the disk did not report its size.</td>
+          <td>Use an image file or a valid disk device.</td>
+        </tr>
+        <tr>
+          <td><code>device has an MBR partition table; refusing to overwrite it</code></td>
+          <td>The target has MBR partitions. Nothing was written.</td>
+          <td>Use a disk without an MBR table, or an image file.</td>
+        </tr>
+        <tr>
+          <td><code>corrupt GPT header</code> or <code>corrupt GPT entries</code></td>
+          <td>The partition table fails its checksum. Nothing was written.</td>
+          <td>Check the table with <code>gpt show</code>. Restore it from a backup
+            before you try again.</td>
+        </tr>
+        <tr>
+          <td><code>existing GPT has no APFS partition</code></td>
+          <td>The table is valid, but it has no APFS entry. Nothing was written.</td>
+          <td>Add an APFS partition with a partition tool, or use another target.</td>
+        </tr>
+        <tr>
+          <td><code>APFS partition is misaligned or out of range</code></td>
+          <td>The APFS entry does not start and end on 4 KiB boundaries, or it runs
+            past the end of the disk. Nothing was written.</td>
+          <td>Fix the partition boundaries.</td>
+        </tr>
+        <tr>
+          <td><code>device is too small for a GPT and an APFS partition</code></td>
+          <td>The target is smaller than the GPT overhead plus 1 MiB.</td>
+          <td>Use a larger image or disk.</td>
+        </tr>
+        <tr>
+          <td><code>cannot write GPT</code></td>
+          <td>A partition table write failed partway through. The table may be
+            partly written.</td>
+          <td>Run <code>gpt show</code> before you retry. A later run refuses a
+            damaged table.</td>
+        </tr>
+        <tr>
+          <td><code>cannot prepare an APFS partition on ...</code></td>
+          <td>The partition step failed. A more specific message is printed above
+            it.</td>
+          <td>Read the message above this one.</td>
+        </tr>
+        <tr>
+          <td><code>volume name must contain 1 to 255 bytes</code></td>
+          <td>The volume name is empty or too long.</td>
+          <td>Choose a shorter name.</td>
+        </tr>
+        <tr>
+          <td><code>target is too small: need at least 256 APFS blocks</code></td>
+          <td>The APFS partition is under 1 MiB.</td>
+          <td>Use a larger image or disk.</td>
+        </tr>
+        <tr>
+          <td><code>target is too large ...</code></td>
+          <td>The target is bigger than this formatter can describe in its single
+            Space Manager block.</td>
+          <td>Use a smaller target. See Limits below.</td>
+        </tr>
+        <tr>
+          <td><code>cannot write ...</code> or <code>cannot close ...</code></td>
+          <td>A write or close failed partway through.</td>
+          <td>The target may be partly written and no longer valid. Fix the
+            cause (disk full, I/O error, bad device) and run the command again
+            from the start.</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h2 id="layout">What gets written to the disk</h2>
+    <p>You do not need this to use the tool. It helps if you want to understand
+      what you have created, or why a failed run leaves a broken container.</p>
+    <h3>The order of writes</h3>
+    <p>Block numbers count from the start of the APFS partition, not from the
+      start of the disk. On a raw target, the partition table is written first,
+      as described in the partition table section.</p>
+    <ol class="steps">
+      <li>Block 0 is zeroed first. This removes any old container header, so an
+        interrupted run cannot look like a valid container.</li>
+      <li>The rest of the checkpoint ring (blocks 3 to 16) is cleared. The first
+        two ring blocks are written later with the container's starting state.</li>
+      <li>The Space Manager (block 17) and the chunk info blocks (starting at
+        block 18) record which blocks are free.</li>
+      <li>The allocation bitmaps, the container object map, the volume object
+        map, the volume superblock, and the empty root directory are written in
+        turn.</li>
+      <li>The checkpoint map is written, and then the container superblock copy
+        in the ring.</li>
+      <li>Finally block 0 is written. This is the step that activates the
+        container. The checkpoint is flushed to disk before block 0 is written.</li>
+    </ol>
+
+    <h3>Block map at a glance</h3>
+    <table>
+      <thead><tr><th>Blocks</th><th>Contents</th></tr></thead>
+      <tbody>
+        <tr><td>0</td><td>Container superblock (the active copy, written last)</td></tr>
+        <tr><td>1 to 8</td><td>Checkpoint descriptor ring</td></tr>
+        <tr><td>9 to 16</td><td>Checkpoint data ring (reserved)</td></tr>
+        <tr><td>17</td><td>Space Manager</td></tr>
+        <tr><td>18 onward</td><td>Chunk info blocks, one per 126 chunks</td></tr>
+        <tr><td>Right after the chunk info blocks</td><td>Allocation bitmap for the first chunk</td></tr>
+        <tr><td>Following blocks</td><td>Container object map and its tree, volume superblock, volume object map and its tree, and the root directory tree</td></tr>
+      </tbody>
+    </table>
+    <p>A <em>chunk</em> is a group of 32768 blocks, which is 128 MiB. The first
+      chunk holds all of the metadata above. Every other chunk starts out free,
+      apart from its own first block.</p>
+
+    <h2 id="limits">Limits and status</h2>
+    <ul>
+      <li><strong>Block size:</strong> always 4096 bytes.</li>
+      <li><strong>Minimum size:</strong> 256 blocks, which is 1 MiB of APFS
+        space, plus about 37 KiB for the GPT on a new disk.</li>
+      <li><strong>Maximum size:</strong> the formatter stores all chunk info in a
+        single Space Manager block. This limits the target to a large size
+        (several terabytes). Targets above this limit are refused.</li>
+      <li><strong>Volumes:</strong> exactly one volume per container.</li>
+      <li><strong>Encryption:</strong> the volume is created unencrypted.</li>
+      <li><strong>Snapshots and clones:</strong> not created.</li>
+      <li><strong>Partitions:</strong> one APFS partition per target, created in
+        a GPT. The tool does not create other partitions, and it does not read
+        BSD disklabels.</li>
+    </ul>
+
+    <div class="box warn">
+      <p><strong>Status:</strong> the layout described on this page is what
+        the formatter writes. The partition table code has not yet been built or
+        run on a disk. Whether the NetBSD APFS driver mounts the result
+        has not yet been confirmed on a real mount. Treat new containers as
+        experimental, keep copies of anything important, and see the
+        <a href="../apfs-driver/pages/mount-and-unmount.html">mount and unmount
+        notes</a> for how the driver reads them.</p>
+    </div>
+
+    <h2 id="glossary">Glossary</h2>
+    <table>
+      <thead><tr><th>Term</th><th>Plain meaning</th></tr></thead>
+      <tbody>
+        <tr><td>Block</td><td>The unit of storage. Here, every block is 4096 bytes.</td></tr>
+        <tr><td>Container</td><td>The APFS storage area that holds one or more volumes.</td></tr>
+        <tr><td>Volume</td><td>A file system inside a container. This is where your files live.</td></tr>
+        <tr><td>Superblock</td><td>The header that describes a container or volume.</td></tr>
+        <tr><td>Checkpoint</td><td>A saved, consistent state of the container that can be recovered after a crash.</td></tr>
+        <tr><td>Space Manager</td><td>The part that keeps track of free and used blocks.</td></tr>
+        <tr><td>Chunk</td><td>A group of 32768 blocks (128 MiB) that the Space Manager tracks together.</td></tr>
+        <tr><td>Object map (omap)</td><td>A lookup table that maps object IDs to block numbers.</td></tr>
+        <tr><td>Image file</td><td>An ordinary file that stands in for a disk, useful for practice.</td></tr>
+        <tr><td>GPT</td><td>GUID Partition Table. The list of partitions stored at the start and end of a disk.</td></tr>
+        <tr><td>Protective MBR</td><td>A one-entry MBR that tells older tools the disk is in use by a GPT, so they do not overwrite it.</td></tr>
+        <tr><td>LBA</td><td>Logical block address. A sector number, where a sector is 512 bytes.</td></tr>
+      </tbody>
+    </table>
+  </main>
+
+  <footer>
+    <p>Related guides:
+      <a href="../../README.md">APFS implementation notes</a>,
+      <a href="../apfs-driver/index.html">NetBSD APFS driver reference</a>,
+      <a href="../apfs-driver/pages/container-superblock.html">container superblock</a>,
+      <a href="../apfs-driver/pages/space-manager.html">Space Manager</a>.</p>
+  </footer>
+</body>
+</html>
