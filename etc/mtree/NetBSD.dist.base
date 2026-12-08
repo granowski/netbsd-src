@@ -56,6 +56,7 @@
 ./etc/racoon
 ./etc/rc.conf.d
 ./etc/rc.d
+./etc/rc.d.blueberry
 ./etc/saslc.d
 ./etc/saslc.d/postfix
 ./etc/saslc.d/postfix/mech

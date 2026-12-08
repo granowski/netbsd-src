@@ -1,0 +1,47 @@
+#!/bin/sh
+#
+# $NetBSD$
+#
+
+# PROVIDE: blueberry_user
+# REQUIRE: mountall
+# BEFORE:  LOGIN
+
+$_rc_subr_loaded . /etc/rc.subr
+
+name="blueberry_user"
+rcvar=$name
+start_cmd="blueberry_user_start"
+stop_cmd=":"
+
+blueberry_user_name="blueberry"
+blueberry_user_home="/home/blueberry"
+blueberry_user_uid="1000"
+blueberry_user_gid="100"
+blueberry_user_entry='blueberry:$6$xtQw2UlsocjHxhUI$gaLWy/RzbOA.p0mKxjetBKn4WVU1pfgywanQE9iNUEcqyMGkG8Hqoz415bsBNXgeu1Nh.d0hmK/u/OHTc..yD1:1000:100::-1::Blueberry User:/home/blueberry:/bin/sh'
+
+blueberry_user_start()
+{
+	if /usr/bin/id -u "${blueberry_user_name}" >/dev/null 2>&1; then
+		return 0
+	fi
+
+	echo "Adding ${blueberry_user_name} user on first boot."
+
+	if ! /usr/bin/grep -q "^${blueberry_user_name}:" /etc/master.passwd; then
+		printf '%s\n' "${blueberry_user_entry}" >> /etc/master.passwd
+	fi
+
+	if ! /usr/sbin/pwd_mkdb -p /etc/master.passwd; then
+		echo "Failed to rebuild the password database."
+		return 1
+	fi
+
+	if [ ! -d "${blueberry_user_home}" ]; then
+		/bin/mkdir -p "${blueberry_user_home}"
+		/usr/sbin/chown "${blueberry_user_uid}:${blueberry_user_gid}" "${blueberry_user_home}"
+	fi
+}
+
+load_rc_config $name
+run_rc_command "$1"
