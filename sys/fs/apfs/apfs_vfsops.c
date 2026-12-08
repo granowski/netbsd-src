@@ -160,6 +160,65 @@ apfs_load_integrity(struct apfsmount *amp)
 	return error;
 }
 
+static const uint8_t apfs_gpt_type_guid[16] = {
+	0xef, 0x57, 0x34, 0x7c, 0x00, 0x00, 0xaa, 0x11,
+	0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec, 0xac
+};
+
+static int
+apfs_gpt_find_apfs(struct vnode *devvp, uint64_t *startp)
+{
+	struct buf *bp;
+	uint8_t *e;
+	uint64_t entries_lba, first, last;
+	uint32_t count, esize, per_sector, sec, i, nsec;
+	int error;
+
+	*startp = 0;
+	error = bread(devvp, 1, DEV_BSIZE, 0, &bp);
+	if (error != 0)
+		return error;
+	if (memcmp(bp->b_data, "EFI PART", 8) != 0) {
+		brelse(bp, 0);
+		return 0;
+	}
+	memcpy(&entries_lba, (uint8_t *)bp->b_data + 72, sizeof(entries_lba));
+	memcpy(&count, (uint8_t *)bp->b_data + 80, sizeof(count));
+	memcpy(&esize, (uint8_t *)bp->b_data + 84, sizeof(esize));
+	brelse(bp, 0);
+
+	entries_lba = le64toh(entries_lba);
+	count = le32toh(count);
+	esize = le32toh(esize);
+	if (esize != 128 || count == 0 || count > 128)
+		return EINVAL;
+
+	per_sector = DEV_BSIZE / esize;
+	nsec = (count + per_sector - 1) / per_sector;
+	for (sec = 0; sec < nsec; sec++) {
+		error = bread(devvp, (daddr_t)(entries_lba + sec), DEV_BSIZE,
+		    0, &bp);
+		if (error != 0)
+			return error;
+		for (i = 0; i < per_sector && sec * per_sector + i < count; i++) {
+			e = (uint8_t *)bp->b_data + i * esize;
+			if (memcmp(e, apfs_gpt_type_guid, sizeof(apfs_gpt_type_guid)) != 0)
+				continue;
+			memcpy(&first, e + 32, sizeof(first));
+			memcpy(&last, e + 40, sizeof(last));
+			first = le64toh(first);
+			last = le64toh(last);
+			brelse(bp, 0);
+			if (last < first || (first * DEV_BSIZE) % 4096 != 0)
+				return EINVAL;
+			*startp = first;
+			return 0;
+		}
+		brelse(bp, 0);
+	}
+	return 0;
+}
+
 int
 apfs_mount(struct mount *mp, const char *path, void *data, size_t *data_len)
 {
@@ -172,7 +231,7 @@ apfs_mount(struct mount *mp, const char *path, void *data, size_t *data_len)
 	int error, mode;
 	uint32_t block_size, max_file_systems;
 	bool found_file_system;
-	uint64_t stored_checksum;
+	uint64_t stored_checksum, part_start;
 	dev_t dev;
 
 	if (args == NULL) {
@@ -223,8 +282,13 @@ apfs_mount(struct mount *mp, const char *path, void *data, size_t *data_len)
 		return error;
 	}
 
-	/* 3. Read block zero to discover the container block size. */
-	error = bread(devvp, 0, 4096, 0, &bp);
+	/* 3. Locate the APFS partition (offset 0 if not GPT-partitioned) and read the container superblock. */
+	error = apfs_gpt_find_apfs(devvp, &part_start);
+	if (error) {
+		printf("apfs_mount: cannot read GPT: error %d\n", error);
+		goto error_close;
+	}
+	error = bread(devvp, (daddr_t)part_start, 4096, 0, &bp);
 	if (error) {
 		printf("apfs_mount: cannot read container superblock: error %d\n",
 		    error);
@@ -261,7 +325,7 @@ apfs_mount(struct mount *mp, const char *path, void *data, size_t *data_len)
 	if (block_size != 4096) {
 		brelse(bp, 0);
 		bp = NULL;
-		error = bread(devvp, 0, block_size, 0, &bp);
+		error = bread(devvp, (daddr_t)part_start, block_size, 0, &bp);
 		if (error != 0) {
 			printf("apfs_mount: cannot read full container superblock: "
 			    "error %d\n", error);
@@ -298,6 +362,7 @@ apfs_mount(struct mount *mp, const char *path, void *data, size_t *data_len)
 	/* 4. Allocate and initialize apfsmount */
 	amp = kmem_zalloc(sizeof(*amp), KM_SLEEP);
 	amp->am_mountp = mp;
+	amp->am_part_sectors = part_start;
 	amp->am_dev = dev;
 	amp->am_devvp = devvp;
 	amp->am_block_size = block_size;
