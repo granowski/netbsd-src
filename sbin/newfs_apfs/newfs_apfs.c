@@ -644,6 +644,77 @@ gpt_apfs_partition(int fd, uint64_t media_size, off_t *offsetp,
 }
 
 static int
+gpt_retype_copy(int fd, uint64_t hdr_lba, uint64_t first_lba, bool commit)
+{
+	uint8_t hsec[GPT_SECTOR_SIZE], entries[GPT_ENTRIES_BYTES];
+	gpt_header_t *h = (gpt_header_t *)hsec;
+	uint32_t count, esize, hsize;
+	bool found = false;
+
+	if (read_bytes(fd, (off_t)(hdr_lba * GPT_SECTOR_SIZE), hsec,
+	    sizeof(hsec)) == -1) {
+		warn("cannot read GPT header at LBA %llu",
+		    (unsigned long long)hdr_lba);
+		return -1;
+	}
+	if (memcmp(hsec, GPT_SIGNATURE, sizeof(h->signature)) != 0) {
+		warnx("no GPT header at LBA %llu",
+		    (unsigned long long)hdr_lba);
+		return -1;
+	}
+	hsize = le32toh(h->header_size);
+	if (hsize < sizeof(*h) || hsize > GPT_SECTOR_SIZE ||
+	    !gpt_header_crc_ok(hsec, hsize)) {
+		warnx("corrupt GPT header at LBA %llu; refusing to modify the "
+		    "partition table", (unsigned long long)hdr_lba);
+		return -1;
+	}
+	count = le32toh(h->entry_count);
+	esize = le32toh(h->entry_size);
+	if (esize != GPT_ENTRY_SIZE || count == 0 || count > GPT_ENTRY_COUNT) {
+		warnx("unsupported GPT entry layout");
+		return -1;
+	}
+	if (read_bytes(fd, (off_t)(le64toh(h->entries_lba) * GPT_SECTOR_SIZE),
+	    entries, count * esize) == -1) {
+		warn("cannot read GPT entries");
+		return -1;
+	}
+	if (gpt_crc32(entries, count * esize) != le32toh(h->entries_crc)) {
+		warnx("corrupt GPT entries; refusing to modify the partition "
+		    "table");
+		return -1;
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		gpt_entry_t *e = (gpt_entry_t *)(entries + i * esize);
+
+		if (le64toh(e->first_lba) != first_lba)
+			continue;
+		memcpy(e->type_guid, gpt_apfs_type_guid, sizeof(e->type_guid));
+		found = true;
+		break;
+	}
+	if (!found) {
+		warnx("no GPT partition starts at LBA %llu; refusing to modify "
+		    "the partition table", (unsigned long long)first_lba);
+		return -1;
+	}
+	if (!commit)
+		return 0;
+	h->entries_crc = htole32(gpt_crc32(entries, count * esize));
+	h->header_crc = 0;
+	h->header_crc = htole32(gpt_crc32(hsec, hsize));
+	if (write_bytes(fd, (off_t)(le64toh(h->entries_lba) * GPT_SECTOR_SIZE),
+	    entries, count * esize) == -1 ||
+	    write_bytes(fd, (off_t)(hdr_lba * GPT_SECTOR_SIZE), hsec,
+	    sizeof(hsec)) == -1) {
+		warn("cannot write GPT");
+		return -1;
+	}
+	return 0;
+}
+
+static int
 get_media_size(int fd, const struct stat *st, uint64_t *sizep)
 {
 	off_t media_size;
@@ -1050,13 +1121,52 @@ format_apfs(int fd, uint64_t block_count, const char *volname)
 	return 0;
 }
 
+static int
+wedge_parent_open(const struct dkwedge_info *dkw, int *fdp,
+    uint64_t *sectorsp)
+{
+	char path[sizeof(dkw->dkw_parent) + 8];
+	off_t size;
+	int fd;
+
+	snprintf(path, sizeof(path), "/dev/r%sc", dkw->dkw_parent);
+	fd = open(path, O_RDWR);
+	if (fd == -1) {
+		warn("cannot open %s", path);
+		return -1;
+	}
+	if (ioctl(fd, DIOCGMEDIASIZE, &size) == -1 || size < GPT_SECTOR_SIZE) {
+		warnx("cannot determine media size of %s", path);
+		close(fd);
+		return -1;
+	}
+	*fdp = fd;
+	*sectorsp = (uint64_t)size / GPT_SECTOR_SIZE;
+	return 0;
+}
+
+static int
+wedge_parent_retype(int fd, uint64_t sectors, const struct dkwedge_info *dkw,
+    bool commit)
+{
+	uint64_t offset = (uint64_t)dkw->dkw_offset;
+
+	if (gpt_retype_copy(fd, 1, offset, commit) == -1 ||
+	    gpt_retype_copy(fd, sectors - 1, offset, commit) == -1)
+		return -1;
+	return 0;
+}
+
 int
 main(int argc, char *argv[])
 {
 	struct stat st;
+	struct dkwedge_info dkw;
 	uint64_t media_size, part_size, block_count, tail_bytes;
+	uint64_t parent_sectors = 0;
 	const char *volname = "Untitled";
-	int ch, fd, rv;
+	bool wedge = false;
+	int ch, fd, pfd = -1, rv;
 
 	while ((ch = getopt(argc, argv, "v:")) != -1) {
 		switch (ch) {
@@ -1079,13 +1189,34 @@ main(int argc, char *argv[])
 		err(EXIT_FAILURE, "cannot stat %s", argv[0]);
 	if (get_media_size(fd, &st, &media_size) == -1)
 		err(EXIT_FAILURE, "cannot determine media size of %s", argv[0]);
-	if (gpt_apfs_partition(fd, media_size, &apfs_part_offset,
+	if ((S_ISBLK(st.st_mode) || S_ISCHR(st.st_mode)) &&
+	    ioctl(fd, DIOCGWEDGEINFO, &dkw) == 0)
+		wedge = true;
+	if (wedge) {
+		if (media_size / APFS_BLOCK_SIZE < APFS_MIN_BLOCKS)
+			errx(EXIT_FAILURE, "%s is too small for an APFS container",
+			    argv[0]);
+		if (wedge_parent_open(&dkw, &pfd, &parent_sectors) == -1 ||
+		    wedge_parent_retype(pfd, parent_sectors, &dkw, false) == -1)
+			errx(EXIT_FAILURE, "cannot prepare an APFS partition on %s",
+			    argv[0]);
+		part_size = media_size;
+	} else if (gpt_apfs_partition(fd, media_size, &apfs_part_offset,
 	    &part_size) == -1)
 		errx(EXIT_FAILURE, "cannot prepare an APFS partition on %s",
 		    argv[0]);
 	block_count = part_size / APFS_BLOCK_SIZE;
 	tail_bytes = part_size % APFS_BLOCK_SIZE;
 	rv = format_apfs(fd, block_count, volname);
+	if (rv == 0 && wedge) {
+		if (wedge_parent_retype(pfd, parent_sectors, &dkw, true) == -1 ||
+		    fsync(pfd) == -1) {
+			warn("cannot update the GPT of %s", dkw.dkw_parent);
+			rv = -1;
+		}
+		if (close(pfd) == -1 && rv == 0)
+			err(EXIT_FAILURE, "cannot close %s", dkw.dkw_parent);
+	}
 	if (close(fd) == -1 && rv == 0)
 		err(EXIT_FAILURE, "cannot close %s", argv[0]);
 	if (rv == 0) {
