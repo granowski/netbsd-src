@@ -100,7 +100,7 @@ apfs_bread(struct apfsmount *amp, apfs_paddr_t paddr, struct buf **bpp)
 	sectors_per_block = amp->am_block_size / DEV_BSIZE;
 	if ((uint64_t)paddr > (uint64_t)INT64_MAX / sectors_per_block)
 		return EOVERFLOW;
-	blkno = (uint64_t)paddr * sectors_per_block;
+	blkno = (uint64_t)paddr * sectors_per_block + amp->am_part_sectors;
 
 	int error = bread(amp->am_devvp, (daddr_t)blkno, amp->am_block_size,
 	    0, bpp);
@@ -123,7 +123,7 @@ apfs_getblk(struct apfsmount *amp, apfs_paddr_t paddr, struct buf **bpp)
 	sectors_per_block = amp->am_block_size / DEV_BSIZE;
 	if ((uint64_t)paddr > (uint64_t)INT64_MAX / sectors_per_block)
 		return EOVERFLOW;
-	blkno = (uint64_t)paddr * sectors_per_block;
+	blkno = (uint64_t)paddr * sectors_per_block + amp->am_part_sectors;
 
 	APFS_TRACE("getblk wait paddr=%lld blkno=%lld\n", (long long)paddr,
 	    (long long)blkno);
@@ -150,7 +150,7 @@ apfs_bwrite(struct apfsmount *amp, apfs_paddr_t paddr, struct buf *bp)
 	sectors_per_block = amp->am_block_size / DEV_BSIZE;
 	if ((uint64_t)paddr > (uint64_t)INT64_MAX / sectors_per_block)
 		return EOVERFLOW;
-	blkno = (uint64_t)paddr * sectors_per_block;
+	blkno = (uint64_t)paddr * sectors_per_block + amp->am_part_sectors;
 
 	bp->b_blkno = (daddr_t)blkno;
 	bp->b_bcount = amp->am_block_size;

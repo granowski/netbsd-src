@@ -591,6 +591,7 @@ struct apfsmount {
     struct mount    *am_mountp;
     dev_t            am_dev;
     struct vnode    *am_devvp;
+    uint64_t         am_part_sectors;
     uint32_t         am_block_size;
     uint32_t         am_block_shift;
     nx_superblock_t  am_nx;

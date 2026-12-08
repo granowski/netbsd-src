@@ -1158,9 +1158,9 @@ apfs_vop_bmap(void *v)
 		return 0;
 	}
 
-	*ap->a_bnp = (phys_addr + (logical_addr - extent_start) /
+	*ap->a_bnp = ((phys_addr + (logical_addr - extent_start) /
 	    amp->am_block_size)
-	    << (amp->am_block_shift - DEV_BSHIFT);
+	    << (amp->am_block_shift - DEV_BSHIFT)) + amp->am_part_sectors;
 	
 	if (ap->a_runp) {
 		*ap->a_runp = (extent_len - (key.logical_addr - found_key.logical_addr)) / amp->am_block_size - 1;
