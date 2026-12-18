@@ -584,6 +584,7 @@ typedef struct apfs_tx {
     uint64_t                tx_nx_next_oid_snapshot;
     oid_t                   tx_nx_omap_oid_snapshot;
     uint64_t                tx_checkpoint_xid_snapshot;
+    uint32_t                tx_eph_count;   /* checkpoint data ring slots used */
     uint32_t                tx_free_count;
     apfs_free_span_t        tx_frees[APFS_TX_MAX_FREES];
 } apfs_tx_t;

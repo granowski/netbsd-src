@@ -17,6 +17,10 @@ None of the recent `sys/fs/apfs/apfs_subr.c` changes has been built into a kerne
 - [ ] Mount an existing image with a stale `nx_omap_oid` and confirm the first transaction repairs it.
 - [ ] Confirm the replaced omap and tree-node blocks are released by the space manager one checkpoint after they are queued.
 
+- [ ] Checkpoint data ring: after a NetBSD commit on a Mac-formatted disk, check that every `cpm_paddr` of an ephemeral object lies in `[nx_xp_data_base, +nx_xp_data_blocks)`, that `nx_xp_data_index`/`len`/`next` cover exactly the objects of that checkpoint, and that macOS then accepts the checkpoint and shows the files.
+- [ ] Unit test for the ring allocator (`apfs_tx_alloc_ephemeral`) and the two-pass `apfs_tx_stage_ephemerals`: wrap-around, ring-full `ENOSPC`, legacy out-of-ring objects queued for freeing.
+- [ ] Ephemeral objects other than the Space Manager and the free-queue trees are only copied forward byte for byte. Nothing in the driver edits them yet. If one is ever edited, its new block must come from `apfs_tx_alloc_ephemeral`.
+
 ## Block accounting (leaks and dangling references)
 
 - [ ] `apfs_btree_remove_record` and the other tree-copy paths in `apfs_subr.c` likely leave the replaced blocks unfreed. Audit each one and queue the old blocks.
