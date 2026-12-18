@@ -4102,6 +4102,158 @@ apfs_tx_alloc_block(apfs_tx_t *tx, uint64_t count, apfs_paddr_t *paddrp)
 	return error;
 }
 
+/* True if paddr lies inside the container's checkpoint data ring. */
+static bool
+apfs_paddr_in_xp_data(struct apfsmount *amp, uint64_t paddr)
+{
+	uint64_t base = le64toh((uint64_t)amp->am_nx.nx_xp_data_base);
+	uint64_t blocks = le32toh(amp->am_nx.nx_xp_data_blocks);
+
+	return blocks != 0 && paddr >= base && paddr < base + blocks;
+}
+
+/*
+ * Ephemeral objects belong in the checkpoint data ring. Each commit writes
+ * its whole set into consecutive ring slots starting at nx_xp_data_next, and
+ * records that range in nx_xp_data_index/len. Hand out the next slot.
+ */
+static int
+apfs_tx_alloc_ephemeral(apfs_tx_t *tx, apfs_paddr_t *paddrp)
+{
+	struct apfsmount *amp = tx->tx_amp;
+	uint64_t base = le64toh((uint64_t)amp->am_nx.nx_xp_data_base);
+	uint32_t blocks = le32toh(amp->am_nx.nx_xp_data_blocks);
+	uint32_t old_len = le32toh(amp->am_nx.nx_xp_data_len);
+	uint32_t next = le32toh(amp->am_nx.nx_xp_data_next);
+
+	if (blocks == 0 || base == 0 || next >= blocks || old_len > blocks) {
+		printf("apfs: tx_alloc_ephemeral xid=0x%llx invalid checkpoint "
+		    "data ring (base %llu blocks %u next %u len %u)\n",
+		    (unsigned long long)tx->tx_xid, (unsigned long long)base,
+		    blocks, next, old_len);
+		return EINVAL;
+	}
+	/* The previous checkpoint's objects must survive until this commit. */
+	if ((uint64_t)old_len + tx->tx_eph_count + 1 > blocks) {
+		printf("apfs: tx_alloc_ephemeral xid=0x%llx checkpoint data "
+		    "ring full\n", (unsigned long long)tx->tx_xid);
+		return ENOSPC;
+	}
+	*paddrp = (apfs_paddr_t)(base +
+	    ((uint64_t)next + tx->tx_eph_count) % blocks);
+	tx->tx_eph_count++;
+	APFS_TRACE("tx_alloc_ephemeral xid=0x%llx paddr=%lld count=%u\n",
+	    (unsigned long long)tx->tx_xid, (long long)*paddrp,
+	    tx->tx_eph_count);
+	return 0;
+}
+
+/*
+ * Copy every ephemeral object that is not yet in this checkpoint's range of
+ * the data ring into the next slots, and point its mapping at the copy. The
+ * result is that all ephemeral objects of the checkpoint are contiguous in
+ * [nx_xp_data_index, nx_xp_data_index + nx_xp_data_len).
+ *
+ * It runs twice. The early pass runs before the Space Manager update: the
+ * block of an ephemeral object that lived outside the ring is replaced, so
+ * it is queued for freeing now, while the free queue can still be written.
+ * The Space Manager and the free-queue trees are rewritten by that update,
+ * so the early pass leaves them alone. The late pass copies what remains.
+ */
+static int
+apfs_tx_stage_ephemerals(apfs_tx_t *tx, bool early)
+{
+	struct apfsmount *amp = tx->tx_amp;
+	uint64_t base = le64toh((uint64_t)amp->am_nx.nx_xp_data_base);
+	uint32_t blocks = le32toh(amp->am_nx.nx_xp_data_blocks);
+	uint32_t next = le32toh(amp->am_nx.nx_xp_data_next);
+	int error;
+
+	if (blocks == 0 || base == 0 || next >= blocks)
+		return EINVAL;
+
+	for (uint32_t i = 0; i < tx->tx_map_count; i++) {
+		checkpoint_mapping_t *entry = &tx->tx_mappings[i];
+		struct buf *old_bp, *new_bp;
+		apfs_paddr_t new_paddr;
+		uint64_t paddr;
+
+		if ((le32toh(entry->cpm_type) & OBJ_STORAGE_MASK) !=
+		    OBJ_EPHEMERAL)
+			continue;
+		paddr = le64toh((uint64_t)entry->cpm_paddr);
+		if (apfs_paddr_in_xp_data(amp, paddr)) {
+			uint64_t off = (paddr - base + blocks - next) % blocks;
+
+			/* Already written into this checkpoint's range. */
+			if (off < tx->tx_eph_count)
+				continue;
+		} else if (early && le32toh(entry->cpm_subtype) !=
+		    OBJECT_TYPE_SPACEMAN_FREE_QUEUE) {
+			/*
+			 * An earlier build kept this object outside the ring.
+			 * The previous checkpoint still uses the block. (A
+			 * free-queue tree is released when it is reaped.)
+			 */
+			error = apfs_free_queue_add(tx, (apfs_paddr_t)paddr, 1);
+			if (error == ENOSPC) {
+				printf("apfs: tx_stage_ephemerals xid=0x%llx free "
+				    "queue full, block %llu leaked\n",
+				    (unsigned long long)tx->tx_xid,
+				    (unsigned long long)paddr);
+			} else if (error != 0) {
+				printf("apfs: tx_stage_ephemerals xid=0x%llx cannot "
+				    "free block %llu error=%d\n",
+				    (unsigned long long)tx->tx_xid,
+				    (unsigned long long)paddr, error);
+				return error;
+			}
+		}
+
+		/* The Space Manager update rewrites these two kinds. */
+		if (early && (le64toh(entry->cpm_oid) ==
+		    le64toh(amp->am_nx.nx_spaceman_oid) ||
+		    le32toh(entry->cpm_subtype) ==
+		    OBJECT_TYPE_SPACEMAN_FREE_QUEUE))
+			continue;
+
+		error = apfs_tx_alloc_ephemeral(tx, &new_paddr);
+		if (error != 0)
+			return error;
+		error = apfs_bread(amp, (apfs_paddr_t)paddr, &old_bp);
+		if (error != 0) {
+			printf("apfs: tx_stage_ephemerals xid=0x%llx cannot read "
+			    "oid %llu at %llu error=%d\n",
+			    (unsigned long long)tx->tx_xid,
+			    (unsigned long long)le64toh(entry->cpm_oid),
+			    (unsigned long long)paddr, error);
+			return error;
+		}
+		error = apfs_getblk(amp, new_paddr, &new_bp);
+		if (error != 0) {
+			brelse(old_bp, 0);
+			return error;
+		}
+		memcpy(new_bp->b_data, old_bp->b_data, amp->am_block_size);
+		brelse(old_bp, 0);
+		error = apfs_bwrite(amp, new_paddr, new_bp);
+		if (error != 0) {
+			printf("apfs: tx_stage_ephemerals xid=0x%llx cannot write "
+			    "oid %llu at %llu error=%d\n",
+			    (unsigned long long)tx->tx_xid,
+			    (unsigned long long)le64toh(entry->cpm_oid),
+			    (unsigned long long)new_paddr, error);
+			return error;
+		}
+		entry->cpm_paddr = (apfs_paddr_t)htole64((uint64_t)new_paddr);
+		APFS_TRACE("tx_stage_ephemerals xid=0x%llx oid=%llu %llu -> %lld\n",
+		    (unsigned long long)tx->tx_xid,
+		    (unsigned long long)le64toh(entry->cpm_oid),
+		    (unsigned long long)paddr, (long long)new_paddr);
+	}
+	return 0;
+}
+
 int
 apfs_tx_add_mapping(apfs_tx_t *tx, uint32_t type, uint32_t subtype,
     uint32_t size, oid_t fs_oid, oid_t oid, apfs_paddr_t paddr)
@@ -4468,7 +4620,7 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 	if (tx->tx_free_count > 0) {
 		fq_oid = le64toh(amp->am_nx.nx_next_oid);
 		amp->am_nx.nx_next_oid = htole64(fq_oid + 1);
-		error = apfs_tx_alloc_block(tx, 1, &fq_paddr);
+		error = apfs_tx_alloc_ephemeral(tx, &fq_paddr);
 		if (error != 0)
 			goto out;
 	}
@@ -4512,13 +4664,17 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 				start_key = reap->resume_key;
 		}
 
-		error = apfs_sm_stage_blocks(&st, prev_fq_paddr, 1, false);
-		if (error != 0)
-			goto out;
+		/* A tree inside the checkpoint data ring is not bitmap space. */
+		if (!apfs_paddr_in_xp_data(amp, (uint64_t)prev_fq_paddr)) {
+			error = apfs_sm_stage_blocks(&st, prev_fq_paddr, 1,
+			    false);
+			if (error != 0)
+				goto out;
+		}
 	}
 
-	/* Allocated blocks, including the new Space Manager, get their bits set. */
-	error = apfs_tx_alloc_block(tx, 1, &new_sm_paddr);
+	/* The new Space Manager is an ephemeral object in the data ring. */
+	error = apfs_tx_alloc_ephemeral(tx, &new_sm_paddr);
 	if (error != 0)
 		goto out;
 
@@ -4692,6 +4848,15 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 	if (error != 0)
 		goto out;
 
+	/*
+	 * The previous free-queue tree was reaped above, so its mapping would
+	 * only linger and fill the mapping table.
+	 */
+	if (le64toh(sm->sm_fq[0].sfq_tree_oid) != 0 &&
+	    le64toh(sm->sm_fq[0].sfq_tree_oid) != fq_oid)
+		apfs_tx_remove_mapping(tx, 0,
+		    le64toh(sm->sm_fq[0].sfq_tree_oid));
+
 	/* 5. Register free-queue B-tree root mapping in transaction */
 	if (tx->tx_free_count > 0) {
 		error = apfs_tx_add_mapping(tx, OBJ_BTREE | OBJ_EPHEMERAL,
@@ -4805,11 +4970,31 @@ apfs_tx_commit(apfs_tx_t *tx)
 		return error;
 	}
 
+	/* Phase 0: ephemeral objects outside the data ring move into it */
+	error = apfs_tx_stage_ephemerals(tx, true);
+	if (error != 0) {
+		printf("apfs: DATA NOT WRITTEN: tx_commit xid=0x%llx cannot "
+		    "stage ephemeral objects error=%d\n",
+		    (unsigned long long)tx->tx_xid, error);
+		apfs_tx_abort(tx);
+		return error;
+	}
+
 	/* Phase 1: Update Space Manager, CIBs, and Bitmaps if any allocations made */
 	error = apfs_spaceman_tx_update(tx);
 	APFS_TRACE("tx_commit xid=0x%llx spaceman_update error=%d\n",
 	    (unsigned long long)tx->tx_xid, error);
 	if (error != 0) {
+		apfs_tx_abort(tx);
+		return error;
+	}
+
+	/* Phase 1b: every ephemeral object of this checkpoint lives in the data ring */
+	error = apfs_tx_stage_ephemerals(tx, false);
+	if (error != 0) {
+		printf("apfs: DATA NOT WRITTEN: tx_commit xid=0x%llx cannot "
+		    "stage ephemeral objects error=%d\n",
+		    (unsigned long long)tx->tx_xid, error);
 		apfs_tx_abort(tx);
 		return error;
 	}
@@ -4938,6 +5123,17 @@ apfs_tx_commit(apfs_tx_t *tx)
 	new_nx->nx_next_xid = htole64(tx->tx_xid + 1);
 	new_nx->nx_xp_desc_index = htole32(new_desc_index);
 	new_nx->nx_xp_desc_len = htole32(new_desc_len);
+	{
+		uint32_t data_blocks = le32toh(amp->am_nx.nx_xp_data_blocks);
+		uint32_t data_next = le32toh(amp->am_nx.nx_xp_data_next);
+
+		/* This checkpoint's ephemeral objects: [next, next + count) */
+		new_nx->nx_xp_data_index = htole32(data_next);
+		new_nx->nx_xp_data_len = htole32(tx->tx_eph_count);
+		new_nx->nx_xp_data_next = htole32(
+		    (uint32_t)(((uint64_t)data_next + tx->tx_eph_count) %
+		    data_blocks));
+	}
 	apfs_obj_set_cksum(amp, new_nx);
 	memcpy(&committed_nx, new_nx, sizeof(committed_nx));
 
