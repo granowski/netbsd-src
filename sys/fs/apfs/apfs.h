@@ -557,7 +557,7 @@ typedef enum {
 
 /* Maximum ephemeral mappings per checkpoint transaction */
 #define APFS_TX_MAX_MAPPINGS 16
-#define APFS_TX_MAX_FREES    16
+#define APFS_TX_MAX_FREES    32
 #define APFS_TX_MAX_OMAPS    8
 
 typedef struct apfs_free_span {

@@ -2568,6 +2568,47 @@ apfs_btree_free_entry_refs(struct apfs_btree_entry_ref *entries, uint32_t count)
 }
 
 /*
+ * Queue a tree node block that a copy-on-write update replaced. The block
+ * still belongs to the previous checkpoint, so the space manager releases it
+ * only after that checkpoint is gone. A full queue is logged, not fatal.
+ */
+static int
+apfs_btree_free_old_node(apfs_tx_t *tx, apfs_paddr_t paddr)
+{
+	int error;
+
+	if (paddr == 0)
+		return 0;
+	error = apfs_free_queue_add(tx, paddr, 1);
+	if (error == ENOSPC) {
+		printf("apfs: btree xid=0x%llx free queue full, old node "
+		    "block %lld leaked\n", (unsigned long long)tx->tx_xid,
+		    (long long)paddr);
+		return 0;
+	}
+	if (error != 0)
+		printf("apfs: btree xid=0x%llx cannot free old node block "
+		    "%lld error=%d\n", (unsigned long long)tx->tx_xid,
+		    (long long)paddr, error);
+	return error;
+}
+
+/* Queue the old blocks of path entries [first, last] for freeing. */
+static int
+apfs_btree_free_path_nodes(apfs_tx_t *tx, const apfs_btree_path_t *path,
+    uint32_t first, uint32_t last)
+{
+	int error;
+
+	for (uint32_t d = first; d <= last; d++) {
+		error = apfs_btree_free_old_node(tx, path->bp_entries[d].pe_paddr);
+		if (error != 0)
+			return error;
+	}
+	return 0;
+}
+
+/*
  * A leaf below the root of an object-map-mapped tree is republished through
  * the object map alone, so the root's btree_info key count is not touched.
  * Copy the root to a new block with the key count incremented and publish
@@ -2613,8 +2654,12 @@ apfs_btree_root_add_key(apfs_tx_t *tx, oid_t omap_oid, uint32_t tree_flags,
 	if (error != 0)
 		return error;
 
-	return apfs_btree_update_mapping(tx, omap_oid, tree_flags, root_oid,
+	error = apfs_btree_update_mapping(tx, omap_oid, tree_flags, root_oid,
 	    new_paddr, type, subtype);
+	if (error != 0)
+		return error;
+
+	return apfs_btree_free_old_node(tx, root_paddr);
 }
 
 /* B-Tree Insertion with COW Cascade & Node Splitting */
@@ -2839,6 +2884,9 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 			apfs_btree_free_entry_refs(all_entries, new_nkeys);
 			if (error != 0)
 				return error;
+			error = apfs_btree_free_old_node(tx, old_leaf_paddr);
+			if (error != 0)
+				return error;
 			if (leaf_depth > 0 && !is_replace)
 				error = apfs_btree_root_add_key(tx, omap_oid,
 				    tree_flags, path.bp_entries[0].pe_oid,
@@ -2921,7 +2969,8 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 
 		*tree_oid = (oid_t)child_paddr;
 		apfs_btree_free_entry_refs(all_entries, new_nkeys);
-		return 0;
+		/* Every node on the path was copied; queue the old ones. */
+		return apfs_btree_free_path_nodes(tx, &path, 0, leaf_depth);
 	}
 
 	/* 4. Split node */
@@ -3052,7 +3101,16 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 			error = EINVAL;
 		}
 		apfs_btree_free_entry_refs(all_entries, new_nkeys);
-		return error;
+		if (error != 0)
+			return error;
+		/*
+		 * The old root is replaced, and new_leaf_paddr was allocated
+		 * for the unsplit copy but never written or referenced.
+		 */
+		error = apfs_btree_free_old_node(tx, old_leaf_paddr);
+		if (error != 0)
+			return error;
+		return apfs_btree_free_old_node(tx, new_leaf_paddr);
 	} else {
 		/* Non-root leaf split */
 		apfs_paddr_t left_paddr = new_leaf_paddr;
@@ -3357,6 +3415,14 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 		}
 
 		kmem_free(split_pivot_key, split_pivot_key_len);
+		if (child_was_split) {
+			/* Cannot publish the split; nothing was replaced. */
+			printf("apfs: btree xid=0x%llx split of an interior "
+			    "node is not supported\n",
+			    (unsigned long long)tx->tx_xid);
+			apfs_btree_free_entry_refs(all_entries, new_nkeys);
+			return ENOSPC;
+		}
 		if ((tree_flags & BTREE_PHYSICAL) != 0) {
 			*tree_oid = (oid_t)child_paddr;
 			error = 0;
@@ -3370,7 +3436,10 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 			error = EINVAL;
 		}
 		apfs_btree_free_entry_refs(all_entries, new_nkeys);
-		return error;
+		if (error != 0)
+			return error;
+		/* Every node on the path was copied; queue the old ones. */
+		return apfs_btree_free_path_nodes(tx, &path, 0, leaf_depth);
 	}
 }
 

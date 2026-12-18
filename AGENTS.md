@@ -22,6 +22,15 @@ If you really mean to discard a value, cast it to `void` and add a one-line reas
 
 This form is the only accepted way to discard a value on purpose. It is greppable, so accidental discards stand out in review. Use it sparingly.
 
+## File Systems Must Be Correct
+
+A file system cannot be allowed to fail. A lost write, a dangling reference or a leaked block corrupts a user's data, so correctness comes before speed and convenience.
+
+- Every disk block must be accounted for. A block is either free in the space manager, or referenced by live metadata, or queued in the free queue until the checkpoint that still uses it is gone. No block may be unaccounted for.
+- A block that is allocated and never freed, or freed while still referenced, or referenced but never written, is a bug. Fix it in the change that finds it. Do not defer it, work around it, or note it as a known limitation.
+- Every copy-on-write update must account for the block it replaces and for any block it allocated but did not use.
+- Logic must be shown to work by a unit test. If none exists for the code you change, add one, or if that is not yet possible, say so in the summary and record it as follow-up work. A test for the allocate, replace and free paths of each tree update is needed at some point.
+
 ## Scope
 
 - Functions declared `void` are not affected by this rule, because they return nothing to check.
