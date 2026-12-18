@@ -2566,6 +2566,56 @@ apfs_btree_free_entry_refs(struct apfs_btree_entry_ref *entries, uint32_t count)
 	kmem_free(entries, sizeof(*entries) * count);
 }
 
+/*
+ * A leaf below the root of an object-map-mapped tree is republished through
+ * the object map alone, so the root's btree_info key count is not touched.
+ * Copy the root to a new block with the key count incremented and publish
+ * it at the transaction XID.
+ */
+static int
+apfs_btree_root_add_key(apfs_tx_t *tx, oid_t omap_oid, uint32_t tree_flags,
+    oid_t root_oid, apfs_paddr_t root_paddr)
+{
+	struct apfsmount *amp = tx->tx_amp;
+	struct buf *bp, *new_bp;
+	btree_node_phys_t *node;
+	btree_info_t *rinfo;
+	apfs_paddr_t new_paddr;
+	uint32_t type, subtype;
+	int error;
+
+	error = apfs_bread(amp, root_paddr, &bp);
+	if (error != 0)
+		return error;
+	error = apfs_tx_alloc_block(tx, 1, &new_paddr);
+	if (error != 0) {
+		brelse(bp, 0);
+		return error;
+	}
+	error = apfs_getblk(amp, new_paddr, &new_bp);
+	if (error != 0) {
+		brelse(bp, 0);
+		return error;
+	}
+	memcpy(new_bp->b_data, bp->b_data, amp->am_block_size);
+	brelse(bp, 0);
+
+	node = (btree_node_phys_t *)new_bp->b_data;
+	rinfo = (btree_info_t *)((char *)node + amp->am_block_size -
+	    sizeof(*rinfo));
+	rinfo->bt_key_count = htole64(le64toh(rinfo->bt_key_count) + 1);
+	type = le32toh(node->btn_o.o_type);
+	subtype = le32toh(node->btn_o.o_subtype);
+	apfs_obj_init(&node->btn_o, root_oid, tx->tx_xid, type, subtype);
+	apfs_obj_set_cksum(amp, node);
+	error = apfs_bwrite(amp, new_paddr, new_bp);
+	if (error != 0)
+		return error;
+
+	return apfs_btree_update_mapping(tx, omap_oid, tree_flags, root_oid,
+	    new_paddr, type, subtype);
+}
+
 /* B-Tree Insertion with COW Cascade & Node Splitting */
 int
 apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
@@ -2783,6 +2833,12 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 			    tree_flags, leaf_oid, new_leaf_paddr, leaf_type,
 			    leaf_subtype);
 			apfs_btree_free_entry_refs(all_entries, new_nkeys);
+			if (error != 0)
+				return error;
+			if (leaf_depth > 0 && !is_replace)
+				error = apfs_btree_root_add_key(tx, omap_oid,
+				    tree_flags, path.bp_entries[0].pe_oid,
+				    path.bp_entries[0].pe_paddr);
 			return error;
 		}
 
@@ -4880,6 +4936,36 @@ apfs_create_file(struct apfsmount *amp, oid_t parent_oid, const char *name,
 	    drec_key, drec_key_size, &drec_val, sizeof(drec_val));
 	kmem_free(drec_key, drec_key_size);
 	if (error != 0) {
+		apfs_tx_abort(&tx);
+		return error;
+	}
+
+	/* 3. Parent directory inode: one more child, new mod/change time */
+	j_key_t par_key;
+	par_key.obj_id_and_type = htole64((parent_oid & OBJ_ID_MASK) |
+	    ((uint64_t)APFS_TYPE_INODE << OBJ_TYPE_SHIFT));
+	uint8_t *par_buf = kmem_alloc(amp->am_block_size, KM_SLEEP);
+	size_t par_len = 0;
+	error = apfs_btree_search(amp, omap_oid, root_tree_oid, &par_key,
+	    sizeof(par_key), par_buf, amp->am_block_size, NULL, 0, &par_len);
+	if (error == 0 && par_len >= sizeof(j_inode_val_t)) {
+		j_inode_val_t *par_val = (j_inode_val_t *)par_buf;
+
+		par_val->nchildren =
+		    (int32_t)htole32(le32toh((uint32_t)par_val->nchildren) + 1);
+		par_val->mod_time = htole64(now_ns);
+		par_val->change_time = htole64(now_ns);
+		error = apfs_btree_insert_record(&tx, omap_oid, &root_tree_oid,
+		    &par_key, sizeof(par_key), par_buf, par_len);
+	} else if (error == 0) {
+		error = EINVAL;
+	}
+	kmem_free(par_buf, amp->am_block_size);
+	if (error != 0) {
+		printf("apfs: create_file xid=0x%llx parent inode 0x%llx "
+		    "update failed error=%d\n",
+		    (unsigned long long)tx.tx_xid,
+		    (unsigned long long)parent_oid, error);
 		apfs_tx_abort(&tx);
 		return error;
 	}
