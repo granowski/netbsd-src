@@ -1703,7 +1703,8 @@ apfs_omap_lookup_internal(struct apfsmount *amp, apfs_tx_t *tx,
         brelse(bp, 0);
         return EINVAL;
     }
-    if (le64toh(omap->omap_o.o_oid) != omap_oid ||
+    if ((le64toh(omap->omap_o.o_oid) != omap_oid &&
+        le64toh(omap->omap_o.o_oid) != (oid_t)omap_paddr) ||
         le64toh(omap->omap_o.o_xid) > xid ||
         (le32toh(omap->omap_o.o_type) & OBJECT_TYPE_MASK) != OBJ_OMAP) {
         printf("apfs_omap_lookup: invalid OMap object at APFS block %llu "
@@ -2818,8 +2819,11 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 		btree_node_phys_t *new_leaf = (btree_node_phys_t *)new_bp->b_data;
 		leaf_type = (leaf_type & ~OBJECT_TYPE_MASK) |
 		    ((leaf_flags & BTNODE_ROOT) ? OBJ_BTREE : OBJ_BTREE_NODE);
-		apfs_obj_init(&new_leaf->btn_o, leaf_oid, tx->tx_xid,
-		    leaf_type, leaf_subtype);
+		/* A physical node's oid is its own block address. */
+		apfs_obj_init(&new_leaf->btn_o,
+		    ((tree_flags & BTREE_PHYSICAL) == 0 && omap_oid != 0 &&
+		    *tree_oid != omap_oid) ? leaf_oid : (oid_t)new_leaf_paddr,
+		    tx->tx_xid, leaf_type, leaf_subtype);
 		apfs_obj_set_cksum(amp, new_leaf);
 		error = apfs_bwrite(amp, new_leaf_paddr, new_bp);
 		if (error != 0) {
@@ -3702,6 +3706,42 @@ apfs_btree_insert(struct apfsmount *amp, oid_t *tree_oid, void *key, void *val)
 	return apfs_tx_commit(&tx);
 }
 
+/*
+ * Object map objects are physical: their oid is their block address and
+ * they are located through nx_omap_oid / apfs_omap_oid, not through the
+ * checkpoint map. Drop a stale checkpoint-map entry left by older writes.
+ */
+static void
+apfs_tx_remove_mapping(apfs_tx_t *tx, oid_t fs_oid, oid_t oid)
+{
+	for (uint32_t i = 0; i < tx->tx_map_count; i++) {
+		if (le64toh(tx->tx_mappings[i].cpm_oid) != oid ||
+		    le64toh(tx->tx_mappings[i].cpm_fs_oid) != fs_oid)
+			continue;
+		for (uint32_t j = i + 1; j < tx->tx_map_count; j++)
+			tx->tx_mappings[j - 1] = tx->tx_mappings[j];
+		tx->tx_map_count--;
+		return;
+	}
+}
+
+static int
+apfs_tx_stage_omap(apfs_tx_t *tx, oid_t oid, apfs_paddr_t paddr)
+{
+	for (uint32_t i = 0; i < tx->tx_omap_count; i++) {
+		if (tx->tx_omaps[i].os_oid == oid) {
+			tx->tx_omaps[i].os_paddr = paddr;
+			return 0;
+		}
+	}
+	if (tx->tx_omap_count >= APFS_TX_MAX_OMAPS)
+		return ENOSPC;
+	tx->tx_omaps[tx->tx_omap_count].os_oid = oid;
+	tx->tx_omaps[tx->tx_omap_count].os_paddr = paddr;
+	tx->tx_omap_count++;
+	return 0;
+}
+
 int
 apfs_omap_update(apfs_tx_t *tx, oid_t omap_oid, oid_t oid,
     apfs_paddr_t paddr)
@@ -3712,9 +3752,10 @@ apfs_omap_update(apfs_tx_t *tx, oid_t omap_oid, oid_t oid,
 	omap_phys_t *omap;
 	omap_key_t key, found_key;
 	omap_val_t val, found_val;
-	apfs_paddr_t omap_paddr, new_omap_paddr;
-	oid_t tree_oid;
+	apfs_paddr_t omap_paddr, new_omap_paddr, cont_paddr;
+	oid_t tree_oid, cont_oid, new_omap_oid;
 	uint32_t object_type, object_subtype;
+	bool is_container, reuse;
 	int error;
 
 	if (tx == NULL || tx->tx_amp == NULL ||
@@ -3728,13 +3769,32 @@ apfs_omap_update(apfs_tx_t *tx, oid_t omap_oid, oid_t oid,
 	    &omap_paddr);
 	if (error != 0)
 		return error;
+
+	/* The container omap is the one nx_omap_oid resolves to. */
+	cont_oid = le64toh(amp->am_nx.nx_omap_oid);
+	error = apfs_omap_object_paddr(amp, tx, cont_oid, tx->tx_xid,
+	    &cont_paddr);
+	if (error != 0)
+		return error;
+	is_container = (cont_paddr == omap_paddr);
+
+	/* A copy made earlier in this transaction is rewritten in place. */
+	reuse = false;
+	for (uint32_t i = 0; i < tx->tx_omap_count; i++) {
+		if (tx->tx_omaps[i].os_paddr == omap_paddr) {
+			reuse = true;
+			break;
+		}
+	}
+
 	error = apfs_bread(amp, omap_paddr, &bp);
 	if (error != 0)
 		return error;
 
 	omap = (omap_phys_t *)bp->b_data;
 	if (!apfs_checksum_valid(amp, omap) ||
-	    le64toh(omap->omap_o.o_oid) != omap_oid ||
+	    (le64toh(omap->omap_o.o_oid) != omap_oid &&
+	     le64toh(omap->omap_o.o_oid) != (oid_t)omap_paddr) ||
 	    (le32toh(omap->omap_o.o_type) & OBJECT_TYPE_MASK) != OBJ_OMAP ||
 	    le64toh(omap->omap_o.o_xid) > tx->tx_xid) {
 		brelse(bp, 0);
@@ -3778,52 +3838,59 @@ apfs_omap_update(apfs_tx_t *tx, oid_t omap_oid, oid_t oid,
 	    (unsigned long long)tx->tx_xid, (unsigned long long)omap_oid,
 	    (unsigned long long)oid, (long long)paddr, (unsigned long long)tree_oid);
 
-	error = apfs_tx_alloc_block(tx, 1, &new_omap_paddr);
-	if (error != 0)
-		goto out;
+	if (reuse) {
+		new_omap_paddr = omap_paddr;
+	} else {
+		error = apfs_tx_alloc_block(tx, 1, &new_omap_paddr);
+		if (error != 0)
+			goto out;
+	}
+	new_omap_oid = (oid_t)new_omap_paddr;
 	error = apfs_getblk(amp, new_omap_paddr, &new_bp);
 	if (error != 0)
 		goto out;
 	memcpy(new_bp->b_data, omap_copy, amp->am_block_size);
 	omap = (omap_phys_t *)new_bp->b_data;
 	omap->omap_tree_oid = htole64(tree_oid);
-	apfs_obj_init(&omap->omap_o, omap_oid, tx->tx_xid, object_type,
+	apfs_obj_init(&omap->omap_o, new_omap_oid, tx->tx_xid, object_type,
 	    object_subtype);
 	apfs_obj_set_cksum(amp, omap);
 	error = apfs_bwrite(amp, new_omap_paddr, new_bp);
 	if (error != 0)
 		goto out;
 
-	uint32_t stage_index;
-	for (stage_index = 0; stage_index < tx->tx_omap_count; stage_index++) {
-		if (tx->tx_omaps[stage_index].os_oid == omap_oid)
-			break;
+	/*
+	 * Every oid this transaction used for the old copy, and the new
+	 * oid, resolve to the new block from now on.
+	 */
+	for (uint32_t i = 0; i < tx->tx_omap_count; i++) {
+		if (tx->tx_omaps[i].os_paddr == omap_paddr)
+			tx->tx_omaps[i].os_paddr = new_omap_paddr;
 	}
-	if (stage_index == tx->tx_omap_count) {
-		if (tx->tx_omap_count >= APFS_TX_MAX_OMAPS) {
-			error = ENOSPC;
-			goto out;
-		}
-		tx->tx_omap_count++;
-	}
-	tx->tx_omaps[stage_index].os_oid = omap_oid;
-	tx->tx_omaps[stage_index].os_paddr = new_omap_paddr;
+	error = apfs_tx_stage_omap(tx, omap_oid, new_omap_paddr);
+	if (error != 0)
+		goto out;
+	error = apfs_tx_stage_omap(tx, new_omap_oid, new_omap_paddr);
+	if (error != 0)
+		goto out;
 
-	if (omap_oid == le64toh(amp->am_nx.nx_omap_oid)) {
-		error = apfs_tx_add_mapping(tx, object_type, object_subtype,
-		    amp->am_block_size, 0, omap_oid, new_omap_paddr);
+	/*
+	 * Point the superblock that owns this omap at the new copy, so a
+	 * reader that follows the on-disk oid reaches the latest mappings.
+	 */
+	if (is_container) {
+		amp->am_nx.nx_omap_oid = htole64(new_omap_oid);
 	} else {
-		for (uint32_t i = 0; i < tx->tx_map_count; i++) {
-			if (le64toh(tx->tx_mappings[i].cpm_oid) == omap_oid) {
-				tx->tx_mappings[i].cpm_paddr =
-				    (apfs_paddr_t)htole64((uint64_t)new_omap_paddr);
-				break;
-			}
-		}
-		error = apfs_omap_update(tx,
-		    le64toh(amp->am_nx.nx_omap_oid), omap_oid,
-		    new_omap_paddr);
+		amp->am_sb.apfs_omap_oid = htole64(new_omap_oid);
 	}
+	if (is_container) {
+		apfs_tx_remove_mapping(tx, 0, cont_oid);
+		apfs_tx_remove_mapping(tx, 0, omap_oid);
+	}
+	APFS_TRACE("omap_update xid=0x%llx %s omap oid %llu -> %llu\n",
+	    (unsigned long long)tx->tx_xid,
+	    is_container ? "container" : "volume",
+	    (unsigned long long)omap_oid, (unsigned long long)new_omap_oid);
 
 out:
 	kmem_free(omap_copy, amp->am_block_size);
@@ -3869,6 +3936,7 @@ apfs_tx_begin(struct apfsmount *amp, apfs_tx_t *tx)
 	tx->tx_state = APFS_TX_STATE_ACTIVE;
 	memcpy(&tx->tx_sb_snapshot, &amp->am_sb, sizeof(tx->tx_sb_snapshot));
 	tx->tx_nx_next_oid_snapshot = le64toh(amp->am_nx.nx_next_oid);
+	tx->tx_nx_omap_oid_snapshot = le64toh(amp->am_nx.nx_omap_oid);
 	tx->tx_checkpoint_xid_snapshot = amp->am_checkpoint_xid;
 	tx->tx_resv.rt_tx_id = tx->tx_xid;
 	tx->tx_resv.rt_count = 0;
@@ -3999,6 +4067,8 @@ apfs_tx_abort(apfs_tx_t *tx)
 		memcpy(&tx->tx_amp->am_sb, &tx->tx_sb_snapshot,
 		    sizeof(tx->tx_sb_snapshot));
 		tx->tx_amp->am_nx.nx_next_oid = htole64(tx->tx_nx_next_oid_snapshot);
+		tx->tx_amp->am_nx.nx_omap_oid =
+		    htole64(tx->tx_nx_omap_oid_snapshot);
 		tx->tx_amp->am_checkpoint_xid = tx->tx_checkpoint_xid_snapshot;
 	}
 
