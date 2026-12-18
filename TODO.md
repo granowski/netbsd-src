@@ -1,0 +1,58 @@
+# TODO
+
+Outstanding work noted during the APFS write-path investigation. Items are grouped by area. `AGENTS.md` says a leaked or dangling block must be fixed in the change that finds it, so the block-accounting items below are bugs and not optional follow-ups.
+
+## Not yet verified
+
+None of the recent `sys/fs/apfs/apfs_subr.c` changes has been built into a kernel, booted, or run. Only `gcc -fsyntax-only -Wall` against stub headers was run.
+
+- [ ] Build the kernel and mount a fresh image read-write.
+- [ ] Create and write files, sync, unmount, then dump the device and decode it offline.
+- [ ] Check that `nx_omap_oid` in the newest container superblock equals the block address of the latest container omap copy.
+- [ ] Check that `apfs_omap_oid` in the newest volume superblock equals the block address of the latest volume omap copy.
+- [ ] Check that omap and omap-tree nodes have a header oid equal to their block address.
+- [ ] Check that the root `bt_key_count` matches the leaf key count after inserts.
+- [ ] Check that the parent directory `nchildren` matches its entry count after create.
+- [ ] Mount the resulting image in macOS and confirm the files are visible. If they are not, check the checkpoint map, space manager validity and other fsck-level checks.
+- [ ] Mount an existing image with a stale `nx_omap_oid` and confirm the first transaction repairs it.
+- [ ] Confirm the replaced omap and tree-node blocks are released by the space manager one checkpoint after they are queued.
+
+## Block accounting (leaks and dangling references)
+
+- [ ] `apfs_btree_remove_record` and the other tree-copy paths in `apfs_subr.c` likely leave the replaced blocks unfreed. Audit each one and queue the old blocks.
+- [ ] The free queue is capped by `APFS_TX_MAX_FREES` (now 32). A transaction that replaces more blocks than that only logs the overflow and leaks the rest. Replace the fixed array with a bound that cannot overflow, or split the work across transactions.
+- [ ] Truncating a file that frees many extents in one transaction can reach the cap sooner, because the container and volume omap updates each use a slot.
+- [ ] Interior-node splits of a non-root parent are not implemented. They now fail with `ENOSPC`. Implement the split so large directories can grow.
+- [ ] Find any remaining allocate-but-unused blocks on error paths in `apfs_btree_insert_record` and the omap update.
+
+## Tests
+
+- [ ] Add a unit test for the allocate, replace and free paths of each tree update. `AGENTS.md` requires this and none exists.
+- [ ] Add a test for the omap update: new copy oid, `nx_omap_oid` repoint, old block queued for free, same-transaction rewrite in place.
+- [ ] Add an offline decoder check that follows `nx_omap_oid` (the spec order) and not the driver's checkpoint-map order. The earlier "file tree reachable" result used the driver's order and was wrong.
+- [ ] Add a regression test for multi-block checkpoint maps (more mappings than one block holds).
+
+## Correctness issues found
+
+- [ ] Inode id allocator: NetBSD ids 170 to 173 collided with macOS Spotlight ids 171 and 172, because the allocator worked from a stale view. Make the allocator read the current next-id state.
+- [ ] `apfs_vfsops_sync` discards the result of `VOP_FSYNC` (`sys/fs/apfs/apfs_vfsops.c`, line 719). Check and propagate it.
+- [ ] Review other discarded return values in `sys/fs/apfs` against `AGENTS.md`.
+- [ ] Find out why macOS skipped NetBSD's XIDs 85 to 90 and wrote its own XIDs over the ring slots. The stale `nx_omap_oid` is a sufficient explanation, but another check may also have failed.
+- [ ] Check the ring-slot reuse rules so another writer's commits cannot take slots that hold unpublished NetBSD checkpoints.
+
+## Logging
+
+- [ ] Implement the loud-failure logging plan in `.junie/plans/loud-transaction-failure-logging.md`. It adds an always-on `apfs: DATA NOT WRITTEN:` line at each failed write, commit, abort, sync, fsync and forced unmount. Nothing from it exists in the tree yet.
+- [ ] Add the mapping count to the traces in `apfs_tx_stage_superblock` and `apfs_tx_add_mapping`. The plan asked for it and it was skipped by choice.
+- [ ] Confirm the `APFS_TRACE` output reaches `/var/log/messages` on a booted kernel.
+
+## Documentation
+
+- [ ] Link `documentations/web/apfs-driver/pages/checkpoint-file-tree.html` from `documentations/web/apfs-driver/index.html` and from the related-pages list in `commit-path.html`. No link to it exists yet.
+- [ ] Update the checkpoint file-tree and commit-path pages for the omap changes: physical oids for omap objects, `nx_omap_oid` repointing, and the dropped checkpoint-map entry for the omap.
+- [ ] Update `how-to-fix-the-flush.txt` or remove it. `apfs_flush_superblock` no longer exists in the tree, and the commit path already flushes the ring.
+- [ ] Record the macOS dump procedure (`diskutil`, `dd` on `/dev/rdiskN`) in `DISK-MOUNTING.md`.
+
+## Recovery (optional)
+
+- [ ] The files written to the test disk before the macOS write (`qwer.txt`, `zxcv.txt`, `sdfg.txt`, `poiu.txt`, `QWER.txt`) are intact in blocks that no checkpoint references. Write a recovery script if the data is needed. The disk itself is not to be repaired.
