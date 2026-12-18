@@ -3718,6 +3718,9 @@ apfs_omap_update(apfs_tx_t *tx, oid_t omap_oid, oid_t oid,
 	    sizeof(key), &val, sizeof(val));
 	if (error != 0)
 		goto out;
+	APFS_TRACE("omap_update xid=0x%llx omap_oid=%llu oid=%llu paddr=%lld tree_oid=%llu\n",
+	    (unsigned long long)tx->tx_xid, (unsigned long long)omap_oid,
+	    (unsigned long long)oid, (long long)paddr, (unsigned long long)tree_oid);
 
 	error = apfs_tx_alloc_block(tx, 1, &new_omap_paddr);
 	if (error != 0)
@@ -3902,6 +3905,9 @@ apfs_tx_add_mapping(apfs_tx_t *tx, uint32_t type, uint32_t subtype,
 			entry->cpm_pad = 0;
 			entry->cpm_paddr =
 			    (apfs_paddr_t)htole64((uint64_t)paddr);
+			APFS_TRACE("tx_add_mapping xid=0x%llx update oid=%llu fs_oid=%llu paddr=%lld count=%u\n",
+			    (unsigned long long)tx->tx_xid, (unsigned long long)oid,
+			    (unsigned long long)fs_oid, (long long)paddr, tx->tx_map_count);
 			return 0;
 		}
 	}
@@ -3916,6 +3922,9 @@ apfs_tx_add_mapping(apfs_tx_t *tx, uint32_t type, uint32_t subtype,
 	entry->cpm_fs_oid = htole64(fs_oid);
 	entry->cpm_oid = htole64(oid);
 	entry->cpm_paddr = (apfs_paddr_t)htole64((uint64_t)paddr);
+	APFS_TRACE("tx_add_mapping xid=0x%llx new oid=%llu fs_oid=%llu paddr=%lld count=%u\n",
+	    (unsigned long long)tx->tx_xid, (unsigned long long)oid,
+	    (unsigned long long)fs_oid, (long long)paddr, tx->tx_map_count);
 
 	return 0;
 }
@@ -4533,7 +4542,13 @@ apfs_tx_stage_superblock(apfs_tx_t *tx)
 		return error;
 
 	memcpy(&amp->am_sb, &new_sb, sizeof(amp->am_sb));
-	return apfs_omap_update(tx, omap_oid, fs_oid, paddr);
+	APFS_TRACE("stage_superblock xid=0x%llx fs_oid=%llu omap_oid=%llu paddr=%lld\n",
+	    (unsigned long long)tx->tx_xid, (unsigned long long)fs_oid,
+	    (unsigned long long)omap_oid, (long long)paddr);
+	error = apfs_omap_update(tx, omap_oid, fs_oid, paddr);
+	APFS_TRACE("stage_superblock xid=0x%llx omap_update error=%d\n",
+	    (unsigned long long)tx->tx_xid, error);
+	return error;
 }
 
 int
@@ -4872,7 +4887,12 @@ apfs_create_file(struct apfsmount *amp, oid_t parent_oid, const char *name,
 	/* Update superblock */
 	uint64_t num_files = le64toh(amp->am_sb.apfs_num_files);
 	amp->am_sb.apfs_num_files = htole64(num_files + 1);
+	APFS_TRACE("create_file xid=0x%llx root_tree_oid before=%llu\n",
+	    (unsigned long long)tx.tx_xid,
+	    (unsigned long long)le64toh(amp->am_sb.apfs_root_tree_oid));
 	amp->am_sb.apfs_root_tree_oid = htole64(root_tree_oid);
+	APFS_TRACE("create_file xid=0x%llx root_tree_oid after=%llu\n",
+	    (unsigned long long)tx.tx_xid, (unsigned long long)root_tree_oid);
 
 	error = apfs_tx_commit(&tx);
 	if (error != 0)
