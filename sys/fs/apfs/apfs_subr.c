@@ -3875,6 +3875,29 @@ apfs_omap_update(apfs_tx_t *tx, oid_t omap_oid, oid_t oid,
 		goto out;
 
 	/*
+	 * The old copy belongs to an earlier checkpoint. Queue it for
+	 * freeing at this XID so the space manager releases it once that
+	 * checkpoint is gone. A copy made earlier in this transaction was
+	 * rewritten in place and is still in use.
+	 */
+	if (!reuse) {
+		error = apfs_free_queue_add(tx, omap_paddr, 1);
+		if (error == ENOSPC) {
+			printf("apfs: omap_update xid=0x%llx free queue full, "
+			    "old omap block %lld leaked\n",
+			    (unsigned long long)tx->tx_xid,
+			    (long long)omap_paddr);
+			error = 0;
+		} else if (error != 0) {
+			printf("apfs: omap_update xid=0x%llx cannot free old "
+			    "omap block %lld error=%d\n",
+			    (unsigned long long)tx->tx_xid,
+			    (long long)omap_paddr, error);
+			goto out;
+		}
+	}
+
+	/*
 	 * Point the superblock that owns this omap at the new copy, so a
 	 * reader that follows the on-disk oid reaches the latest mappings.
 	 */
