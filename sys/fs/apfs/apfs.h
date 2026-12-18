@@ -8,6 +8,7 @@
 #include <sys/vnode.h>
 #include <sys/uuid.h>
 #include <sys/queue.h>
+#include <sys/syslog.h>
 #include <miscfs/genfs/genfs_node.h>
 
 #ifndef APFS_DEBUG
@@ -15,7 +16,7 @@
 #endif
 
 #if APFS_DEBUG
-#define APFS_TRACE(...)	printf("apfs_trace: " __VA_ARGS__)
+#define APFS_TRACE(...)	log(LOG_DEBUG, "apfs_trace: " __VA_ARGS__)
 #else
 #define APFS_TRACE(...)	do { } while (0)
 #endif
