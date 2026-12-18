@@ -4887,7 +4887,7 @@ apfs_tx_stage_superblock(apfs_tx_t *tx)
 	struct buf *bp;
 	apfs_superblock_t new_sb;
 	apfs_superblock_t *sb;
-	apfs_paddr_t paddr;
+	apfs_paddr_t paddr, old_paddr;
 	oid_t fs_oid, omap_oid;
 	uint32_t type, subtype;
 	int error;
@@ -4914,7 +4914,52 @@ apfs_tx_stage_superblock(apfs_tx_t *tx)
 	memcpy(&new_sb, &amp->am_sb, sizeof(new_sb));
 	sb = &new_sb;
 	apfs_obj_init(&sb->apfs_o, fs_oid, tx->tx_xid, type, subtype);
+	/*
+	 * Record this implementation in the volume's modification history,
+	 * newest entry first, so other readers can tell who last wrote it.
+	 */
+	{
+		static const char mod_id[] = "NetBSD apfs";
+		struct apfs_modified_by *mb = sb->apfs_modified_by;
+		struct timespec ts;
+		uint64_t now_ns;
+
+		nanotime(&ts);
+		now_ns = (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+		if (memcmp(mb[0].id, mod_id, sizeof(mod_id)) != 0) {
+			memmove(&mb[1], &mb[0],
+			    (APFS_MAX_HIST - 1) * sizeof(mb[0]));
+			memset(&mb[0], 0, sizeof(mb[0]));
+			memcpy(mb[0].id, mod_id, sizeof(mod_id));
+		}
+		mb[0].timestamp = htole64(now_ns);
+		mb[0].last_xid = htole64(tx->tx_xid);
+		sb->apfs_last_mod_time = htole64(now_ns);
+	}
 	memset(bp->b_data, 0, amp->am_block_size);
+	/*
+	 * Fields past apfs_superblock_t belong to the volume's other writers
+	 * (macOS keeps clone info there). Start from the previous copy of the
+	 * volume superblock so that data is carried forward, not dropped.
+	 */
+	error = apfs_omap_lookup(amp, omap_oid, fs_oid, tx->tx_xid - 1,
+	    &old_paddr);
+	if (error == 0 && old_paddr != paddr) {
+		struct buf *old_bp;
+
+		error = apfs_bread(amp, old_paddr, &old_bp);
+		if (error == 0) {
+			memcpy(bp->b_data, old_bp->b_data, amp->am_block_size);
+			brelse(old_bp, 0);
+		}
+	}
+	if (error != 0) {
+		printf("apfs: stage_superblock xid=0x%llx cannot read the "
+		    "previous volume superblock error=%d, its tail is not "
+		    "carried forward\n", (unsigned long long)tx->tx_xid,
+		    error);
+		memset(bp->b_data, 0, amp->am_block_size);
+	}
 	memcpy(bp->b_data, sb, sizeof(*sb));
 	sb = (apfs_superblock_t *)bp->b_data;
 	apfs_obj_set_cksum(amp, sb);
@@ -5114,6 +5159,42 @@ apfs_tx_commit(apfs_tx_t *tx)
 	if (error != 0) {
 		apfs_tx_abort(tx);
 		return error;
+	}
+
+	/*
+	 * The block must not carry stale bytes. Fields past nx_superblock_t
+	 * are kept by macOS, so start from the previous checkpoint's
+	 * container superblock and then apply this commit's changes.
+	 */
+	{
+		struct buf *old_bp;
+		uint32_t prev_slot = (old_desc_index + old_desc_len +
+		    desc_blocks - 1) % desc_blocks;
+		apfs_paddr_t prev_paddr = (apfs_paddr_t)(desc_base + prev_slot);
+		bool copied = false;
+
+		if (old_desc_len != 0 && prev_paddr != sb_paddr) {
+			error = apfs_bread(amp, prev_paddr, &old_bp);
+			if (error == 0) {
+				const nx_superblock_t *old_nx =
+				    (const nx_superblock_t *)old_bp->b_data;
+
+				if (le32toh(old_nx->nx_magic) == NX_MAGIC) {
+					memcpy(bp->b_data, old_bp->b_data,
+					    amp->am_block_size);
+					copied = true;
+				}
+				brelse(old_bp, 0);
+			}
+		}
+		if (!copied) {
+			printf("apfs: tx_commit xid=0x%llx previous container "
+			    "superblock at %lld not usable (error=%d), its "
+			    "tail is not carried forward\n",
+			    (unsigned long long)tx->tx_xid,
+			    (long long)prev_paddr, error);
+			memset(bp->b_data, 0, amp->am_block_size);
+		}
 	}
 
 	new_nx = (nx_superblock_t *)bp->b_data;

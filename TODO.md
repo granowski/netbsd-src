@@ -21,6 +21,11 @@ None of the recent `sys/fs/apfs/apfs_subr.c` changes has been built into a kerne
 - [ ] Unit test for the ring allocator (`apfs_tx_alloc_ephemeral`) and the two-pass `apfs_tx_stage_ephemerals`: wrap-around, ring-full `ENOSPC`, legacy out-of-ring objects queued for freeing.
 - [ ] Ephemeral objects other than the Space Manager and the free-queue trees are only copied forward byte for byte. Nothing in the driver edits them yet. If one is ever edited, its new block must come from `apfs_tx_alloc_ephemeral`.
 
+- [ ] Superblock tails: `apfs_tx_commit` and `apfs_tx_stage_superblock` now start each new container and volume superblock from a copy of the previous full block, so macOS-written bytes past `nx_superblock_t` (offsets 1312 and 1384 on the test disk) and past `apfs_superblock_t` (offsets 1056 and 1064) are carried forward. Verify on a dump that those bytes match the previous checkpoint and that macOS accepts the NetBSD checkpoint. This is not shown to be why macOS rejects NetBSD's checkpoints: the container superblocks of the `poop.txt` transactions (XIDs 191 and 192) were overwritten by macOS and could not be inspected.
+- [ ] Unit test for the superblock tail carry-forward, including the fallback when the previous block cannot be read.
+- [ ] Modification history: `apfs_tx_stage_superblock` now puts `NetBSD apfs` (with timestamp and commit XID) at index 0 of `apfs_modified_by` and updates `apfs_last_mod_time`, as the spec requires of every writer. Verify on a dump, and unit test the shift and the in-place refresh. Note: `apfs_cloneinfo_xid` is left alone, so it will differ from `apfs_modified_by[0].last_xid`; the spec says that tells readers a different implementation modified the volume and that the clone flags are then not trusted.
+- [ ] Find what the undocumented volume superblock fields at offsets 1056 and 1064 (macOS writes the XID of its last commit and `0x200000000` there) mean. The spec does not describe them. They are carried forward as written, not maintained.
+
 ## Block accounting (leaks and dangling references)
 
 - [ ] `apfs_btree_remove_record` and the other tree-copy paths in `apfs_subr.c` likely leave the replaced blocks unfreed. Audit each one and queue the old blocks.
