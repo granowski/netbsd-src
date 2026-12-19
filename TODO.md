@@ -67,6 +67,10 @@ Still open:
 - [ ] Review other discarded return values in `sys/fs/apfs` against `AGENTS.md`.
 - [ ] Find out why macOS skipped NetBSD's XIDs 85 to 90 and wrote its own XIDs over the ring slots. The stale `nx_omap_oid` is a sufficient explanation, but another check may also have failed.
 - [ ] Check the ring-slot reuse rules so another writer's commits cannot take slots that hold unpublished NetBSD checkpoints.
+- [ ] Verify the delete fix on a kernel: `rm` of a file on a NetBSD-written APFS volume must commit, release the vnode (`vput` in `apfs_vop_remove` and `apfs_vop_rmdir`), and leave no vnode lock held. The failed delete in `disk-testing-messages3.txt` (XID 0x18d) was aborted by an object-map lookup at the committed XID, after the transaction had already rewritten the volume omap.
+- [ ] Add a unit test for `apfs_omap_lookup_internal` with `am_tx_xid` set: a transaction must resolve objects it wrote at its own XID, and readers that do not hold `am_lock` must keep using the committed XID.
+- [ ] Review the other `apfs_btree_iterate` and `apfs_btree_search` callers that run inside a transaction with the committed XID (`apfs_unlink_entry_tx`, `apfs_truncate_file_extents`, `apfs_extent_replace`). They now see the transaction's own writes, so check that none depends on the old view.
+- [ ] Audit every VOP that consumes a vnode (`WILLPUT` in `sys/kern/vnode_if.src`), such as rename, for a missing `vput` or `vrele` on error paths.
 
 ## Logging
 

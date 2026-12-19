@@ -615,6 +615,12 @@ struct apfsmount {
     apfs_superblock_t am_sb;
     uint32_t         am_desc_blocks;
     uint64_t         am_checkpoint_xid;
+    /*
+     * XID of the open transaction, 0 when none. Set under am_lock by
+     * apfs_tx_begin and cleared before am_lock is released. Lookups made
+     * by the lock holder use it, so a transaction reads what it wrote.
+     */
+    uint64_t         am_tx_xid;
     bool             am_checkpoint_degraded;
     uint32_t         am_hash_type;
     uint32_t         am_hash_size;

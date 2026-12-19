@@ -1684,6 +1684,15 @@ apfs_omap_lookup_internal(struct apfsmount *amp, apfs_tx_t *tx,
         return EINVAL;
     }
 
+    /*
+     * The thread that holds the open transaction sees the objects the
+     * transaction has already written at its own XID, such as the volume
+     * object map copied earlier in the same delete or create.
+     */
+    if (amp->am_tx_xid != 0 && amp->am_tx_xid > xid &&
+        mutex_owned(&amp->am_lock))
+        xid = amp->am_tx_xid;
+
     error = apfs_omap_object_paddr(amp, tx, omap_oid, xid, &omap_paddr);
     if (error != 0)
         return error;
@@ -4156,6 +4165,7 @@ apfs_tx_begin(struct apfsmount *amp, apfs_tx_t *tx)
 	memset(tx, 0, sizeof(*tx));
 	tx->tx_amp = amp;
 	tx->tx_xid = amp->am_checkpoint_xid + 1;
+	amp->am_tx_xid = tx->tx_xid;
 	APFS_TRACE("tx_begin acquired am_lock xid=0x%llx\n",
 	    (unsigned long long)tx->tx_xid);
 	tx->tx_state = APFS_TX_STATE_ACTIVE;
@@ -4447,6 +4457,7 @@ apfs_tx_abort(apfs_tx_t *tx)
 	if (tx->tx_amp != NULL) {
 		APFS_TRACE("tx_abort xid=0x%llx release am_lock\n",
 		    (unsigned long long)tx->tx_xid);
+		tx->tx_amp->am_tx_xid = 0;
 		mutex_exit(&tx->tx_amp->am_lock);
 	}
 }
@@ -5555,6 +5566,7 @@ apfs_tx_commit(apfs_tx_t *tx)
 	tx->tx_state = APFS_TX_STATE_COMMITTED;
 	APFS_TRACE("tx_commit xid=0x%llx complete; release am_lock\n",
 	    (unsigned long long)tx->tx_xid);
+	amp->am_tx_xid = 0;
 	mutex_exit(&amp->am_lock);
 
 	return flush_error;
