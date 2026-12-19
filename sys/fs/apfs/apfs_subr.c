@@ -1879,6 +1879,7 @@ apfs_btree_entry(struct apfsmount *amp, btree_node_phys_t *node,
 	uint32_t data_end = amp->am_block_size;
 	uint32_t toc_size, key_off, key_len, val_off, val_len;
 	uint32_t key_area, val_start;
+	bool ghost = false;
 
 	if ((flags & BTNODE_ROOT) != 0)
 		data_end -= sizeof(*info);
@@ -1903,7 +1904,19 @@ apfs_btree_entry(struct apfsmount *amp, btree_node_phys_t *node,
 		    le32toh(info->bt_val_size) : sizeof(oid_t);
 		if (key_off == 0xffff)
 			key_off = index * key_len;
-		if (val_off == 0xffff || val_off == 0)
+		if (val_off == BTOFF_INVALID &&
+		    (flags & BTNODE_LEAF) != 0 &&
+		    (le32toh(info->bt_flags) & BTREE_ALLOW_GHOSTS) != 0) {
+			/*
+			 * Ghost entry: the key has no value and the caller
+			 * gets a zero length. Guessing a value location here
+			 * would hand back bytes that belong to other entries
+			 * (macOS writes its free queues with ghosts).
+			 */
+			ghost = true;
+			val_off = 0;
+			val_len = 0;
+		} else if (val_off == BTOFF_INVALID || val_off == 0)
 			val_off = (index + 1) * val_len;
 	} else {
 		const btree_toc_entry_t *toc;
@@ -1920,8 +1933,16 @@ apfs_btree_entry(struct apfsmount *amp, btree_node_phys_t *node,
 
 	key_area = sizeof(*node) + table_off + table_len;
 	if (key_area > data_end || key_off > data_end - key_area ||
-	    key_len > data_end - key_area - key_off ||
-	    val_off > data_end || val_len > val_off)
+	    key_len > data_end - key_area - key_off)
+		return EINVAL;
+	if (ghost) {
+		*keyp = (uint8_t *)node + key_area + key_off;
+		*key_lenp = key_len;
+		*valp = (uint8_t *)node + key_area + key_off + key_len;
+		*val_lenp = 0;
+		return 0;
+	}
+	if (val_off > data_end || val_len > val_off)
 		return EINVAL;
 	val_start = data_end - val_off;
 	if (val_start < key_area + key_off + key_len)
@@ -4695,10 +4716,16 @@ apfs_fq_reap_cb(void *arg, const void *k, size_t klen, const void *v, size_t vle
  * transaction: clear its blocks in the staged bitmaps, then the tree's own
  * root block if it lives in bitmap space. The walk is done in batches and
  * resumes from the last unread key, so the number of entries is not limited.
+ *
+ * With stage false the tree is only walked and nothing is freed. A queue
+ * written by another implementation is walked this way first, so a tree
+ * that cannot be read frees none of its blocks. Freeing some of its
+ * entries and keeping the tree would free them again at the next commit.
  */
 static int
 apfs_fq_reap_tree(struct apfsmount *amp, apfs_tx_t *tx,
-    struct apfs_sm_stage *st, struct apfs_fq_reap *reap, oid_t tree_oid)
+    struct apfs_sm_stage *st, struct apfs_fq_reap *reap, oid_t tree_oid,
+    bool stage)
 {
 	spaceman_free_queue_key_t start_key;
 	apfs_paddr_t prev_fq_paddr;
@@ -4721,7 +4748,7 @@ apfs_fq_reap_tree(struct apfsmount *amp, apfs_tx_t *tx,
 		if (error != 0)
 			return error;
 
-		for (uint32_t f = 0; f < reap->count; f++) {
+		for (uint32_t f = 0; stage && f < reap->count; f++) {
 			error = apfs_sm_stage_blocks(st, reap->spans[f].fs_paddr,
 			    reap->spans[f].fs_count, false);
 			if (error != 0)
@@ -4732,7 +4759,7 @@ apfs_fq_reap_tree(struct apfsmount *amp, apfs_tx_t *tx,
 	}
 
 	/* A tree inside the checkpoint data ring is not bitmap space. */
-	if (!apfs_paddr_in_xp_data(amp, (uint64_t)prev_fq_paddr))
+	if (stage && !apfs_paddr_in_xp_data(amp, (uint64_t)prev_fq_paddr))
 		error = apfs_sm_stage_blocks(st, prev_fq_paddr, 1, false);
 	return error;
 }
@@ -4826,7 +4853,7 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 	reap = kmem_zalloc(sizeof(*reap), KM_SLEEP);
 	if (le64toh(sm->sm_fq[0].sfq_tree_oid) != 0) {
 		error = apfs_fq_reap_tree(amp, tx, &st, reap,
-		    le64toh(sm->sm_fq[0].sfq_tree_oid));
+		    le64toh(sm->sm_fq[0].sfq_tree_oid), true);
 		if (error != 0)
 			goto out;
 	}
@@ -4836,8 +4863,16 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 
 		if (legacy_oid == 0)
 			continue;
+		/* Walk first: an unreadable queue must free none of its blocks */
 		legacy_error = apfs_fq_reap_tree(amp, tx, &st, reap,
-		    legacy_oid);
+		    legacy_oid, false);
+		if (legacy_error == 0) {
+			/* Readable: free it for real; a failure aborts the commit */
+			error = apfs_fq_reap_tree(amp, tx, &st, reap,
+			    legacy_oid, true);
+			if (error != 0)
+				goto out;
+		}
 		if (legacy_error != 0) {
 			printf("apfs: spaceman_update xid=0x%llx free queue %d "
 			    "(tree %llu) cannot be released error=%d, kept "
@@ -5147,7 +5182,8 @@ apfs_tx_stage_superblock(apfs_tx_t *tx)
 	struct buf *bp;
 	apfs_superblock_t new_sb;
 	apfs_superblock_t *sb;
-	apfs_paddr_t paddr, old_paddr;
+	apfs_paddr_t paddr, old_paddr = 0;
+	bool old_valid = false;
 	oid_t fs_oid, omap_oid;
 	uint32_t type, subtype;
 	int error;
@@ -5204,6 +5240,9 @@ apfs_tx_stage_superblock(apfs_tx_t *tx)
 	 */
 	error = apfs_omap_lookup(amp, omap_oid, fs_oid, tx->tx_xid - 1,
 	    &old_paddr);
+	/* The copy this one replaces must be freed once the new one is live */
+	if (error == 0 && old_paddr != paddr)
+		old_valid = true;
 	if (error == 0 && old_paddr != paddr) {
 		struct buf *old_bp;
 
@@ -5236,6 +5275,22 @@ apfs_tx_stage_superblock(apfs_tx_t *tx)
 	error = apfs_omap_update(tx, omap_oid, fs_oid, paddr);
 	APFS_TRACE("stage_superblock xid=0x%llx omap_update error=%d\n",
 	    (unsigned long long)tx->tx_xid, error);
+	if (error != 0)
+		return error;
+
+	/*
+	 * The previous copy still belongs to the previous checkpoint, so it
+	 * is queued and released only after that checkpoint is gone.
+	 */
+	if (old_valid) {
+		error = apfs_free_queue_add(tx, old_paddr, 1);
+		if (error != 0)
+			printf("apfs: DATA NOT WRITTEN: stage_superblock "
+			    "xid=0x%llx cannot free old volume superblock "
+			    "block %lld error=%d\n",
+			    (unsigned long long)tx->tx_xid,
+			    (long long)old_paddr, error);
+	}
 	return error;
 }
 

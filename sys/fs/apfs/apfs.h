@@ -360,6 +360,7 @@ typedef struct btree_node_phys {
 #define BTNODE_ROOT           0x0001
 #define BTNODE_LEAF           0x0002
 #define BTNODE_FIXED_KV_SIZE  0x0004
+#define BTREE_ALLOW_GHOSTS     0x00000004
 #define BTREE_EPHEMERAL        0x00000008
 #define BTREE_PHYSICAL         0x00000010
 #define BTREE_KV_NONALIGNED    0x00000040
@@ -367,6 +368,9 @@ typedef struct btree_node_phys {
 #define BTREE_NOHEADER         0x00000100
 #define BTNODE_HASHED          0x0008
 #define BTNODE_NOHEADER        0x0010
+
+/* A value offset of BTOFF_INVALID marks a ghost entry: a key with no value */
+#define BTOFF_INVALID          0xffff
 
 /* File-System Records */
 #define APFS_TYPE_ANY       0x0
