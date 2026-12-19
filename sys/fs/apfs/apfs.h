@@ -555,9 +555,12 @@ typedef enum {
     APFS_TX_STATE_ABORTED
 } apfs_tx_state_t;
 
-/* Maximum ephemeral mappings per checkpoint transaction */
-#define APFS_TX_MAX_MAPPINGS 16
-#define APFS_TX_MAX_FREES    32
+/*
+ * The ephemeral mapping table and the free list of a transaction grow on
+ * demand. Only the initial sizes are fixed here.
+ */
+#define APFS_TX_INIT_MAPPINGS 16
+#define APFS_TX_INIT_FREES    32
 #define APFS_TX_MAX_OMAPS    8
 
 typedef struct apfs_free_span {
@@ -577,7 +580,8 @@ typedef struct apfs_tx {
     apfs_tx_state_t         tx_state;
     apfs_resv_tx_t          tx_resv;
     uint32_t                tx_map_count;
-    checkpoint_mapping_t    tx_mappings[APFS_TX_MAX_MAPPINGS];
+    uint32_t                tx_map_cap;
+    checkpoint_mapping_t   *tx_mappings;
     uint32_t                tx_omap_count;
     apfs_omap_stage_t       tx_omaps[APFS_TX_MAX_OMAPS];
     apfs_superblock_t       tx_sb_snapshot;
@@ -586,7 +590,17 @@ typedef struct apfs_tx {
     uint64_t                tx_checkpoint_xid_snapshot;
     uint32_t                tx_eph_count;   /* checkpoint data ring slots used */
     uint32_t                tx_free_count;
-    apfs_free_span_t        tx_frees[APFS_TX_MAX_FREES];
+    uint32_t                tx_free_cap;
+    apfs_free_span_t       *tx_frees;
+    /*
+     * Set by apfs_spaceman_tx_update: every pending free (this transaction's
+     * plus the mount's spill list), sorted by address. The first
+     * tx_fq_in_tree entries go into this checkpoint's free-queue tree and
+     * the rest become the mount's spill list once the commit succeeds.
+     */
+    apfs_free_span_t       *tx_fq_spans;
+    uint32_t                tx_fq_total;
+    uint32_t                tx_fq_in_tree;
 } apfs_tx_t;
 
 #ifdef _KERNEL
@@ -608,6 +622,13 @@ struct apfsmount {
     bool             am_sealed;
     bool             am_spaceman_write_safe;
     xid_t            am_fq_oldest_xid;
+    /*
+     * Frees that did not fit in one free-queue tree node. They are queued
+     * by the next commit. Protected by am_lock.
+     */
+    apfs_free_span_t *am_spill;
+    uint32_t         am_spill_count;
+    uint32_t         am_spill_cap;
     kmutex_t         am_lock;
     struct vnode    *am_rootvp;
     apfs_resv_pool_t am_resv_pool;
@@ -691,6 +712,8 @@ int apfs_remove_file(struct apfsmount *, oid_t, const char *, oid_t);
 int apfs_remove_dir(struct apfsmount *, oid_t, const char *, oid_t);
 int apfs_truncate_file(struct apfsmount *, struct apfsnode *, uint64_t);
 int apfs_free_queue_add(apfs_tx_t *, apfs_paddr_t, uint64_t);
+uint32_t apfs_free_pending(struct apfsmount *);
+void apfs_free_spill_destroy(struct apfsmount *);
 int apfs_vfsops_sync(struct mount *, int, kauth_cred_t);
 
 /* Checksum */
