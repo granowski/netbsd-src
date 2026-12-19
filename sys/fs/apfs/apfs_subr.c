@@ -5199,11 +5199,18 @@ apfs_tx_commit(apfs_tx_t *tx)
 
 	new_nx = (nx_superblock_t *)bp->b_data;
 	memcpy(new_nx, &amp->am_nx, sizeof(*new_nx));
+	/*
+	 * The container superblock is the ephemeral object OID_NX_SUPERBLOCK
+	 * (oid 1); macOS writes every checkpoint copy with the ephemeral flag.
+	 */
 	apfs_obj_init(&new_nx->nx_o, 1, tx->tx_xid,
-	    OBJ_CONTAINER_SUPERBLOCK | OBJ_PHYSICAL, 0);
+	    OBJ_CONTAINER_SUPERBLOCK | OBJ_EPHEMERAL, 0);
 	new_nx->nx_next_xid = htole64(tx->tx_xid + 1);
 	new_nx->nx_xp_desc_index = htole32(new_desc_index);
 	new_nx->nx_xp_desc_len = htole32(new_desc_len);
+	/* A checkpoint superblock must carry the next free descriptor slot. */
+	new_nx->nx_xp_desc_next = htole32(
+	    (uint32_t)(((uint64_t)new_desc_index + new_desc_len) % desc_blocks));
 	{
 		uint32_t data_blocks = le32toh(amp->am_nx.nx_xp_data_blocks);
 		uint32_t data_next = le32toh(amp->am_nx.nx_xp_data_next);
