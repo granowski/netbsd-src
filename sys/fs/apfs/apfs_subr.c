@@ -785,6 +785,7 @@ apfs_resv_destroy(struct apfsmount *amp)
 	amp->am_resv_pool.rp_total_reserved = 0;
 	mutex_exit(&amp->am_resv_pool.rp_lock);
 	mutex_destroy(&amp->am_resv_pool.rp_lock);
+	apfs_free_spill_destroy(amp);
 }
 
 static bool
@@ -2570,7 +2571,8 @@ apfs_btree_free_entry_refs(struct apfs_btree_entry_ref *entries, uint32_t count)
 /*
  * Queue a tree node block that a copy-on-write update replaced. The block
  * still belongs to the previous checkpoint, so the space manager releases it
- * only after that checkpoint is gone. A full queue is logged, not fatal.
+ * only after that checkpoint is gone. The queue grows on demand and spills
+ * into the next transaction, so the block is never dropped.
  */
 static int
 apfs_btree_free_old_node(apfs_tx_t *tx, apfs_paddr_t paddr)
@@ -2580,12 +2582,6 @@ apfs_btree_free_old_node(apfs_tx_t *tx, apfs_paddr_t paddr)
 	if (paddr == 0)
 		return 0;
 	error = apfs_free_queue_add(tx, paddr, 1);
-	if (error == ENOSPC) {
-		printf("apfs: btree xid=0x%llx free queue full, old node "
-		    "block %lld leaked\n", (unsigned long long)tx->tx_xid,
-		    (long long)paddr);
-		return 0;
-	}
 	if (error != 0)
 		printf("apfs: btree xid=0x%llx cannot free old node block "
 		    "%lld error=%d\n", (unsigned long long)tx->tx_xid,
@@ -2611,13 +2607,14 @@ apfs_btree_free_path_nodes(apfs_tx_t *tx, const apfs_btree_path_t *path,
 /*
  * A leaf below the root of an object-map-mapped tree is republished through
  * the object map alone, so the root's btree_info key count is not touched.
- * Copy the root to a new block with the key count incremented and publish
- * it at the transaction XID.
+ * Copy the root to a new block with the key count changed by delta (+1 for
+ * an insert, -1 for a delete) and publish it at the transaction XID.
  */
 static int
-apfs_btree_root_add_key(apfs_tx_t *tx, oid_t omap_oid, uint32_t tree_flags,
-    oid_t root_oid, apfs_paddr_t root_paddr)
+apfs_btree_root_adjust_key(apfs_tx_t *tx, oid_t omap_oid, uint32_t tree_flags,
+    oid_t root_oid, apfs_paddr_t root_paddr, int delta)
 {
+	uint64_t keys;
 	struct apfsmount *amp = tx->tx_amp;
 	struct buf *bp, *new_bp;
 	btree_node_phys_t *node;
@@ -2645,7 +2642,12 @@ apfs_btree_root_add_key(apfs_tx_t *tx, oid_t omap_oid, uint32_t tree_flags,
 	node = (btree_node_phys_t *)new_bp->b_data;
 	rinfo = (btree_info_t *)((char *)node + amp->am_block_size -
 	    sizeof(*rinfo));
-	rinfo->bt_key_count = htole64(le64toh(rinfo->bt_key_count) + 1);
+	keys = le64toh(rinfo->bt_key_count);
+	if (delta < 0)
+		keys = (keys > 0) ? keys - 1 : 0;
+	else
+		keys += 1;
+	rinfo->bt_key_count = htole64(keys);
 	type = le32toh(node->btn_o.o_type);
 	subtype = le32toh(node->btn_o.o_subtype);
 	apfs_obj_init(&node->btn_o, root_oid, tx->tx_xid, type, subtype);
@@ -2888,9 +2890,9 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 			if (error != 0)
 				return error;
 			if (leaf_depth > 0 && !is_replace)
-				error = apfs_btree_root_add_key(tx, omap_oid,
+				error = apfs_btree_root_adjust_key(tx, omap_oid,
 				    tree_flags, path.bp_entries[0].pe_oid,
-				    path.bp_entries[0].pe_paddr);
+				    path.bp_entries[0].pe_paddr, 1);
 			return error;
 		}
 
@@ -3656,7 +3658,18 @@ apfs_btree_remove_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 	if ((tree_flags & BTREE_PHYSICAL) == 0 && omap_oid != 0 && *tree_oid != omap_oid) {
 		error = apfs_omap_update(tx, omap_oid, leaf_oid, new_leaf_paddr);
 		apfs_btree_free_entry_refs(all_entries, new_nkeys);
-		return error;
+		if (error != 0)
+			return error;
+		/* The root's key count lives in the root, not in the leaf. */
+		if (leaf_depth > 0) {
+			error = apfs_btree_root_adjust_key(tx, omap_oid,
+			    tree_flags, path.bp_entries[0].pe_oid,
+			    path.bp_entries[0].pe_paddr, -1);
+			if (error != 0)
+				return error;
+		}
+		/* The replaced leaf still belongs to the previous checkpoint. */
+		return apfs_btree_free_old_node(tx, old_leaf_paddr);
 	}
 
 	/* 3. Propagate up the path stack if internal nodes exist */
@@ -3713,8 +3726,8 @@ apfs_btree_remove_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 
 		if (p_flags & BTNODE_ROOT) {
 			btree_info_t *p_info = (btree_info_t *)((char *)new_parent + amp->am_block_size - sizeof(btree_info_t));
-			if (le32toh(p_info->bt_key_count) > 0)
-				p_info->bt_key_count = htole32(le32toh(p_info->bt_key_count) - 1);
+			if (le64toh(p_info->bt_key_count) > 0)
+				p_info->bt_key_count = htole64(le64toh(p_info->bt_key_count) - 1);
 		}
 
 		parent_type = (parent_type & ~OBJECT_TYPE_MASK) |
@@ -3734,7 +3747,8 @@ apfs_btree_remove_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 
 	*tree_oid = (oid_t)child_paddr;
 	apfs_btree_free_entry_refs(all_entries, new_nkeys);
-	return 0;
+	/* A physical tree copies the whole path; queue every old node. */
+	return apfs_btree_free_path_nodes(tx, &path, 0, leaf_depth);
 }
 
 int
@@ -3951,13 +3965,7 @@ apfs_omap_update(apfs_tx_t *tx, oid_t omap_oid, oid_t oid,
 	 */
 	if (!reuse) {
 		error = apfs_free_queue_add(tx, omap_paddr, 1);
-		if (error == ENOSPC) {
-			printf("apfs: omap_update xid=0x%llx free queue full, "
-			    "old omap block %lld leaked\n",
-			    (unsigned long long)tx->tx_xid,
-			    (long long)omap_paddr);
-			error = 0;
-		} else if (error != 0) {
+		if (error != 0) {
 			printf("apfs: omap_update xid=0x%llx cannot free old "
 			    "omap block %lld error=%d\n",
 			    (unsigned long long)tx->tx_xid,
@@ -4012,6 +4020,131 @@ apfs_free_block(struct apfsmount *amp, apfs_paddr_t paddr)
 
 /* Transaction Management */
 
+/* Make room for one more ephemeral mapping. */
+static void
+apfs_tx_map_reserve(apfs_tx_t *tx)
+{
+	checkpoint_mapping_t *grown;
+	uint32_t new_cap;
+
+	if (tx->tx_map_count < tx->tx_map_cap)
+		return;
+	new_cap = (tx->tx_map_cap == 0) ? APFS_TX_INIT_MAPPINGS :
+	    tx->tx_map_cap * 2;
+	grown = kmem_zalloc(sizeof(*grown) * new_cap, KM_SLEEP);
+	if (tx->tx_mappings != NULL) {
+		memcpy(grown, tx->tx_mappings, sizeof(*grown) * tx->tx_map_count);
+		kmem_free(tx->tx_mappings, sizeof(*grown) * tx->tx_map_cap);
+	}
+	tx->tx_mappings = grown;
+	tx->tx_map_cap = new_cap;
+}
+
+/* Append a span to a growable span array. */
+static void
+apfs_span_append(apfs_free_span_t **spansp, uint32_t *countp, uint32_t *capp,
+    apfs_paddr_t paddr, uint64_t count)
+{
+	if (*countp == *capp) {
+		uint32_t new_cap = (*capp == 0) ? APFS_TX_INIT_FREES : *capp * 2;
+		apfs_free_span_t *grown;
+
+		grown = kmem_zalloc(sizeof(*grown) * new_cap, KM_SLEEP);
+		if (*spansp != NULL) {
+			memcpy(grown, *spansp, sizeof(*grown) * *countp);
+			kmem_free(*spansp, sizeof(*grown) * *capp);
+		}
+		*spansp = grown;
+		*capp = new_cap;
+	}
+	(*spansp)[*countp].fs_paddr = paddr;
+	(*spansp)[*countp].fs_count = count;
+	(*countp)++;
+}
+
+/* Sort spans by address (heapsort: no recursion, no extra memory). */
+static void
+apfs_span_sift(apfs_free_span_t *a, uint32_t root, uint32_t end)
+{
+	while (2 * root + 1 < end) {
+		uint32_t child = 2 * root + 1;
+		apfs_free_span_t tmp;
+
+		if (child + 1 < end && a[child].fs_paddr < a[child + 1].fs_paddr)
+			child++;
+		if (a[root].fs_paddr >= a[child].fs_paddr)
+			return;
+		tmp = a[root];
+		a[root] = a[child];
+		a[child] = tmp;
+		root = child;
+	}
+}
+
+static void
+apfs_span_sort(apfs_free_span_t *a, uint32_t n)
+{
+	if (n < 2)
+		return;
+	for (uint32_t i = n / 2; i > 0; i--)
+		apfs_span_sift(a, i - 1, n);
+	for (uint32_t end = n - 1; end > 0; end--) {
+		apfs_free_span_t tmp = a[0];
+
+		a[0] = a[end];
+		a[end] = tmp;
+		apfs_span_sift(a, 0, end);
+	}
+}
+
+/* Release the dynamic memory of a transaction. */
+static void
+apfs_tx_release(apfs_tx_t *tx)
+{
+	if (tx->tx_mappings != NULL)
+		kmem_free(tx->tx_mappings,
+		    sizeof(*tx->tx_mappings) * tx->tx_map_cap);
+	if (tx->tx_frees != NULL)
+		kmem_free(tx->tx_frees, sizeof(*tx->tx_frees) * tx->tx_free_cap);
+	if (tx->tx_fq_spans != NULL)
+		kmem_free(tx->tx_fq_spans,
+		    sizeof(*tx->tx_fq_spans) * tx->tx_fq_total);
+	tx->tx_mappings = NULL;
+	tx->tx_map_cap = 0;
+	tx->tx_map_count = 0;
+	tx->tx_frees = NULL;
+	tx->tx_free_cap = 0;
+	tx->tx_free_count = 0;
+	tx->tx_fq_spans = NULL;
+	tx->tx_fq_total = 0;
+	tx->tx_fq_in_tree = 0;
+}
+
+/* Number of frees waiting in the spill list for a later commit. */
+uint32_t
+apfs_free_pending(struct apfsmount *amp)
+{
+	uint32_t pending;
+
+	mutex_enter(&amp->am_lock);
+	pending = amp->am_spill_count;
+	mutex_exit(&amp->am_lock);
+	return pending;
+}
+
+void
+apfs_free_spill_destroy(struct apfsmount *amp)
+{
+	if (amp->am_spill_count > 0)
+		printf("apfs: %u queued frees were never written, their "
+		    "blocks are leaked\n", amp->am_spill_count);
+	if (amp->am_spill != NULL)
+		kmem_free(amp->am_spill, sizeof(*amp->am_spill) * amp->am_spill_cap);
+	amp->am_spill = NULL;
+	amp->am_spill_count = 0;
+	amp->am_spill_cap = 0;
+}
+
 int
 apfs_tx_begin(struct apfsmount *amp, apfs_tx_t *tx)
 {
@@ -4035,6 +4168,7 @@ apfs_tx_begin(struct apfsmount *amp, apfs_tx_t *tx)
 	LIST_INIT(&tx->tx_resv.rt_entries);
 	tx->tx_map_count = 0;
 	tx->tx_free_count = 0;
+	apfs_tx_map_reserve(tx);
 
 	/* Inherit all active checkpoint mappings from previous checkpoint map */
 	uint64_t desc_base = le64toh(amp->am_nx.nx_xp_desc_base);
@@ -4056,9 +4190,8 @@ apfs_tx_begin(struct apfsmount *amp, apfs_tx_t *tx)
 				uint32_t count = le32toh(map->cpm_count);
 				if (count <= capacity) {
 					for (uint32_t j = 0; j < count; j++) {
-						if (tx->tx_map_count < APFS_TX_MAX_MAPPINGS) {
-							tx->tx_mappings[tx->tx_map_count++] = map->cpm_map[j];
-						}
+						apfs_tx_map_reserve(tx);
+						tx->tx_mappings[tx->tx_map_count++] = map->cpm_map[j];
 					}
 				}
 			}
@@ -4075,14 +4208,10 @@ apfs_free_queue_add(apfs_tx_t *tx, apfs_paddr_t paddr, uint64_t count)
 	if (tx == NULL || paddr == 0 || count == 0)
 		return EINVAL;
 
-	if (tx->tx_free_count < APFS_TX_MAX_FREES) {
-		tx->tx_frees[tx->tx_free_count].fs_paddr = paddr;
-		tx->tx_frees[tx->tx_free_count].fs_count = count;
-		tx->tx_free_count++;
-		return 0;
-	}
-
-	return ENOSPC;
+	/* The list grows on demand; a free is never refused or dropped. */
+	apfs_span_append(&tx->tx_frees, &tx->tx_free_count, &tx->tx_free_cap,
+	    paddr, count);
+	return 0;
 }
 
 int
@@ -4196,12 +4325,7 @@ apfs_tx_stage_ephemerals(apfs_tx_t *tx, bool early)
 			 * free-queue tree is released when it is reaped.)
 			 */
 			error = apfs_free_queue_add(tx, (apfs_paddr_t)paddr, 1);
-			if (error == ENOSPC) {
-				printf("apfs: tx_stage_ephemerals xid=0x%llx free "
-				    "queue full, block %llu leaked\n",
-				    (unsigned long long)tx->tx_xid,
-				    (unsigned long long)paddr);
-			} else if (error != 0) {
+			if (error != 0) {
 				printf("apfs: tx_stage_ephemerals xid=0x%llx cannot "
 				    "free block %llu error=%d\n",
 				    (unsigned long long)tx->tx_xid,
@@ -4279,8 +4403,7 @@ apfs_tx_add_mapping(apfs_tx_t *tx, uint32_t type, uint32_t subtype,
 			return 0;
 		}
 	}
-	if (tx->tx_map_count >= APFS_TX_MAX_MAPPINGS)
-		return ENOSPC;
+	apfs_tx_map_reserve(tx);
 
 	entry = &tx->tx_mappings[tx->tx_map_count++];
 	entry->cpm_type = htole32(type);
@@ -4317,9 +4440,9 @@ apfs_tx_abort(apfs_tx_t *tx)
 	}
 
 	APFS_TRACE("tx_abort xid=0x%llx\n", (unsigned long long)tx->tx_xid);
-	tx->tx_map_count = 0;
 	tx->tx_omap_count = 0;
-	tx->tx_free_count = 0;
+	/* The mount's spill list is untouched until a commit succeeds. */
+	apfs_tx_release(tx);
 	tx->tx_state = APFS_TX_STATE_ABORTED;
 	if (tx->tx_amp != NULL) {
 		APFS_TRACE("tx_abort xid=0x%llx release am_lock\n",
@@ -4537,9 +4660,12 @@ apfs_fq_reap_cb(void *arg, const void *k, size_t klen, const void *v, size_t vle
 	const spaceman_free_queue_key_t *key = k;
 	uint64_t count;
 
-	if (klen != sizeof(*key) || vlen != sizeof(count))
+	if (klen != sizeof(*key) || (vlen != sizeof(count) && vlen != 0))
 		return EINVAL;
-	memcpy(&count, v, sizeof(count));
+	if (vlen == 0)
+		count = htole64(1);	/* ghost entry: one block, length implied */
+	else
+		memcpy(&count, v, sizeof(count));
 	if (le64toh(key->sfqk_xid) >= reap->xid)
 		return 0;
 	if (reap->count == APFS_FQ_REAP_BATCH) {
@@ -4553,6 +4679,66 @@ apfs_fq_reap_cb(void *arg, const void *k, size_t klen, const void *v, size_t vle
 	return 0;
 }
 
+/*
+ * Release every entry of one free-queue tree that is older than this
+ * transaction: clear its blocks in the staged bitmaps, then the tree's own
+ * root block if it lives in bitmap space. The walk is done in batches and
+ * resumes from the last unread key, so the number of entries is not limited.
+ */
+static int
+apfs_fq_reap_tree(struct apfsmount *amp, apfs_tx_t *tx,
+    struct apfs_sm_stage *st, struct apfs_fq_reap *reap, oid_t tree_oid)
+{
+	spaceman_free_queue_key_t start_key;
+	apfs_paddr_t prev_fq_paddr;
+	int error;
+
+	memset(&start_key, 0, sizeof(start_key));
+	error = apfs_checkpoint_lookup(amp, tree_oid, 0, &prev_fq_paddr);
+	if (error != 0)
+		return error;
+
+	reap->xid = tx->tx_xid;
+	reap->more = true;
+	while (reap->more) {
+		reap->count = 0;
+		reap->more = false;
+		error = apfs_btree_iterate(amp, 0, (oid_t)prev_fq_paddr,
+		    &start_key, sizeof(start_key), apfs_fq_reap_cb, reap);
+		if (error == APFS_FQ_REAP_BATCH_FULL)
+			error = 0;
+		if (error != 0)
+			return error;
+
+		for (uint32_t f = 0; f < reap->count; f++) {
+			error = apfs_sm_stage_blocks(st, reap->spans[f].fs_paddr,
+			    reap->spans[f].fs_count, false);
+			if (error != 0)
+				return error;
+		}
+		if (reap->more)
+			start_key = reap->resume_key;
+	}
+
+	/* A tree inside the checkpoint data ring is not bitmap space. */
+	if (!apfs_paddr_in_xp_data(amp, (uint64_t)prev_fq_paddr))
+		error = apfs_sm_stage_blocks(st, prev_fq_paddr, 1, false);
+	return error;
+}
+
+/* Number of free-queue entries that fit in one fixed-size leaf root node. */
+static uint32_t
+apfs_fq_leaf_capacity(struct apfsmount *amp)
+{
+	uint32_t overhead = sizeof(btree_node_phys_t) + sizeof(btree_info_t);
+	uint32_t per_entry = sizeof(btree_toc_fixed_entry_t) +
+	    sizeof(spaceman_free_queue_key_t) + sizeof(uint64_t);
+
+	if (amp->am_block_size <= overhead)
+		return 0;
+	return (amp->am_block_size - overhead) / per_entry;
+}
+
 int
 apfs_spaceman_tx_update(apfs_tx_t *tx)
 {
@@ -4564,6 +4750,7 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 	oid_t fq_oid = 0;
 	struct apfs_sm_stage st;
 	struct apfs_fq_reap *reap = NULL;
+	bool legacy_kept[3] = { false, false, false };
 	uint32_t blocks_per_chunk, chunks_per_cib, cib_count, addr_offset;
 	int error = 0;
 
@@ -4577,7 +4764,7 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 	    (unsigned long long)tx->tx_xid,
 	    (unsigned long long)tx->tx_resv.rt_count, tx->tx_free_count);
 	if (LIST_EMPTY(&tx->tx_resv.rt_entries) && tx->tx_free_count == 0 &&
-	    amp->am_fq_oldest_xid == 0)
+	    amp->am_spill_count == 0 && amp->am_fq_oldest_xid == 0)
 		return 0;
 
 	if (le64toh(amp->am_nx.nx_spaceman_oid) == 0)
@@ -4617,59 +4804,36 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 	st.st_cib_count = cib_count;
 	st.st_addr_offset = addr_offset;
 
-	if (tx->tx_free_count > 0) {
-		fq_oid = le64toh(amp->am_nx.nx_next_oid);
-		amp->am_nx.nx_next_oid = htole64(fq_oid + 1);
-		error = apfs_tx_alloc_ephemeral(tx, &fq_paddr);
+	/*
+	 * Phase 1: release the entries of the previous free-queue trees.
+	 * sm_fq[0] is the queue this driver writes. sm_fq[1] and sm_fq[2] hold
+	 * entries queued by another writer (macOS keeps its pending frees
+	 * there); dropping them would leak their blocks. A legacy queue that
+	 * cannot be read is kept and tried again at the next commit, so no
+	 * block is lost and the commit does not fail because of it.
+	 */
+	reap = kmem_zalloc(sizeof(*reap), KM_SLEEP);
+	if (le64toh(sm->sm_fq[0].sfq_tree_oid) != 0) {
+		error = apfs_fq_reap_tree(amp, tx, &st, reap,
+		    le64toh(sm->sm_fq[0].sfq_tree_oid));
 		if (error != 0)
 			goto out;
 	}
+	for (int k = 1; k < 3; k++) {
+		oid_t legacy_oid = le64toh(sm->sm_fq[k].sfq_tree_oid);
+		int legacy_error;
 
-	/*
-	 * Phase 1: walk the previous free-queue tree in batches. Each batch is
-	 * collected by the read-only callback, then cleared in the in-memory
-	 * bitmap copies. The walk resumes from the last unread key, so no
-	 * batch limit applies to the total number of reaped entries.
-	 */
-	if (le64toh(sm->sm_fq[0].sfq_tree_oid) != 0) {
-		spaceman_free_queue_key_t start_key;
-		apfs_paddr_t prev_fq_paddr;
-
-		reap = kmem_zalloc(sizeof(*reap), KM_SLEEP);
-		reap->xid = tx->tx_xid;
-		memset(&start_key, 0, sizeof(start_key));
-		error = apfs_checkpoint_lookup(amp,
-		    le64toh(sm->sm_fq[0].sfq_tree_oid), 0, &prev_fq_paddr);
-		if (error != 0)
-			goto out;
-
-		reap->more = true;
-		while (reap->more) {
-			reap->count = 0;
-			reap->more = false;
-			error = apfs_btree_iterate(amp, 0, (oid_t)prev_fq_paddr,
-			    &start_key, sizeof(start_key), apfs_fq_reap_cb, reap);
-			if (error == APFS_FQ_REAP_BATCH_FULL)
-				error = 0;
-			if (error != 0)
-				goto out;
-
-			for (uint32_t f = 0; f < reap->count; f++) {
-				error = apfs_sm_stage_blocks(&st, reap->spans[f].fs_paddr,
-				    reap->spans[f].fs_count, false);
-				if (error != 0)
-					goto out;
-			}
-			if (reap->more)
-				start_key = reap->resume_key;
-		}
-
-		/* A tree inside the checkpoint data ring is not bitmap space. */
-		if (!apfs_paddr_in_xp_data(amp, (uint64_t)prev_fq_paddr)) {
-			error = apfs_sm_stage_blocks(&st, prev_fq_paddr, 1,
-			    false);
-			if (error != 0)
-				goto out;
+		if (legacy_oid == 0)
+			continue;
+		legacy_error = apfs_fq_reap_tree(amp, tx, &st, reap,
+		    legacy_oid);
+		if (legacy_error != 0) {
+			printf("apfs: spaceman_update xid=0x%llx free queue %d "
+			    "(tree %llu) cannot be released error=%d, kept "
+			    "for the next commit\n",
+			    (unsigned long long)tx->tx_xid, k,
+			    (unsigned long long)legacy_oid, legacy_error);
+			legacy_kept[k] = true;
 		}
 	}
 
@@ -4694,6 +4858,69 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 				goto out;
 		}
 		new_allocs = (st.st_num_chunks + st.st_num_cibs) != before;
+	}
+
+	/*
+	 * Staging is complete. Every bitmap block and chunk-info block that was
+	 * rewritten replaces a block of the previous checkpoint, so queue the
+	 * old ones for freeing. Adding to the list allocates no blocks.
+	 */
+	for (uint32_t i = 0; i < st.st_num_chunks; i++) {
+		if (st.st_chunks[i].cm_old_bm == 0)
+			continue;
+		error = apfs_free_queue_add(tx, st.st_chunks[i].cm_old_bm, 1);
+		if (error != 0)
+			goto out;
+	}
+	for (uint32_t j = 0; j < st.st_num_cibs; j++) {
+		if (st.st_cibs[j].cibm_old_paddr == 0)
+			continue;
+		error = apfs_free_queue_add(tx, st.st_cibs[j].cibm_old_paddr, 1);
+		if (error != 0)
+			goto out;
+	}
+
+	/*
+	 * Everything waiting to be freed: this transaction's frees plus the
+	 * mount's spill list. One free-queue tree node holds a fixed number of
+	 * entries. The lowest addresses go into this checkpoint's tree. The
+	 * rest is kept, and the commit moves it to the spill list once the
+	 * checkpoint is on disk, so no free is ever dropped.
+	 */
+	if (tx->tx_fq_spans != NULL) {
+		kmem_free(tx->tx_fq_spans,
+		    sizeof(*tx->tx_fq_spans) * tx->tx_fq_total);
+		tx->tx_fq_spans = NULL;
+		tx->tx_fq_total = 0;
+	}
+	tx->tx_fq_in_tree = 0;
+	if (tx->tx_free_count + amp->am_spill_count > 0) {
+		uint32_t fq_cap = apfs_fq_leaf_capacity(amp);
+		uint32_t total = tx->tx_free_count + amp->am_spill_count;
+
+		if (fq_cap == 0) {
+			error = EINVAL;
+			goto out;
+		}
+		tx->tx_fq_spans = kmem_alloc(sizeof(*tx->tx_fq_spans) * total,
+		    KM_SLEEP);
+		tx->tx_fq_total = total;
+		if (tx->tx_free_count > 0)
+			memcpy(tx->tx_fq_spans, tx->tx_frees,
+			    sizeof(*tx->tx_fq_spans) * tx->tx_free_count);
+		if (amp->am_spill_count > 0)
+			memcpy(tx->tx_fq_spans + tx->tx_free_count, amp->am_spill,
+			    sizeof(*tx->tx_fq_spans) * amp->am_spill_count);
+		apfs_span_sort(tx->tx_fq_spans, total);
+		tx->tx_fq_in_tree = (total < fq_cap) ? total : fq_cap;
+	}
+
+	if (tx->tx_fq_in_tree > 0) {
+		fq_oid = le64toh(amp->am_nx.nx_next_oid);
+		amp->am_nx.nx_next_oid = htole64(fq_oid + 1);
+		error = apfs_tx_alloc_ephemeral(tx, &fq_paddr);
+		if (error != 0)
+			goto out;
 	}
 
 	/* Writes start only after the walk and all staging have completed. */
@@ -4756,13 +4983,15 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 	    (old_sm_free + total_freed - total_allocated) : 0;
 	new_sm->sm_dev[0].sm_free_count = htole64(new_sm_free_val);
 
-	/* The previous tree is reaped in this commit, so its slots are cleared */
-	memset(&new_sm->sm_fq[1], 0, sizeof(new_sm->sm_fq[1]));
-	memset(&new_sm->sm_fq[2], 0, sizeof(new_sm->sm_fq[2]));
-	if (tx->tx_free_count > 0) {
+	/* Reaped queues are cleared; an unreadable legacy queue is kept */
+	for (int k = 1; k < 3; k++) {
+		if (!legacy_kept[k])
+			memset(&new_sm->sm_fq[k], 0, sizeof(new_sm->sm_fq[k]));
+	}
+	if (tx->tx_fq_in_tree > 0) {
 		uint64_t frees_sum = 0;
-		for (uint32_t i = 0; i < tx->tx_free_count; i++)
-			frees_sum += tx->tx_frees[i].fs_count;
+		for (uint32_t i = 0; i < tx->tx_fq_in_tree; i++)
+			frees_sum += tx->tx_fq_spans[i].fs_count;
 		new_sm->sm_fq[0].sfq_count = htole64(frees_sum);
 		new_sm->sm_fq[0].sfq_tree_oid = htole64(fq_oid);
 		new_sm->sm_fq[0].sfq_oldest_xid = htole64(tx->tx_xid);
@@ -4786,22 +5015,17 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 		goto out;
 
 	/* 3b. Write the free-queue B-tree root holding the freed extents */
-	if (tx->tx_free_count > 0) {
-		spaceman_free_queue_key_t fq_keys[APFS_TX_MAX_FREES];
-		uint64_t fq_vals[APFS_TX_MAX_FREES];
-		struct apfs_btree_entry_ref fq_refs[APFS_TX_MAX_FREES];
-		apfs_free_span_t spans[APFS_TX_MAX_FREES];
+	if (tx->tx_fq_in_tree > 0) {
+		uint32_t fq_n = tx->tx_fq_in_tree;
+		spaceman_free_queue_key_t *fq_keys;
+		uint64_t *fq_vals;
+		struct apfs_btree_entry_ref *fq_refs;
+		const apfs_free_span_t *spans = tx->tx_fq_spans;
 		btree_info_t fq_info;
-		uint32_t fq_n = tx->tx_free_count;
 
-		for (uint32_t i = 0; i < fq_n; i++) {
-			spans[i] = tx->tx_frees[i];
-			for (uint32_t j = i; j > 0 && spans[j - 1].fs_paddr > spans[j].fs_paddr; j--) {
-				apfs_free_span_t tmp = spans[j - 1];
-				spans[j - 1] = spans[j];
-				spans[j] = tmp;
-			}
-		}
+		fq_keys = kmem_alloc(sizeof(*fq_keys) * fq_n, KM_SLEEP);
+		fq_vals = kmem_alloc(sizeof(*fq_vals) * fq_n, KM_SLEEP);
+		fq_refs = kmem_alloc(sizeof(*fq_refs) * fq_n, KM_SLEEP);
 
 		for (uint32_t i = 0; i < fq_n; i++) {
 			fq_keys[i].sfqk_xid = htole64(tx->tx_xid);
@@ -4824,20 +5048,26 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 		fq_info.bt_node_count = htole64(1);
 
 		error = apfs_getblk(amp, fq_paddr, &bp);
-		if (error != 0)
-			goto out;
-		error = apfs_btree_write_node_entries(amp, bp->b_data,
-		    BTNODE_ROOT | BTNODE_LEAF | BTNODE_FIXED_KV_SIZE, 0,
-		    fq_refs, fq_n, &fq_info);
-		if (error != 0) {
-			brelse(bp, 0);
-			goto out;
+		if (error == 0) {
+			error = apfs_btree_write_node_entries(amp, bp->b_data,
+			    BTNODE_ROOT | BTNODE_LEAF | BTNODE_FIXED_KV_SIZE, 0,
+			    fq_refs, fq_n, &fq_info);
+			if (error != 0) {
+				brelse(bp, 0);
+			} else {
+				btree_node_phys_t *fq_node =
+				    (btree_node_phys_t *)bp->b_data;
+
+				apfs_obj_init(&fq_node->btn_o, fq_oid, tx->tx_xid,
+				    OBJ_BTREE | OBJ_EPHEMERAL,
+				    OBJECT_TYPE_SPACEMAN_FREE_QUEUE);
+				apfs_obj_set_cksum(amp, fq_node);
+				error = apfs_bwrite(amp, fq_paddr, bp);
+			}
 		}
-		btree_node_phys_t *fq_node = (btree_node_phys_t *)bp->b_data;
-		apfs_obj_init(&fq_node->btn_o, fq_oid, tx->tx_xid,
-		    OBJ_BTREE | OBJ_EPHEMERAL, OBJECT_TYPE_SPACEMAN_FREE_QUEUE);
-		apfs_obj_set_cksum(amp, fq_node);
-		error = apfs_bwrite(amp, fq_paddr, bp);
+		kmem_free(fq_keys, sizeof(*fq_keys) * fq_n);
+		kmem_free(fq_vals, sizeof(*fq_vals) * fq_n);
+		kmem_free(fq_refs, sizeof(*fq_refs) * fq_n);
 		if (error != 0)
 			goto out;
 	}
@@ -4856,9 +5086,28 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 	    le64toh(sm->sm_fq[0].sfq_tree_oid) != fq_oid)
 		apfs_tx_remove_mapping(tx, 0,
 		    le64toh(sm->sm_fq[0].sfq_tree_oid));
+	/*
+	 * The nodes of a reaped legacy tree are ephemeral objects too. Once
+	 * every old queue is reaped, no mapping of a free-queue object other
+	 * than the new tree may remain, or it would use a ring slot for good.
+	 */
+	if (!legacy_kept[1] && !legacy_kept[2]) {
+		for (uint32_t i = 0; i < tx->tx_map_count; ) {
+			if (le32toh(tx->tx_mappings[i].cpm_subtype) ==
+			    OBJECT_TYPE_SPACEMAN_FREE_QUEUE &&
+			    (tx->tx_fq_in_tree == 0 ||
+			    le64toh(tx->tx_mappings[i].cpm_oid) != fq_oid)) {
+				for (uint32_t j = i + 1; j < tx->tx_map_count; j++)
+					tx->tx_mappings[j - 1] = tx->tx_mappings[j];
+				tx->tx_map_count--;
+				continue;
+			}
+			i++;
+		}
+	}
 
 	/* 5. Register free-queue B-tree root mapping in transaction */
-	if (tx->tx_free_count > 0) {
+	if (tx->tx_fq_in_tree > 0) {
 		error = apfs_tx_add_mapping(tx, OBJ_BTREE | OBJ_EPHEMERAL,
 		    OBJECT_TYPE_SPACEMAN_FREE_QUEUE, amp->am_block_size, 0,
 		    fq_oid, fq_paddr);
@@ -5254,7 +5503,23 @@ apfs_tx_commit(apfs_tx_t *tx)
 	/* Update in-memory mount state */
 	amp->am_checkpoint_xid = tx->tx_xid;
 	memcpy(&amp->am_nx, &committed_nx, sizeof(amp->am_nx));
-	amp->am_fq_oldest_xid = tx->tx_free_count > 0 ? tx->tx_xid : 0;
+	amp->am_fq_oldest_xid = tx->tx_fq_in_tree > 0 ? tx->tx_xid : 0;
+
+	/*
+	 * The frees that did not fit in this checkpoint's free-queue tree
+	 * become the spill list. They are written by a later commit. The old
+	 * spill list was merged into tx_fq_spans, so it is replaced here.
+	 */
+	amp->am_spill_count = 0;
+	for (uint32_t i = tx->tx_fq_in_tree; i < tx->tx_fq_total; i++)
+		apfs_span_append(&amp->am_spill, &amp->am_spill_count,
+		    &amp->am_spill_cap, tx->tx_fq_spans[i].fs_paddr,
+		    tx->tx_fq_spans[i].fs_count);
+	if (amp->am_spill_count > 0)
+		APFS_TRACE("tx_commit xid=0x%llx %u frees carried to the next "
+		    "transaction\n", (unsigned long long)tx->tx_xid,
+		    amp->am_spill_count);
+	apfs_tx_release(tx);
 
 	/* Clean up transaction handle and release from global reservation pool */
 	APFS_TRACE("tx_commit xid=0x%llx wait rp_lock cleanup\n",

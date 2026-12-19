@@ -29,6 +29,8 @@ A file system cannot be allowed to fail. A lost write, a dangling reference or a
 - Every disk block must be accounted for. A block is either free in the space manager, or referenced by live metadata, or queued in the free queue until the checkpoint that still uses it is gone. No block may be unaccounted for.
 - A block that is allocated and never freed, or freed while still referenced, or referenced but never written, is a bug. Fix it in the change that finds it. Do not defer it, work around it, or note it as a known limitation.
 - Every copy-on-write update must account for the block it replaces and for any block it allocated but did not use.
+- No leaks are allowed. A leak is a block that is allocated in the bitmap and that nothing references and no free queue entry covers. Do not log a leak and carry on, do not cap a list or a tree and drop the excess, and do not accept an error path that abandons a block. A free that does not fit in one transaction must be carried to the next one (the mount's spill list), and `sync` and unmount must drain it. Fixed-size arrays and per-transaction caps may not decide whether a block is freed.
+- Run the accounting audit, `sys/fs/apfs/tools/apfs_audit.py`, on an image after any change to allocation, freeing, tree updates, the space manager or the checkpoint code. It builds the set of blocks a checkpoint can reach and compares it with the bitmaps and the free queue. A result with a LEAK, DANGLING, FREED-USED or DOUBLE-FREE line, or an ORPHAN-EPH note, means the change is not finished. `apfs_audit.py --selftest` must pass.
 - Logic must be shown to work by a unit test. If none exists for the code you change, add one, or if that is not yet possible, say so in the summary and record it as follow-up work. A test for the allocate, replace and free paths of each tree update is needed at some point.
 
 ## Scope
@@ -49,7 +51,7 @@ if (error != 0) {
 }
 ```
 
-Bad (counter-example, do not copy): in `apfs_vfsops_sync` (`sys/fs/apfs/apfs_vfsops.c`, line 719), the result of `VOP_FSYNC` is discarded. A failed sync is silently treated as success.
+Bad (counter-example, do not copy; this was the code in `apfs_vfsops_sync` before it was fixed, and the snippet is illustrative, no longer in the tree): the result of `VOP_FSYNC` is discarded. A failed sync is silently treated as success.
 
 ```c
 VOP_FSYNC(amp->am_devvp, cred, FSYNC_WAIT, 0, 0);

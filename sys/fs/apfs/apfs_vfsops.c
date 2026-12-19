@@ -641,18 +641,49 @@ apfs_vfsops_sync(struct mount *mp, int waitfor, kauth_cred_t cred)
 	bool has_pending = (amp->am_resv_pool.rp_total_reserved > 0);
 	mutex_exit(&amp->am_resv_pool.rp_lock);
 
-	if (has_pending) {
-		apfs_tx_t tx;
-		error = apfs_tx_begin(amp, &tx);
-		if (error == 0) {
+	/*
+	 * Frees that did not fit in one commit's free-queue tree wait in the
+	 * mount's spill list. Keep committing until they are all written, so
+	 * an unmount never leaves blocks that no queue refers to.
+	 */
+	uint32_t spilled = apfs_free_pending(amp);
+
+	if (has_pending || spilled > 0) {
+		for (;;) {
+			apfs_tx_t tx;
+			uint32_t left;
+
+			error = apfs_tx_begin(amp, &tx);
+			if (error != 0)
+				break;
 			error = apfs_tx_commit(&tx);
+			if (error != 0)
+				break;
+			left = apfs_free_pending(amp);
+			if (left == 0)
+				break;
+			if (left >= spilled) {
+				printf("apfs: DATA NOT WRITTEN: sync cannot drain "
+				    "the %u queued frees, their blocks stay "
+				    "allocated\n", left);
+				error = ENOSPC;
+				break;
+			}
+			spilled = left;
 		}
 	}
 
 	if (amp->am_devvp != NULL) {
 		vn_lock(amp->am_devvp, LK_EXCLUSIVE | LK_RETRY);
-		VOP_FSYNC(amp->am_devvp, cred, FSYNC_WAIT, 0, 0);
+		int fsync_error = VOP_FSYNC(amp->am_devvp, cred, FSYNC_WAIT,
+		    0, 0);
 		VOP_UNLOCK(amp->am_devvp);
+		if (fsync_error != 0) {
+			printf("apfs: DATA NOT WRITTEN: sync of the device "
+			    "failed error=%d\n", fsync_error);
+			if (error == 0)
+				error = fsync_error;
+		}
 	}
 
 	return error;
