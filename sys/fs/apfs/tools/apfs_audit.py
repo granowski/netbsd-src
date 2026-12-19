@@ -1,0 +1,731 @@
+#!/usr/bin/env python3
+"""
+apfs_audit.py - block accounting audit for an APFS container (read only).
+
+Every disk block must be accounted for: it is either free in the space
+manager, referenced by live metadata of a checkpoint, or queued in the free
+queue until the checkpoint that still uses it is gone. This tool picks one
+checkpoint (the newest valid one by default), builds the set of blocks that
+checkpoint can reach, and compares it with the allocation bitmaps and the
+free queue.
+
+It reports:
+  LEAK        allocated in the bitmap, not reachable, not queued for freeing
+  DANGLING    reachable, but the bitmap says the block is free
+  FREED-USED  queued for freeing while a live structure still references it
+  DOUBLE-FREE queued for freeing but already free in the bitmap
+  SHARED      a metadata block claimed by two live structures
+  counters    chunk free counts, space manager free count, free queue counts
+  ORPHAN-EPH  checkpoint-map entries (ephemeral objects) nothing refers to
+
+Exit status: 0 clean, 1 problems found, 2 the image could not be read.
+
+Usage:
+  apfs_audit.py IMAGE [--offset BYTES] [--xid XID] [--verbose]
+  apfs_audit.py --selftest
+
+IMAGE may be a file or a block device. For a whole-disk image the APFS
+partition is found through the GPT, or give --offset explicitly. Nothing is
+ever written.
+"""
+
+import argparse
+import struct
+import sys
+
+NX_MAGIC = 0x4253584E
+APSB_MAGIC = 0x42535041
+OBJ_TYPE_MASK = 0xFFFF
+OBJ_STORAGE_MASK = 0xC0000000
+OBJ_PHYSICAL = 0x40000000
+OBJ_EPHEMERAL = 0x80000000
+TYPE_NX_SUPERBLOCK = 0x1
+TYPE_CHECKPOINT_MAP = 0xC
+MASK32 = 0xFFFFFFFF
+OMAP_VAL_DELETED = 0x1
+APFS_GPT_GUID = bytes.fromhex("EF57347C000011AAAA1100306543ECAC")
+
+# Per-block flags of the accounting array.
+F_ALLOC = 1     # allocated in a space manager bitmap
+F_REACH = 2     # reachable from the audited checkpoint
+F_QUEUE = 4     # queued in the free queue
+F_RESV = 8      # fixed region (ring, internal pool): not bitmap space
+F_DATA = 16     # claimed by file data (may legitimately be shared)
+
+J_TYPE_FILE_EXTENT = 8
+J_TYPE_EXTENT = 1
+
+
+def u16(b, o):
+    return struct.unpack_from("<H", b, o)[0]
+
+
+def u32(b, o):
+    return struct.unpack_from("<I", b, o)[0]
+
+
+def u64(b, o):
+    return struct.unpack_from("<Q", b, o)[0]
+
+
+def fletcher64(b):
+    """Fletcher-64 over a block, skipping the 8 byte checksum field."""
+    n = len(b) // 4
+    a = struct.unpack("<%dI" % n, b)
+    s1 = sum(a[2:])
+    s2 = sum(a[j] * (n - j) for j in range(2, n))
+    s1 %= MASK32
+    s2 %= MASK32
+    c1 = MASK32 - ((s1 + s2) % MASK32)
+    c2 = MASK32 - ((s1 + c1) % MASK32)
+    return (c2 << 32) | c1
+
+
+def checksum_ok(b):
+    return u64(b, 0) == fletcher64(b)
+
+
+def ceil_div(a, b):
+    return (a + b - 1) // b
+
+
+def ranges(fl, pred):
+    """Coalesce the blocks of fl for which pred(flags) holds into ranges."""
+    out = []
+    start = None
+    for i, f in enumerate(fl):
+        if pred(f):
+            if start is None:
+                start = i
+        elif start is not None:
+            out.append((start, i - start))
+            start = None
+    if start is not None:
+        out.append((start, len(fl) - start))
+    return out
+
+
+def account(fl):
+    """Compare the flag array; return the problem ranges by category."""
+    return {
+        "LEAK": ranges(fl, lambda f: f & F_ALLOC and not f & (F_REACH | F_QUEUE | F_RESV)),
+        "DANGLING": ranges(fl, lambda f: f & F_REACH and not f & (F_ALLOC | F_RESV)),
+        "FREED-USED": ranges(fl, lambda f: f & F_QUEUE and f & F_REACH and not f & F_RESV),
+        "DOUBLE-FREE": ranges(fl, lambda f: f & F_QUEUE and not f & (F_ALLOC | F_RESV)),
+    }
+
+
+def parse_node(b, bs, info):
+    """Return (flags, level, entries); entries are (key, value) byte strings.
+
+    info is (key_size, val_size) of the tree for fixed size nodes."""
+    flags = u16(b, 32)
+    level = u16(b, 34)
+    nkeys = u32(b, 36)
+    tso = u16(b, 40)
+    tsl = u16(b, 42)
+    kbase = 56 + tso + tsl
+    toc = 56 + tso
+    valend = bs - (40 if flags & 1 else 0)
+    leaf = bool(flags & 2)
+    ents = []
+    for i in range(nkeys):
+        if flags & 4:
+            ko, vo = struct.unpack_from("<HH", b, toc + 4 * i)
+            ksz, vsz = info
+            kl = ksz
+            vl = vsz if leaf else 8
+        else:
+            ko, kl, vo, vl = struct.unpack_from("<HHHH", b, toc + 8 * i)
+        key = b[kbase + ko:kbase + ko + kl]
+        if vo == 0xFFFF:
+            val = b""
+        else:
+            val = b[valend - vo:valend - vo + vl]
+        ents.append((key, val))
+    return flags, level, ents
+
+
+class AuditError(Exception):
+    pass
+
+
+class Image:
+    def __init__(self, path, offset=0):
+        self.f = open(path, "rb")
+        self.off = offset
+        self.bs = 4096
+        self.f.seek(0, 2)
+        self.size = self.f.tell()
+
+    def read(self, p, n=1):
+        self.f.seek(self.off + p * self.bs)
+        b = self.f.read(n * self.bs)
+        if len(b) != n * self.bs:
+            raise AuditError("short read at block %d" % p)
+        return b
+
+
+def find_partition(img):
+    """Byte offset of the first APFS partition in the GPT, or None."""
+    img.f.seek(512)
+    hdr = img.f.read(92)
+    if hdr[:8] != b"EFI PART":
+        return None
+    lba = u64(hdr, 72)
+    n = u32(hdr, 80)
+    esz = u32(hdr, 84)
+    img.f.seek(lba * 512)
+    tab = img.f.read(n * esz)
+    for i in range(n):
+        e = tab[i * esz:(i + 1) * esz]
+        if len(e) >= 48 and e[:16] == APFS_GPT_GUID:
+            return u64(e, 32) * 512
+    return None
+
+
+class Audit:
+    def __init__(self, img, want_xid=None, verbose=False):
+        self.img = img
+        self.want_xid = want_xid
+        self.verbose = verbose
+        self.problems = 0
+        self.notes = []
+
+    # ---- helpers ----------------------------------------------------
+    def problem(self, text):
+        self.problems += 1
+        print("PROBLEM: " + text)
+
+    def note(self, text):
+        print("note: " + text)
+
+    def claim(self, start, count, owner, data=False):
+        for p in range(start, start + count):
+            if p < 0 or p >= self.nblocks:
+                self.problem("%s references block %d outside the container" %
+                             (owner, p))
+                continue
+            f = self.fl[p]
+            if f & F_RESV:
+                # Fixed regions (rings, internal pool) hold many objects.
+                continue
+            if f & F_REACH and not (data and f & F_DATA):
+                self.problem("block %d claimed twice (%s and an earlier "
+                             "structure)" % (p, owner))
+            if not f & F_REACH and data:
+                self.fl[p] |= F_DATA
+            self.fl[p] |= F_REACH
+
+    def mark(self, start, count, flag):
+        for p in range(start, min(start + count, self.nblocks)):
+            self.fl[p] |= flag
+
+    # ---- container --------------------------------------------------
+    def load_container(self):
+        img = self.img
+        b0 = img.read(0)
+        if u32(b0, 32) != NX_MAGIC:
+            raise AuditError("block 0 is not a container superblock")
+        img.bs = u32(b0, 36)
+        if img.bs not in (4096, 8192, 16384, 32768, 65536):
+            raise AuditError("unsupported block size %d" % img.bs)
+        b0 = img.read(0)
+        self.bs = img.bs
+        self.nblocks = u64(b0, 40)
+        avail = img.size - img.off
+        if avail // self.bs < self.nblocks:
+            self.note("the image holds %d of the container's %d blocks; "
+                      "blocks beyond it are not checked" %
+                      (avail // self.bs, self.nblocks))
+            self.nblocks = avail // self.bs
+        self.fl = bytearray(self.nblocks)
+        self.block0 = b0
+        self.desc_blocks = u32(b0, 104) & 0x7FFFFFFF
+        self.desc_base = u64(b0, 112)
+        self.data_blocks = u32(b0, 108) & 0x7FFFFFFF
+        self.data_base = u64(b0, 120)
+
+    def pick_checkpoint(self):
+        best = None
+        for i in range(self.desc_blocks):
+            try:
+                b = self.img.read(self.desc_base + i)
+            except AuditError:
+                continue
+            if u32(b, 32) != NX_MAGIC or u32(b, 24) & OBJ_TYPE_MASK != TYPE_NX_SUPERBLOCK:
+                continue
+            if not checksum_ok(b):
+                continue
+            xid = u64(b, 16)
+            if self.want_xid is not None and xid > self.want_xid:
+                continue
+            if best is None or xid > best[0]:
+                best = (xid, self.desc_base + i, b)
+        if best is None:
+            raise AuditError("no valid container superblock in the "
+                             "checkpoint descriptor area")
+        self.xid, self.sb_paddr, self.sb = best
+        print("checkpoint: xid %d, container superblock at block %d" %
+              (self.xid, self.sb_paddr))
+        sb = self.sb
+        self.spaceman_oid = u64(sb, 152)
+        self.omap_oid = u64(sb, 160)
+        self.reaper_oid = u64(sb, 168)
+        self.max_fs = u32(sb, 180)
+
+    def load_checkpoint_map(self):
+        self.cpm = {}
+        nmaps = 0
+        for i in range(self.desc_blocks):
+            b = self.img.read(self.desc_base + i)
+            if u32(b, 24) & OBJ_TYPE_MASK != TYPE_CHECKPOINT_MAP:
+                continue
+            if u64(b, 16) != self.xid or not checksum_ok(b):
+                continue
+            nmaps += 1
+            cnt = u32(b, 36)
+            for j in range(cnt):
+                o = 40 + 40 * j
+                typ, sub, size = struct.unpack_from("<III", b, o)
+                oid = u64(b, o + 24)
+                paddr = u64(b, o + 32)
+                self.cpm[oid] = (typ, sub, size, paddr)
+        if nmaps == 0:
+            raise AuditError("no checkpoint map for xid %d" % self.xid)
+        self.eph_used = set()
+        print("checkpoint map: %d block(s), %d ephemeral object(s)" %
+              (nmaps, len(self.cpm)))
+        for oid, (typ, sub, size, paddr) in self.cpm.items():
+            if paddr < self.data_base or paddr + ceil_div(size, self.bs) > \
+                    self.data_base + self.data_blocks:
+                self.problem("ephemeral object %d at block %d is outside the "
+                             "checkpoint data area [%d, %d)" %
+                             (oid, paddr, self.data_base,
+                              self.data_base + self.data_blocks))
+
+    def eph(self, oid):
+        self.eph_used.add(oid)
+        e = self.cpm.get(oid)
+        if e is None:
+            return None
+        return e[3]
+
+    # ---- reserved regions -------------------------------------------
+    def mark_reserved(self):
+        self.mark(0, 1, F_RESV | F_REACH)
+        self.mark(self.desc_base, self.desc_blocks, F_RESV | F_REACH)
+        self.mark(self.data_base, self.data_blocks, F_RESV | F_REACH)
+
+    # ---- trees ------------------------------------------------------
+    def walk(self, root_paddr, resolve, owner, on_leaf, check=False):
+        """Walk a B-tree; claim every node; call on_leaf(key, value)."""
+        b = self.img.read(root_paddr)
+        if not u16(b, 32) & 1:
+            raise AuditError("%s: block %d is not a tree root" %
+                             (owner, root_paddr))
+        info = (u32(b, self.bs - 40 + 8), u32(b, self.bs - 40 + 12))
+        stack = [root_paddr]
+        seen = set()
+        while stack:
+            p = stack.pop()
+            if p in seen:
+                self.problem("%s: node block %d visited twice" % (owner, p))
+                continue
+            seen.add(p)
+            b = self.img.read(p)
+            if check and not checksum_ok(b):
+                self.problem("%s: node at block %d has a bad checksum" %
+                             (owner, p))
+            if p not in self.meta_seen:
+                self.claim(p, 1, "%s node" % owner)
+                self.meta_seen.add(p)
+            flags, level, ents = parse_node(b, self.bs, info)
+            if flags & 2:
+                for k, v in ents:
+                    on_leaf(k, v)
+            else:
+                for k, v in ents:
+                    child = resolve(u64(v, 0))
+                    if child is None:
+                        self.problem("%s: child oid %d of block %d does not "
+                                     "resolve" % (owner, u64(v, 0), p))
+                        continue
+                    stack.append(child)
+
+    def load_omap(self, omap_paddr, owner):
+        """Return {oid: (xid, paddr, size)} of the live mappings."""
+        b = self.img.read(omap_paddr)
+        if not checksum_ok(b):
+            self.problem("%s: object map block %d has a bad checksum" %
+                         (owner, omap_paddr))
+        self.claim(omap_paddr, 1, "%s omap" % owner)
+        self.meta_seen.add(omap_paddr)
+        tree = u64(b, 48)
+        entries = {}
+        stale = [0]
+
+        def leaf(k, v):
+            oid, xid = u64(k, 0), u64(k, 8)
+            flags, size, paddr = u32(v, 0), u32(v, 4), u64(v, 8)
+            if xid > self.xid:
+                return
+            cur = entries.get(oid)
+            if cur is not None:
+                stale[0] += 1
+                if cur[0] > xid:
+                    return
+            entries[oid] = (xid, paddr, size, flags)
+
+        self.walk(tree, lambda oid: oid, "%s omap" % owner, leaf)
+        live = {}
+        for oid, (xid, paddr, size, flags) in entries.items():
+            if flags & OMAP_VAL_DELETED:
+                continue
+            live[oid] = (xid, paddr, size)
+        print("%s object map: %d live mapping(s), %d superseded record(s)" %
+              (owner, len(live), stale[0]))
+        return live
+
+    # ---- space manager ----------------------------------------------
+    def load_spaceman(self):
+        paddr = self.eph(self.spaceman_oid)
+        if paddr is None:
+            raise AuditError("space manager oid %d is not in the checkpoint "
+                             "map" % self.spaceman_oid)
+        b = self.img.read(paddr)
+        if not checksum_ok(b):
+            self.problem("space manager block %d has a bad checksum" % paddr)
+        self.sm = b
+        bpc = u32(b, 36)
+        cpc = u32(b, 40)
+        cpcab = u32(b, 44)
+        blocks, chunks, cibs, cabs, free = struct.unpack_from("<QQIIQ", b, 48)
+        addr_off = u32(b, 48 + 32)
+        self.sm_free = free
+        print("space manager: %d blocks, %d chunks, %d CIB(s), free %d" %
+              (blocks, chunks, cibs, free))
+        ip_count = u64(b, 152)
+        ip_bm_blocks = u32(b, 164)
+        ip_bm_base = u64(b, 168)
+        ip_base = u64(b, 176)
+        self.mark(ip_base, ip_count, F_RESV | F_REACH)
+        self.mark(ip_bm_base, ip_bm_blocks, F_RESV | F_REACH)
+
+        addrs = struct.unpack_from("<%dQ" % (cabs or cibs), b, addr_off)
+        cib_list = []
+        if cabs:
+            for ca in addrs:
+                cb = self.img.read(ca)
+                self.claim(ca, 1, "space manager CAB")
+                for i in range(u32(cb, 36)):
+                    cib_list.append(u64(cb, 40 + 8 * i))
+        else:
+            cib_list = list(addrs)
+
+        total_free = 0
+        used_bits = 0
+        for ca in cib_list:
+            cb = self.img.read(ca)
+            if not checksum_ok(cb):
+                self.problem("chunk info block %d has a bad checksum" % ca)
+            self.claim(ca, 1, "chunk info block")
+            for i in range(u32(cb, 36)):
+                o = 40 + 32 * i
+                xid, addr, nb, nfree, bm = struct.unpack_from("<QQIIQ", cb, o)
+                if bm == 0:
+                    if nfree == nb:
+                        total_free += nb
+                        continue
+                    if nfree == 0:
+                        self.mark(addr, nb, F_ALLOC)
+                        used_bits += nb
+                        continue
+                    self.note("chunk at block %d has no bitmap but a mixed "
+                              "free count; skipped" % addr)
+                    continue
+                bmb = self.img.read(bm)
+                self.claim(bm, 1, "bitmap of chunk %d" % addr)
+                pop = 0
+                for j, byte in enumerate(bmb[:ceil_div(nb, 8)]):
+                    if byte:
+                        for bit in range(8):
+                            if byte & (1 << bit):
+                                blk = addr + j * 8 + bit
+                                if blk < addr + nb:
+                                    pop += 1
+                                    if blk < self.nblocks:
+                                        self.fl[blk] |= F_ALLOC
+                if nb - pop != nfree:
+                    self.problem("chunk at block %d: info says %d free, the "
+                                 "bitmap has %d" % (addr, nfree, nb - pop))
+                total_free += nb - pop
+                used_bits += pop
+        if total_free != free:
+            self.problem("space manager free count %d, bitmaps add up to %d" %
+                         (free, total_free))
+
+    def load_free_queues(self):
+        queued = 0
+        for k in range(3):
+            o = 200 + 40 * k
+            count, tree_oid, oldest = struct.unpack_from("<QQQ", self.sm, o)
+            if tree_oid == 0:
+                if count:
+                    self.problem("free queue %d has count %d but no tree" %
+                                 (k, count))
+                continue
+            root = self.eph(tree_oid)
+            if root is None:
+                self.problem("free queue %d tree oid %d is not in the "
+                             "checkpoint map" % (k, tree_oid))
+                continue
+            got = [0]
+
+            def leaf(key, val, got=got):
+                paddr = u64(key, 8)
+                n = u64(val, 0) if len(val) >= 8 else 1
+                got[0] += n
+                self.mark(paddr, n, F_QUEUE)
+
+            self.walk(root, self.eph, "free queue %d" % k, leaf)
+            if got[0] != count:
+                self.problem("free queue %d: space manager says %d block(s), "
+                             "the tree holds %d" % (k, count, got[0]))
+            queued += got[0]
+        print("free queue: %d block(s) waiting to be freed" % queued)
+
+    # ---- volumes ----------------------------------------------------
+    def resolver(self, storage, live):
+        if storage == OBJ_EPHEMERAL:
+            return self.eph
+        if storage == OBJ_PHYSICAL:
+            return lambda oid: oid
+        return lambda oid: live[oid][1] if oid in live else None
+
+    def audit_volume(self, idx, vol_paddr):
+        vb = self.img.read(vol_paddr)
+        if u32(vb, 32) != APSB_MAGIC:
+            self.problem("volume %d: block %d is not a volume superblock" %
+                         (idx, vol_paddr))
+            return
+        if not checksum_ok(vb):
+            self.problem("volume %d: superblock %d has a bad checksum" %
+                         (idx, vol_paddr))
+        self.claim(vol_paddr, 1, "volume %d superblock" % idx)
+        name = "volume %d" % idx
+        omap_paddr = u64(vb, 128)
+        live = self.load_omap(omap_paddr, name)
+        trees = (("root", u64(vb, 136), u32(vb, 116)),
+                 ("extent ref", u64(vb, 144), u32(vb, 120)),
+                 ("snapshot meta", u64(vb, 152), u32(vb, 124)))
+        for label, oid, typ in trees:
+            if oid == 0:
+                continue
+            storage = typ & OBJ_STORAGE_MASK
+            res = self.resolver(storage, live)
+            root = res(oid)
+            if root is None:
+                self.problem("%s: %s tree oid %d does not resolve" %
+                             (name, label, oid))
+                continue
+            leaf = self.leaf_handler(label, name)
+            self.walk(root, res, "%s %s tree" % (name, label), leaf)
+        if u64(vb, 1024) or u64(vb, 1032):
+            self.note("%s has an integrity or file extent tree that this "
+                      "tool does not walk" % name)
+
+    def leaf_handler(self, label, name):
+        bs = self.bs
+        if label == "root":
+            def leaf(k, v):
+                t = u64(k, 0) >> 60
+                if t == J_TYPE_FILE_EXTENT and len(v) >= 16:
+                    length = u64(v, 0) & 0x00FFFFFFFFFFFFFF
+                    phys = u64(v, 8)
+                    if phys:
+                        self.claim(phys, ceil_div(length, bs),
+                                   "%s extent" % name, data=True)
+            return leaf
+        if label == "extent ref":
+            def leaf(k, v):
+                t = u64(k, 0) >> 60
+                if t == J_TYPE_EXTENT and len(v) >= 8:
+                    phys = u64(k, 0) & 0x0FFFFFFFFFFFFFFF
+                    length = u64(v, 0) & 0x0FFFFFFFFFFFFFFF
+                    self.claim(phys, ceil_div(length, bs),
+                               "%s physical extent" % name, data=True)
+            return leaf
+        return lambda k, v: None
+
+    # ---- driver -----------------------------------------------------
+    def run(self):
+        self.meta_seen = set()
+        self.load_container()
+        self.pick_checkpoint()
+        self.mark_reserved()
+        self.load_checkpoint_map()
+        self.load_spaceman()
+        self.load_free_queues()
+        for oid in (self.spaceman_oid, self.reaper_oid):
+            self.eph(oid)
+        rb = self.eph(self.reaper_oid)
+        if rb is not None:
+            r = self.img.read(rb)
+            self.eph_used.update((u64(r, 48), u64(r, 56)))
+        container_omap = self.load_omap(self.omap_oid, "container")
+        for i in range(self.max_fs):
+            oid = u64(self.sb, 184 + 8 * i)
+            if oid == 0:
+                continue
+            if oid not in container_omap:
+                self.problem("volume oid %d is not in the container object "
+                             "map" % oid)
+                continue
+            self.audit_volume(i, container_omap[oid][1])
+        for oid, (typ, sub, size, paddr) in self.cpm.items():
+            self.mark(paddr, ceil_div(size, self.bs), F_REACH)
+        orphans = [oid for oid in self.cpm if oid not in self.eph_used]
+        for oid in sorted(orphans):
+            typ, sub, size, paddr = self.cpm[oid]
+            self.note("ORPHAN-EPH: ephemeral object %d (type 0x%x, subtype "
+                      "0x%x) at block %d is in the checkpoint map but nothing "
+                      "refers to it; it uses a data ring slot" %
+                      (oid, typ, sub, paddr))
+        return self.report()
+
+    def report(self):
+        res = account(self.fl)
+        for name, rs in res.items():
+            blocks = sum(c for _, c in rs)
+            print("%-11s %d block(s) in %d range(s)" % (name, blocks, len(rs)))
+            if blocks:
+                self.problems += 1
+            limit = None if self.verbose else 8
+            for start, count in rs[:limit]:
+                print("    blocks %d..%d (%d)" %
+                      (start, start + count - 1, count))
+            if limit is not None and len(rs) > limit:
+                print("    ... %d more range(s); use --verbose" %
+                      (len(rs) - limit))
+        if self.problems:
+            print("RESULT: %d problem(s) found" % self.problems)
+            return 1
+        print("RESULT: every block is accounted for")
+        return 0
+
+
+# ---- self test ------------------------------------------------------
+
+def selftest():
+    fails = 0
+
+    def check(cond, what):
+        nonlocal fails
+        print(("ok   " if cond else "FAIL ") + what)
+        if not cond:
+            fails += 1
+
+    # fletcher: the stored checksum must verify, a flipped bit must not
+    blk = bytearray(4096)
+    for i in range(8, 4096):
+        blk[i] = (i * 7) & 0xFF
+    struct.pack_into("<Q", blk, 0, fletcher64(bytes(blk)))
+    check(checksum_ok(bytes(blk)), "fletcher64 verifies its own checksum")
+    blk[100] ^= 1
+    check(not checksum_ok(bytes(blk)), "fletcher64 detects a flipped bit")
+
+    # reference implementation of the sequential definition
+    def ref(b):
+        n = len(b) // 4
+        a = struct.unpack("<%dI" % n, b)
+        s1 = s2 = 0
+        for i in range(2, n):
+            s1 = (s1 + a[i]) % MASK32
+            s2 = (s2 + s1) % MASK32
+        c1 = MASK32 - ((s1 + s2) % MASK32)
+        c2 = MASK32 - ((s1 + c1) % MASK32)
+        return (c2 << 32) | c1
+    check(ref(bytes(blk)) == fletcher64(bytes(blk)),
+          "fletcher64 equals the sequential definition")
+
+    # accounting of the four categories
+    fl = bytearray(16)
+    fl[0] = F_ALLOC | F_REACH                # live and allocated: fine
+    fl[1] = F_ALLOC                          # leak
+    fl[2] = F_ALLOC                          # leak (coalesces with 1)
+    fl[3] = F_REACH                          # dangling
+    fl[4] = F_ALLOC | F_QUEUE                # queued, accounted for
+    fl[5] = F_QUEUE                          # double free
+    fl[6] = F_ALLOC | F_REACH | F_QUEUE      # freed but still used
+    fl[7] = F_ALLOC | F_RESV | F_REACH       # ring: never a problem
+    fl[8] = F_RESV | F_REACH                 # ring: never a problem
+    res = account(fl)
+    check(res["LEAK"] == [(1, 2)], "leak ranges are coalesced")
+    check(res["DANGLING"] == [(3, 1)], "dangling reference found")
+    check(res["DOUBLE-FREE"] == [(5, 1)], "double free found")
+    check(res["FREED-USED"] == [(6, 1)], "freed-but-used found")
+    clean = bytearray([F_ALLOC | F_REACH, F_ALLOC | F_QUEUE, 0, F_RESV])
+    check(all(not v for v in account(clean).values()),
+          "a fully accounted array reports nothing")
+
+    # fixed size leaf node: two 16 byte keys, 8 byte values
+    bs = 4096
+    node = bytearray(bs)
+    struct.pack_into("<HHI", node, 32, 1 | 2 | 4, 0, 2)    # root leaf fixed
+    struct.pack_into("<HH", node, 40, 0, 8)                # table space
+    kbase = 56 + 8
+    valend = bs - 40
+    struct.pack_into("<HH", node, 56, 0, 8)
+    struct.pack_into("<HH", node, 60, 16, 16)
+    struct.pack_into("<QQ", node, kbase, 5, 100)
+    struct.pack_into("<QQ", node, kbase + 16, 6, 200)
+    struct.pack_into("<Q", node, valend - 8, 3)
+    struct.pack_into("<Q", node, valend - 16, 4)
+    flags, level, ents = parse_node(bytes(node), bs, (16, 8))
+    check(len(ents) == 2 and u64(ents[0][0], 8) == 100 and
+          u64(ents[0][1], 0) == 3 and u64(ents[1][0], 8) == 200 and
+          u64(ents[1][1], 0) == 4, "fixed size node entries decode")
+    struct.pack_into("<HH", node, 60, 16, 0xFFFF)
+    _, _, ents = parse_node(bytes(node), bs, (16, 8))
+    check(ents[1][1] == b"", "a ghost entry has no value")
+
+    check(ceil_div(1, 4096) == 1 and ceil_div(4096, 4096) == 1 and
+          ceil_div(4097, 4096) == 2, "ceil_div rounds up")
+    print("%d failure(s)" % fails)
+    return 1 if fails else 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description="APFS block accounting audit")
+    ap.add_argument("image", nargs="?")
+    ap.add_argument("--offset", type=lambda s: int(s, 0), default=None,
+                    help="byte offset of the container in IMAGE")
+    ap.add_argument("--xid", type=lambda s: int(s, 0), default=None,
+                    help="audit the newest checkpoint not newer than XID")
+    ap.add_argument("--verbose", action="store_true")
+    ap.add_argument("--selftest", action="store_true")
+    args = ap.parse_args()
+    if args.selftest:
+        return selftest()
+    if not args.image:
+        ap.error("IMAGE is required")
+    try:
+        img = Image(args.image, args.offset or 0)
+        if args.offset is None:
+            b = img.read(0) if img.size >= 4096 else b""
+            if u32(b, 32) != NX_MAGIC:
+                off = find_partition(img)
+                if off is None:
+                    raise AuditError("no container at offset 0 and no APFS "
+                                     "partition in a GPT; use --offset")
+                print("APFS partition found at byte offset %d" % off)
+                img.off = off
+        return Audit(img, args.xid, args.verbose).run()
+    except (AuditError, OSError, struct.error) as e:
+        print("cannot audit: %s" % e, file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -33,15 +33,30 @@ None of the recent `sys/fs/apfs/apfs_subr.c` changes has been built into a kerne
 
 ## Block accounting (leaks and dangling references)
 
-- [ ] `apfs_btree_remove_record` and the other tree-copy paths in `apfs_subr.c` likely leave the replaced blocks unfreed. Audit each one and queue the old blocks.
-- [ ] The free queue is capped by `APFS_TX_MAX_FREES` (now 32). A transaction that replaces more blocks than that only logs the overflow and leaks the rest. Replace the fixed array with a bound that cannot overflow, or split the work across transactions.
-- [ ] Truncating a file that frees many extents in one transaction can reach the cap sooner, because the container and volume omap updates each use a slot.
-- [ ] Interior-node splits of a non-root parent are not implemented. They now fail with `ENOSPC`. Implement the split so large directories can grow.
+Changed in the orphan pass (compiles with `gcc -fsyntax-only -Wall`, not run in a kernel):
+
+- `apfs_free_queue_add` no longer has a cap. The free list of a transaction and its mapping table grow on demand. Frees that do not fit in one free-queue tree node (about 140 entries on 4 KiB blocks) go to the mount's spill list after a successful commit and are written by the next commit. An aborted commit leaves the spill list untouched. `apfs_vfsops_sync` keeps committing until the list is empty, and it reports an error if a round makes no progress.
+- `apfs_btree_remove_record` now queues the replaced leaf (object-map-mapped tree) or every replaced node of the path (physical tree), and keeps the root key count right as a 64-bit value.
+- The space manager now queues the bitmap blocks and chunk-info blocks it replaces on each commit. Before, they were never freed.
+- The space manager now reaps `sm_fq[1]` and `sm_fq[2]` (queues written by another writer) and drops the mappings of reaped free-queue nodes. Before, it zeroed them and their blocks leaked. A legacy queue that cannot be read is kept for the next commit.
+- `apfs_audit.py` (in `sys/fs/apfs/tools`) measured the old behaviour on `~/Downloads/sdc2.img` (XID 90): 435 leaked blocks in 33 ranges and 5 orphaned ephemeral objects.
+
+Still open:
+
+- [ ] Verify the changes above on a real kernel: format on macOS, write, delete, truncate and rename on NetBSD, unmount, then run `apfs_audit.py` on the dump. Every category must be empty.
+- [ ] The spill list is in memory. A crash after a commit that left a spill leaks the spilled blocks, because the on-disk free queue never listed them. Make the overflow durable: write a multi-node free-queue tree (and lift the mapping limits that this needs), or write the spill list to the checkpoint.
+- [ ] `apfs_audit.py` does not yet walk the integrity metadata or file extent trees (`apfs_integrity_meta_oid`, `apfs_fext_tree_oid`), the reaper's lists, or the Fusion second device. Blocks they own would show as leaks.
+- [ ] Audit the remaining tree-copy and free paths for unqueued old blocks: `apfs_unlink_entry_tx`, `apfs_rename_file`, `apfs_create_symlink` (allocates a block), and the `apfs_extent_replace` free.
+- [ ] Interior-node splits of a non-root parent are not implemented. They fail with `ENOSPC`. A tree must not be capped by its depth, so implement the split.
+- [ ] `APFS_TX_MAX_OMAPS` (8) still caps the omap alias table of one transaction. It fails the operation with `ENOSPC` instead of leaking, but it is a cap. Make it grow.
 - [ ] Find any remaining allocate-but-unused blocks on error paths in `apfs_btree_insert_record` and the omap update.
+- [ ] Check that the space manager's own fields stay consistent when the spill list holds entries: `sfq_count` counts only entries in the tree, and the commit moves the rest to the spill list.
 
 ## Tests
 
-- [ ] Add a unit test for the allocate, replace and free paths of each tree update. `AGENTS.md` requires this and none exists.
+- [ ] Add a unit test for the allocate, replace and free paths of each tree update. `AGENTS.md` requires this and none exists. The audit tool is the check for the result; the kernel code needs a test that drives it.
+- [ ] Unit test for the free-list spill: more frees than one node holds, abort keeps the spill list, a commit moves the excess, and sync drains it.
+- [ ] Extend `apfs_audit.py --selftest` with a synthetic container image (superblock, checkpoint map, space manager, one volume) so the walkers are tested and not only the comparison.
 - [ ] Add a test for the omap update: new copy oid, `nx_omap_oid` repoint, old block queued for free, same-transaction rewrite in place.
 - [ ] Add an offline decoder check that follows `nx_omap_oid` (the spec order) and not the driver's checkpoint-map order. The earlier "file tree reachable" result used the driver's order and was wrong.
 - [ ] Add a regression test for multi-block checkpoint maps (more mappings than one block holds).
@@ -49,7 +64,6 @@ None of the recent `sys/fs/apfs/apfs_subr.c` changes has been built into a kerne
 ## Correctness issues found
 
 - [ ] Inode id allocator: NetBSD ids 170 to 173 collided with macOS Spotlight ids 171 and 172, because the allocator worked from a stale view. Make the allocator read the current next-id state.
-- [ ] `apfs_vfsops_sync` discards the result of `VOP_FSYNC` (`sys/fs/apfs/apfs_vfsops.c`, line 719). Check and propagate it.
 - [ ] Review other discarded return values in `sys/fs/apfs` against `AGENTS.md`.
 - [ ] Find out why macOS skipped NetBSD's XIDs 85 to 90 and wrote its own XIDs over the ring slots. The stale `nx_omap_oid` is a sufficient explanation, but another check may also have failed.
 - [ ] Check the ring-slot reuse rules so another writer's commits cannot take slots that hold unpublished NetBSD checkpoints.
