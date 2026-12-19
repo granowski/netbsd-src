@@ -768,17 +768,41 @@ apfs_vop_remove(void *v)
 	struct apfsnode *apnode = VTOA(vp);
 	struct apfsmount *amp = dnode->a_amp;
 	char name_buf[256];
+	int error;
 
-	if (dvp->v_mount->mnt_flag & MNT_RDONLY)
-		return EROFS;
+	/*
+	 * VOP_REMOVE consumes vp (WILLPUT): every exit must release its lock
+	 * and reference, as ufs_remove and tmpfs_remove do.
+	 */
+	if (dvp->v_mount->mnt_flag & MNT_RDONLY) {
+		error = EROFS;
+		goto out;
+	}
 
-	if (cnp->cn_namelen >= sizeof(name_buf))
-		return ENAMETOOLONG;
+	if (cnp->cn_namelen >= sizeof(name_buf)) {
+		error = ENAMETOOLONG;
+		goto out;
+	}
 
 	memcpy(name_buf, cnp->cn_nameptr, cnp->cn_namelen);
 	name_buf[cnp->cn_namelen] = '\0';
 
-	return apfs_remove_file(amp, dnode->a_oid, name_buf, apnode->a_oid);
+	error = apfs_remove_file(amp, dnode->a_oid, name_buf, apnode->a_oid);
+	if (error == 0) {
+		if (apnode->a_ino.nlink > 0)
+			apnode->a_ino.nlink--;
+		ap->ctx_vp_new_nlink = apnode->a_ino.nlink;
+	} else {
+		printf("apfs: DATA NOT WRITTEN: remove of '%s' (inode 0x%llx) "
+		    "failed error=%d\n", name_buf,
+		    (unsigned long long)apnode->a_oid, error);
+	}
+out:
+	if (dvp == vp)
+		vrele(vp);
+	else
+		vput(vp);
+	return error;
 }
 
 int
@@ -828,17 +852,33 @@ apfs_vop_rmdir(void *v)
 	struct apfsnode *apnode = VTOA(vp);
 	struct apfsmount *amp = dnode->a_amp;
 	char name_buf[256];
+	int error;
 
-	if (dvp->v_mount->mnt_flag & MNT_RDONLY)
-		return EROFS;
+	/* VOP_RMDIR consumes vp (WILLPUT), as VOP_REMOVE does. */
+	if (dvp->v_mount->mnt_flag & MNT_RDONLY) {
+		error = EROFS;
+		goto out;
+	}
 
-	if (cnp->cn_namelen >= sizeof(name_buf))
-		return ENAMETOOLONG;
+	if (cnp->cn_namelen >= sizeof(name_buf)) {
+		error = ENAMETOOLONG;
+		goto out;
+	}
 
 	memcpy(name_buf, cnp->cn_nameptr, cnp->cn_namelen);
 	name_buf[cnp->cn_namelen] = '\0';
 
-	return apfs_remove_dir(amp, dnode->a_oid, name_buf, apnode->a_oid);
+	error = apfs_remove_dir(amp, dnode->a_oid, name_buf, apnode->a_oid);
+	if (error != 0)
+		printf("apfs: DATA NOT WRITTEN: rmdir of '%s' (inode 0x%llx) "
+		    "failed error=%d\n", name_buf,
+		    (unsigned long long)apnode->a_oid, error);
+out:
+	if (dvp == vp)
+		vrele(vp);
+	else
+		vput(vp);
+	return error;
 }
 
 struct apfs_readdir_ctx {
