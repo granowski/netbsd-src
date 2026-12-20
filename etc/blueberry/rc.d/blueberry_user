@@ -18,7 +18,7 @@ blueberry_user_name="blueberry"
 blueberry_user_home="/home/blueberry"
 blueberry_user_uid="1000"
 blueberry_user_gid="100"
-blueberry_user_entry='blueberry:$6$xtQw2UlsocjHxhUI$gaLWy/RzbOA.p0mKxjetBKn4WVU1pfgywanQE9iNUEcqyMGkG8Hqoz415bsBNXgeu1Nh.d0hmK/u/OHTc..yD1:1000:100::-1::Blueberry User:/home/blueberry:/bin/sh'
+blueberry_user_entry='blueberry:$1$Pnc4kes1$ijnZpqbcT.dBzFAA6yK6k1:1000:100::0::Blueberry User:/home/blueberry:/bin/sh'
 
 blueberry_user_start()
 {
