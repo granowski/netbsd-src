@@ -2217,8 +2217,13 @@ apfs_btree_search(struct apfsmount *amp, oid_t omap_oid, oid_t tree_oid,
                 brelse(bp, 0);
                 return EOVERFLOW;
             }
+            /*
+             * Without found_val_size the caller wants the leading
+             * val_size bytes of a possibly longer value (a directory
+             * entry may carry extended fields); never copy past val.
+             */
             memset(val, 0, val_size);
-            memcpy(val, v_ptr, v_len);
+            memcpy(val, v_ptr, MIN(v_len, val_size));
             if (found_val_size != NULL)
                 *found_val_size = v_len;
             if (found_key != NULL) {
@@ -5273,6 +5278,15 @@ apfs_tx_stage_superblock(apfs_tx_t *tx)
 		    "carried forward\n", (unsigned long long)tx->tx_xid,
 		    error);
 		memset(bp->b_data, 0, amp->am_block_size);
+	} else if (sizeof(*sb) <= APFS_VSB_LAST_XID_OFF &&
+	    amp->am_block_size >= APFS_VSB_LAST_XID_OFF + sizeof(uint64_t)) {
+		/*
+		 * macOS keeps the XID of its latest commit in this tail field
+		 * on every commit; it is not in the reference. It is kept in
+		 * step so the volume does not look as if it missed commits.
+		 */
+		le64enc((uint8_t *)bp->b_data + APFS_VSB_LAST_XID_OFF,
+		    tx->tx_xid);
 	}
 	memcpy(bp->b_data, sb, sizeof(*sb));
 	sb = (apfs_superblock_t *)bp->b_data;
@@ -5642,6 +5656,273 @@ apfs_tx_commit(apfs_tx_t *tx)
 	return flush_error;
 }
 
+/*
+ * Inode extended fields. The value of an inode record is j_inode_val_t
+ * followed by an xf_blob_t (field count and data length), one x_field_t
+ * (type, flags, size) per field, then the field data, each padded to eight
+ * bytes. macOS writes a name field and a data-stream field on every file.
+ */
+#define APFS_XF_MAX	24
+
+struct apfs_xf {
+	uint8_t		xf_type;
+	uint8_t		xf_flags;
+	uint16_t	xf_size;
+	const uint8_t	*xf_data;
+};
+
+static int
+apfs_inode_xf_parse(const uint8_t *rec, size_t reclen, struct apfs_xf *f,
+    unsigned int *nump)
+{
+	const uint8_t *blob, *ent, *data;
+	size_t avail, off = 0;
+	unsigned int num, i;
+	uint16_t used;
+
+	*nump = 0;
+	if (reclen <= sizeof(j_inode_val_t))
+		return 0;
+	avail = reclen - sizeof(j_inode_val_t);
+	if (avail < sizeof(j_xfield_header_t))
+		return EINVAL;
+	blob = rec + sizeof(j_inode_val_t);
+	num = le16dec(blob);
+	used = le16dec(blob + 2);
+	if (num > APFS_XF_MAX ||
+	    avail - sizeof(j_xfield_header_t) < (size_t)num * sizeof(j_xfield_t) ||
+	    avail - sizeof(j_xfield_header_t) - (size_t)num *
+	    sizeof(j_xfield_t) < used)
+		return EINVAL;
+	ent = blob + sizeof(j_xfield_header_t);
+	data = ent + (size_t)num * sizeof(j_xfield_t);
+	for (i = 0; i < num; i++) {
+		f[i].xf_type = ent[i * 4];
+		f[i].xf_flags = ent[i * 4 + 1];
+		f[i].xf_size = le16dec(ent + i * 4 + 2);
+		if (off > used || f[i].xf_size > used - off)
+			return EINVAL;
+		f[i].xf_data = data + off;
+		off += ((size_t)f[i].xf_size + 7) & ~(size_t)7;
+	}
+	*nump = num;
+	return 0;
+}
+
+static const uint8_t *
+apfs_inode_xf_find(const uint8_t *rec, size_t reclen, uint8_t type,
+    uint16_t *sizep)
+{
+	struct apfs_xf f[APFS_XF_MAX];
+	unsigned int num, i;
+
+	if (apfs_inode_xf_parse(rec, reclen, f, &num) != 0)
+		return NULL;
+	for (i = 0; i < num; i++) {
+		if (f[i].xf_type == type) {
+			*sizep = f[i].xf_size;
+			return f[i].xf_data;
+		}
+	}
+	return NULL;
+}
+
+/*
+ * Set (replace or insert, in type order) one extended field of the inode
+ * value in rec, which holds reclen bytes in a buffer of bufsize bytes.
+ * *newlenp receives the new record length.
+ */
+static int
+apfs_inode_xf_set(uint8_t *rec, size_t reclen, size_t bufsize, uint8_t type,
+    uint8_t flags, const void *data, uint16_t size, size_t *newlenp)
+{
+	struct apfs_xf f[APFS_XF_MAX + 1];
+	unsigned int num, i, pos;
+	size_t used = 0, blob_len;
+	uint8_t *tmp, *ent, *dp;
+	int error;
+
+	if (reclen < sizeof(j_inode_val_t))
+		return EINVAL;
+	error = apfs_inode_xf_parse(rec, reclen, f, &num);
+	if (error != 0)
+		return error;
+
+	/* The parser caps num at APFS_XF_MAX, so one more entry still fits */
+	for (pos = 0; pos < num && f[pos].xf_type < type; pos++)
+		;
+	if (pos == num || f[pos].xf_type != type) {
+		memmove(&f[pos + 1], &f[pos], (num - pos) * sizeof(f[0]));
+		num++;
+	}
+	f[pos].xf_type = type;
+	f[pos].xf_flags = flags;
+	f[pos].xf_size = size;
+	f[pos].xf_data = data;
+
+	for (i = 0; i < num; i++)
+		used += ((size_t)f[i].xf_size + 7) & ~(size_t)7;
+	blob_len = sizeof(j_xfield_header_t) + (size_t)num * sizeof(j_xfield_t) +
+	    used;
+	if (used > 0xffff || sizeof(j_inode_val_t) + blob_len > bufsize)
+		return ENOSPC;
+
+	tmp = kmem_zalloc(blob_len, KM_SLEEP);
+	le16enc(tmp, num);
+	le16enc(tmp + 2, (uint16_t)used);
+	ent = tmp + sizeof(j_xfield_header_t);
+	dp = ent + (size_t)num * sizeof(j_xfield_t);
+	for (i = 0; i < num; i++) {
+		ent[i * 4] = f[i].xf_type;
+		ent[i * 4 + 1] = f[i].xf_flags;
+		le16enc(ent + i * 4 + 2, f[i].xf_size);
+		memcpy(dp, f[i].xf_data, f[i].xf_size);
+		dp += ((size_t)f[i].xf_size + 7) & ~(size_t)7;
+	}
+	memcpy(rec + sizeof(j_inode_val_t), tmp, blob_len);
+	kmem_free(tmp, blob_len);
+	*newlenp = sizeof(j_inode_val_t) + blob_len;
+	return 0;
+}
+
+/*
+ * Fill the data-stream field for a file of the given size. The counters
+ * already in *ds are kept; total_bytes_written never drops below the size.
+ */
+static void
+apfs_dstream_fill(const struct apfsmount *amp, j_dstream_t *ds, uint64_t size)
+{
+	uint64_t bs = amp->am_block_size;
+	uint64_t written = le64toh(ds->total_bytes_written);
+
+	ds->size = htole64(size);
+	ds->alloced_size = htole64((size + bs - 1) & ~(bs - 1));
+	ds->total_bytes_written = htole64(MAX(written, size));
+}
+
+/*
+ * Make sure the data stream of inode oid has its j_dstream_id_val_t record,
+ * which holds the reference count of the stream.
+ */
+static int
+apfs_dstream_id_ensure(apfs_tx_t *tx, oid_t omap_oid, oid_t *root_tree_oid,
+    oid_t oid)
+{
+	j_key_t key;
+	j_dstream_id_val_t val;
+	size_t vlen = 0;
+	int error;
+
+	key.obj_id_and_type = htole64(APFS_KEY(oid, APFS_TYPE_DSTREAM_ID));
+	error = apfs_btree_search(tx->tx_amp, omap_oid, *root_tree_oid, &key,
+	    sizeof(key), &val, sizeof(val), NULL, 0, &vlen);
+	if (error == 0)
+		return 0;
+	if (error != ENOENT)
+		return error;
+
+	memset(&val, 0, sizeof(val));
+	val.refcnt = htole32(1);
+	return apfs_btree_insert_record(tx, omap_oid, root_tree_oid, &key,
+	    sizeof(key), &val, sizeof(val));
+}
+
+/*
+ * Build the value of a new inode record: the fixed part from *base plus
+ * the name field, and for a regular file the data-stream field, as macOS
+ * writes them. rec must hold am_block_size bytes.
+ */
+static int
+apfs_inode_build_new(const struct apfsmount *amp, uint8_t *rec,
+    const j_inode_val_t *base, const char *name, bool is_reg, size_t *lenp)
+{
+	size_t len = sizeof(j_inode_val_t);
+	int error;
+
+	memset(rec, 0, amp->am_block_size);
+	memcpy(rec, base, sizeof(*base));
+	error = apfs_inode_xf_set(rec, len, amp->am_block_size,
+	    APFS_XFIELD_TYPE_NAME, APFS_XF_DO_NOT_COPY, name,
+	    (uint16_t)(strlen(name) + 1), &len);
+	if (error != 0)
+		return error;
+	if (is_reg) {
+		j_dstream_t ds;
+
+		memset(&ds, 0, sizeof(ds));
+		apfs_dstream_fill(amp, &ds, 0);
+		error = apfs_inode_xf_set(rec, len, amp->am_block_size,
+		    APFS_XFIELD_TYPE_DSTREAM, APFS_XF_SYSTEM_FIELD, &ds,
+		    sizeof(ds), &len);
+		if (error != 0)
+			return error;
+	}
+	*lenp = len;
+	return 0;
+}
+
+/*
+ * Refresh block 0 with the newest checkpoint's container superblock. macOS
+ * keeps block 0 equal to its latest checkpoint superblock; commits here
+ * only write the checkpoint descriptor ring, so block 0 goes stale. The
+ * ring copy is copied byte for byte, after checking that it is the commit
+ * this mount made last, so the result is a complete valid superblock.
+ * A failure loses nothing: the ring still holds the newest checkpoint.
+ */
+int
+apfs_flush_superblock(struct apfsmount *amp)
+{
+	struct buf *src_bp, *dst_bp;
+	const nx_superblock_t *src;
+	uint32_t desc_blocks, desc_index, desc_len;
+	apfs_paddr_t desc_base, src_paddr;
+	int error;
+
+	mutex_enter(&amp->am_lock);
+	desc_blocks = amp->am_desc_blocks;
+	desc_index = le32toh(amp->am_nx.nx_xp_desc_index);
+	desc_len = le32toh(amp->am_nx.nx_xp_desc_len);
+	desc_base = (apfs_paddr_t)le64toh(amp->am_nx.nx_xp_desc_base);
+	if (desc_blocks == 0 || desc_len == 0) {
+		mutex_exit(&amp->am_lock);
+		return EINVAL;
+	}
+	src_paddr = desc_base + (desc_index + desc_len - 1) % desc_blocks;
+
+	error = apfs_bread(amp, src_paddr, &src_bp);
+	if (error != 0) {
+		mutex_exit(&amp->am_lock);
+		return error;
+	}
+	src = (const nx_superblock_t *)src_bp->b_data;
+	if (le32toh(src->nx_magic) != NX_MAGIC ||
+	    le64toh(src->nx_o.o_xid) != amp->am_checkpoint_xid) {
+		printf("apfs: flush_superblock: block %lld is not the newest "
+		    "container superblock (xid 0x%llx, expected 0x%llx)\n",
+		    (long long)src_paddr,
+		    (unsigned long long)le64toh(src->nx_o.o_xid),
+		    (unsigned long long)amp->am_checkpoint_xid);
+		brelse(src_bp, 0);
+		mutex_exit(&amp->am_lock);
+		return EINVAL;
+	}
+
+	error = apfs_getblk(amp, 0, &dst_bp);
+	if (error != 0) {
+		brelse(src_bp, 0);
+		mutex_exit(&amp->am_lock);
+		return error;
+	}
+	memcpy(dst_bp->b_data, src_bp->b_data, amp->am_block_size);
+	brelse(src_bp, 0);
+
+	error = apfs_bwrite(amp, 0, dst_bp);
+	if (error == 0)
+		error = apfs_cache_flush(amp);
+	mutex_exit(&amp->am_lock);
+	return error;
+}
+
 int
 apfs_create_file(struct apfsmount *amp, oid_t parent_oid, const char *name,
     mode_t mode, uid_t uid, gid_t gid, oid_t *new_oidp)
@@ -5691,20 +5972,42 @@ apfs_create_file(struct apfsmount *amp, oid_t parent_oid, const char *name,
 	ino_val.mod_time = htole64(now_ns);
 	ino_val.change_time = htole64(now_ns);
 	ino_val.access_time = htole64(now_ns);
-	ino_val.internal_flags = htole64(0);
+	ino_val.internal_flags = htole64(APFS_INODE_NO_RSRC_FORK);
 	ino_val.nlink = htole32(1);
 	ino_val.bsd_flags = 0;
 	ino_val.owner = htole32(uid);
 	ino_val.group = htole32(gid);
 	ino_val.mode = htole16((mode & 07777) | S_IFREG);
+	/* The size is in the data-stream field; macOS leaves this at 0 */
 	ino_val.uncompressed_size = 0;
 
 	oid_t root_tree_oid = le64toh(amp->am_sb.apfs_root_tree_oid);
 	oid_t omap_oid = le64toh(amp->am_sb.apfs_omap_oid);
 
-	error = apfs_btree_insert_record(&tx, omap_oid, &root_tree_oid,
-	    &ino_key, sizeof(ino_key), &ino_val, sizeof(ino_val));
+	uint8_t *ino_rec = kmem_alloc(amp->am_block_size, KM_SLEEP);
+	size_t ino_rec_len = 0;
+
+	error = apfs_inode_build_new(amp, ino_rec, &ino_val, name, true,
+	    &ino_rec_len);
+	if (error == 0)
+		error = apfs_btree_insert_record(&tx, omap_oid, &root_tree_oid,
+		    &ino_key, sizeof(ino_key), ino_rec, ino_rec_len);
+	kmem_free(ino_rec, amp->am_block_size);
 	if (error != 0) {
+		printf("apfs: DATA NOT WRITTEN: create_file xid=0x%llx inode "
+		    "record for '%s' failed error=%d\n",
+		    (unsigned long long)tx.tx_xid, name, error);
+		apfs_tx_abort(&tx);
+		return error;
+	}
+
+	/* The data stream of the new file has a reference count of one */
+	error = apfs_dstream_id_ensure(&tx, omap_oid, &root_tree_oid,
+	    new_ino_oid);
+	if (error != 0) {
+		printf("apfs: DATA NOT WRITTEN: create_file xid=0x%llx data "
+		    "stream id record for '%s' failed error=%d\n",
+		    (unsigned long long)tx.tx_xid, name, error);
 		apfs_tx_abort(&tx);
 		return error;
 	}
@@ -5833,41 +6136,53 @@ apfs_update_inode(apfs_tx_t *tx, struct apfsnode *apnode)
 	ino_val->mode = htole16(apnode->a_ino.mode);
 	ino_val->uncompressed_size = htole64(apnode->a_ino.uncompressed_size);
 
-	/* If dstream xfield exists, update dstream.size */
-	if (write_len > sizeof(j_inode_val_t)) {
-		uint8_t *xfields = ino_buf + sizeof(j_inode_val_t);
-		size_t xfields_len = write_len - sizeof(j_inode_val_t);
-		if (xfields_len >= sizeof(j_xfield_header_t)) {
-			j_xfield_header_t *hdr = (j_xfield_header_t *)xfields;
-			uint16_t num_xf = le16toh(hdr->num_xfields);
-			uint8_t *cur = xfields + sizeof(j_xfield_header_t);
-			uint8_t *val_ptr = cur + num_xf * sizeof(j_xfield_t);
-			for (uint16_t x = 0; x < num_xf; x++) {
-				if (cur + sizeof(j_xfield_t) > val_ptr)
-					break;
-				j_xfield_t *xf = (j_xfield_t *)cur;
-				uint16_t xf_type = le16toh(xf->type) & APFS_XFIELD_TYPE_MASK;
-				uint16_t xf_size = le16toh(xf->size);
-				if ((uint16_t)(val_ptr - xfields) + xf_size > xfields_len)
-					break;
-				if (xf_type == APFS_XFIELD_TYPE_DSTREAM && xf_size >= sizeof(j_dstream_t)) {
-					j_dstream_t *ds = (j_dstream_t *)val_ptr;
-					ds->size = htole64(apnode->a_ino.uncompressed_size);
-					ds->alloced_size = htole64((apnode->a_ino.uncompressed_size +
-					    amp->am_block_size - 1) & ~((uint64_t)amp->am_block_size - 1));
-				}
-				cur += sizeof(j_xfield_t);
-				val_ptr += (xf_size + 7) & ~7;
-			}
+	/*
+	 * A regular file keeps its size in the data-stream field, as macOS
+	 * does, and has no resource fork. Inodes written by earlier versions
+	 * of this driver have neither; they are brought to that layout here.
+	 */
+	if ((apnode->a_ino.mode & S_IFMT) == S_IFREG) {
+		j_dstream_t ds;
+		const uint8_t *old_ds;
+		uint16_t old_ds_size = 0;
+		uint64_t iflags = le64toh(ino_val->internal_flags);
+
+		memset(&ds, 0, sizeof(ds));
+		old_ds = apfs_inode_xf_find(ino_buf, write_len,
+		    APFS_XFIELD_TYPE_DSTREAM, &old_ds_size);
+		if (old_ds != NULL)
+			memcpy(&ds, old_ds, MIN(old_ds_size, sizeof(ds)));
+		apfs_dstream_fill(amp, &ds, apnode->a_ino.uncompressed_size);
+		error = apfs_inode_xf_set(ino_buf, write_len,
+		    amp->am_block_size, APFS_XFIELD_TYPE_DSTREAM,
+		    APFS_XF_SYSTEM_FIELD, &ds, sizeof(ds), &write_len);
+		if (error != 0) {
+			printf("apfs: DATA NOT WRITTEN: update_inode "
+			    "xid=0x%llx inode 0x%llx data stream field "
+			    "error=%d\n", (unsigned long long)tx->tx_xid,
+			    (unsigned long long)apnode->a_oid, error);
+			kmem_free(ino_buf, amp->am_block_size);
+			return error;
 		}
+		if ((iflags & APFS_INODE_HAS_RSRC_FORK) == 0)
+			iflags |= APFS_INODE_NO_RSRC_FORK;
+		ino_val->internal_flags = htole64(iflags);
+		ino_val->uncompressed_size = 0;
 	}
 
 	error = apfs_btree_insert_record(tx, omap_oid, &root_tree_oid,
 	    &ino_key, sizeof(ino_key), ino_val, write_len);
 	kmem_free(ino_buf, amp->am_block_size);
 
+	if (error == 0 && (apnode->a_ino.mode & S_IFMT) == S_IFREG)
+		error = apfs_dstream_id_ensure(tx, omap_oid, &root_tree_oid,
+		    apnode->a_oid);
 	if (error == 0) {
 		amp->am_sb.apfs_root_tree_oid = htole64(root_tree_oid);
+	} else {
+		printf("apfs: DATA NOT WRITTEN: update_inode xid=0x%llx inode "
+		    "0x%llx error=%d\n", (unsigned long long)tx->tx_xid,
+		    (unsigned long long)apnode->a_oid, error);
 	}
 	return error;
 }
@@ -5889,6 +6204,8 @@ apfs_write_file_extent(struct apfsmount *amp, oid_t ino_oid, uint64_t file_offse
 	root_tree_oid = le64toh(amp->am_sb.apfs_root_tree_oid);
 	omap_oid = le64toh(amp->am_sb.apfs_omap_oid);
 
+	memset(&ext_key, 0, sizeof(ext_key));
+	memset(&ext_val, 0, sizeof(ext_val));
 	ext_key.obj_id_and_type = htole64((ino_oid & OBJ_ID_MASK) |
 	    ((uint64_t)APFS_TYPE_EXTENT << OBJ_TYPE_SHIFT));
 	ext_key.logical_addr = htole64(file_offset);
@@ -5917,10 +6234,11 @@ static int
 apfs_collect_extents_cb(void *arg, const void *k, size_t klen, const void *v, size_t vlen)
 {
 	SLIST_HEAD(, apfs_extent_list_entry) *head = arg;
-	if (klen >= sizeof(j_extent_key_t) && vlen >= sizeof(j_phys_ext_val_t)) {
+	if (klen >= sizeof(j_extent_key_t) && vlen >= APFS_EXT_VAL_V0_SIZE) {
 		struct apfs_extent_list_entry *entry = kmem_zalloc(sizeof(*entry), KM_SLEEP);
 		memcpy(&entry->key, k, sizeof(entry->key));
-		memcpy(&entry->val, v, sizeof(entry->val));
+		/* A 16-byte record from an older driver has no crypto_id */
+		memcpy(&entry->val, v, MIN(vlen, sizeof(entry->val)));
 		SLIST_INSERT_HEAD(head, entry, link);
 	}
 	return 0;
@@ -6227,7 +6545,7 @@ apfs_create_dir(struct apfsmount *amp, oid_t parent_oid, const char *name,
 	ino_val.mod_time = htole64(now_ns);
 	ino_val.change_time = htole64(now_ns);
 	ino_val.access_time = htole64(now_ns);
-	ino_val.internal_flags = htole64(0);
+	ino_val.internal_flags = htole64(APFS_INODE_NO_RSRC_FORK);
 	ino_val.nchildren = htole32(2);
 	ino_val.bsd_flags = 0;
 	ino_val.owner = htole32(uid);
@@ -6238,9 +6556,19 @@ apfs_create_dir(struct apfsmount *amp, oid_t parent_oid, const char *name,
 	oid_t root_tree_oid = le64toh(amp->am_sb.apfs_root_tree_oid);
 	oid_t omap_oid = le64toh(amp->am_sb.apfs_omap_oid);
 
-	error = apfs_btree_insert_record(&tx, omap_oid, &root_tree_oid,
-	    &ino_key, sizeof(ino_key), &ino_val, sizeof(ino_val));
+	uint8_t *ino_rec = kmem_alloc(amp->am_block_size, KM_SLEEP);
+	size_t ino_rec_len = 0;
+
+	error = apfs_inode_build_new(amp, ino_rec, &ino_val, name, false,
+	    &ino_rec_len);
+	if (error == 0)
+		error = apfs_btree_insert_record(&tx, omap_oid, &root_tree_oid,
+		    &ino_key, sizeof(ino_key), ino_rec, ino_rec_len);
+	kmem_free(ino_rec, amp->am_block_size);
 	if (error != 0) {
+		printf("apfs: DATA NOT WRITTEN: create_dir xid=0x%llx inode "
+		    "record for '%s' failed error=%d\n",
+		    (unsigned long long)tx.tx_xid, name, error);
 		apfs_tx_abort(&tx);
 		return error;
 	}
@@ -6341,10 +6669,18 @@ apfs_unlink_entry_tx(apfs_tx_t *tx, oid_t *root_tree_oid, oid_t parent_oid,
 		memset(&start_key, 0, sizeof(start_key));
 		start_key.obj_id_and_type = htole64((target_oid & OBJ_ID_MASK) |
 		    ((uint64_t)APFS_TYPE_DIR_REC << OBJ_TYPE_SHIFT));
-		apfs_btree_iterate(amp, omap_oid, *root_tree_oid, &start_key,
-		    sizeof(start_key), apfs_empty_check_cb, &empty_ctx);
+		error = apfs_btree_iterate(amp, omap_oid, *root_tree_oid,
+		    &start_key, sizeof(start_key), apfs_empty_check_cb,
+		    &empty_ctx);
 		if (empty_ctx.has_entries)
 			return ENOTEMPTY;
+		/* EEXIST only reports that the callback stopped the walk */
+		if (error != 0 && error != EEXIST) {
+			printf("apfs: DATA NOT WRITTEN: unlink of '%s' cannot "
+			    "check that directory 0x%llx is empty error=%d\n",
+			    name, (unsigned long long)target_oid, error);
+			return error;
+		}
 	}
 
 	/* 1. Remove parent directory entry */
@@ -6392,6 +6728,17 @@ apfs_unlink_entry_tx(apfs_tx_t *tx, oid_t *root_tree_oid, oid_t parent_oid,
 			    &ino_key, sizeof(ino_key));
 			if (error == 0)
 				error = apfs_remove_file_extents(tx, target_oid, root_tree_oid);
+			if (error == 0) {
+				/* Files from older drivers have no such record */
+				j_key_t ds_key;
+
+				ds_key.obj_id_and_type = htole64(APFS_KEY(
+				    target_oid, APFS_TYPE_DSTREAM_ID));
+				error = apfs_btree_remove_record(tx, omap_oid,
+				    root_tree_oid, &ds_key, sizeof(ds_key));
+				if (error == ENOENT)
+					error = 0;
+			}
 			if (error == 0) {
 				uint64_t num_files = le64toh(amp->am_sb.apfs_num_files);
 				if (num_files > 0)
@@ -6570,6 +6917,7 @@ apfs_create_symlink(struct apfsmount *amp, oid_t parent_oid, const char *name,
 	ino_val.mod_time = htole64(now_ns);
 	ino_val.change_time = htole64(now_ns);
 	ino_val.access_time = htole64(now_ns);
+	ino_val.internal_flags = htole64(APFS_INODE_NO_RSRC_FORK);
 	ino_val.nlink = htole32(1);
 	ino_val.owner = htole32(uid);
 	ino_val.group = htole32(gid);
@@ -6579,20 +6927,32 @@ apfs_create_symlink(struct apfsmount *amp, oid_t parent_oid, const char *name,
 	oid_t root_tree_oid = le64toh(amp->am_sb.apfs_root_tree_oid);
 	oid_t omap_oid = le64toh(amp->am_sb.apfs_omap_oid);
 
-	error = apfs_btree_insert_record(&tx, omap_oid, &root_tree_oid,
-	    &ino_key, sizeof(ino_key), &ino_val, sizeof(ino_val));
+	uint8_t *ino_rec = kmem_alloc(amp->am_block_size, KM_SLEEP);
+	size_t ino_rec_len = 0;
+
+	error = apfs_inode_build_new(amp, ino_rec, &ino_val, name, false,
+	    &ino_rec_len);
+	if (error == 0)
+		error = apfs_btree_insert_record(&tx, omap_oid, &root_tree_oid,
+		    &ino_key, sizeof(ino_key), ino_rec, ino_rec_len);
+	kmem_free(ino_rec, amp->am_block_size);
 	if (error != 0) {
+		printf("apfs: DATA NOT WRITTEN: create_symlink xid=0x%llx "
+		    "inode record for '%s' failed error=%d\n",
+		    (unsigned long long)tx.tx_xid, name, error);
 		apfs_tx_abort(&tx);
 		return error;
 	}
 
 	/* 3. Extent Record for Target Data */
 	j_extent_key_t ext_key;
+	memset(&ext_key, 0, sizeof(ext_key));
 	ext_key.obj_id_and_type = htole64((new_ino_oid & OBJ_ID_MASK) |
 	    ((uint64_t)APFS_TYPE_EXTENT << OBJ_TYPE_SHIFT));
 	ext_key.logical_addr = htole64(0);
 
 	j_phys_ext_val_t ext_val;
+	memset(&ext_val, 0, sizeof(ext_val));
 	ext_val.len_and_flags = htole64(amp->am_block_size & EXTENT_LEN_MASK);
 	ext_val.phys_addr = htole64((uint64_t)target_paddr);
 
