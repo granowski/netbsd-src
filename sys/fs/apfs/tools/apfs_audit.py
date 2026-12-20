@@ -411,6 +411,8 @@ class Audit:
         ip_base = u64(b, 176)
         self.mark(ip_base, ip_count, F_RESV | F_REACH)
         self.mark(ip_bm_base, ip_bm_blocks, F_RESV | F_REACH)
+        self.ip_base = ip_base
+        self.ip_count = ip_count
 
         addrs = struct.unpack_from("<%dQ" % (cabs or cibs), b, addr_off)
         cib_list = []
@@ -464,6 +466,15 @@ class Audit:
         if total_free != free:
             self.problem("space manager free count %d, bitmaps add up to %d" %
                          (free, total_free))
+        # The internal pool is carved out of the main area: the chunk bitmaps
+        # keep every pool block allocated, and the pool bitmap tracks reuse.
+        pool_free = [p for p in range(ip_base, min(ip_base + ip_count,
+                                                   self.nblocks))
+                     if not self.fl[p] & F_ALLOC]
+        if pool_free:
+            self.problem("POOL-FREE %d internal pool block(s) are free in the "
+                         "chunk bitmaps (first %d, last %d)" %
+                         (len(pool_free), pool_free[0], pool_free[-1]))
 
     def load_free_queues(self):
         queued = 0
@@ -482,13 +493,25 @@ class Audit:
                 continue
             got = [0]
 
-            def leaf(key, val, got=got):
+            wrong = [0]
+
+            def leaf(key, val, got=got, wrong=wrong, k=k):
                 paddr = u64(key, 8)
                 n = u64(val, 0) if len(val) >= 8 else 1
                 got[0] += n
                 self.mark(paddr, n, F_QUEUE)
+                inside = (self.ip_base <= paddr and
+                          paddr + n <= self.ip_base + self.ip_count)
+                # Slot 0 is the internal-pool queue, slot 1 the main queue.
+                if (k == 0 and not inside) or (k == 1 and inside):
+                    wrong[0] += n
 
             self.walk(root, self.eph, "free queue %d" % k, leaf)
+            if wrong[0]:
+                self.problem("WRONG-QUEUE free queue %d holds %d block(s) of "
+                             "the wrong kind (slot 0 is for internal pool "
+                             "blocks, slot 1 for all others)" %
+                             (k, wrong[0]))
             if got[0] != count:
                 self.problem("free queue %d: space manager says %d block(s), "
                              "the tree holds %d" % (k, count, got[0]))
