@@ -8,7 +8,7 @@ Open `index.html` first. Each page lists the functions it covers, the on-disk st
 
 - `index.html`: entry point and reading order.
 - `style.css`: shared stylesheet (light-blue blueberry theme, same as `../style.css`).
-- `pages/*.html`: one page per concept (24 pages).
+- `pages/*.html`: one page per concept (26 pages).
 - `images/*.svg`: diagram sources.
 - `images/*.png`: rendered diagrams used by the pages.
 
@@ -18,7 +18,7 @@ Open `index.html` first. Each page lists the functions it covers, the on-disk st
 - Mount, checkpoints and container: `container-superblock.html`, `checkpoints.html`, `mount-and-unmount.html`, `volume-superblock.html`
 - Trees: `btrees.html`, `btree-nodes.html`, `filesystem-tree.html`
 - Files and directories: `inodes-and-directories.html`, `file-extents-and-data.html`, `name-hashing-and-unicode.html`, `ownership-and-permissions.html`
-- Space and transactions: `space-manager.html`, `free-queue-and-reaper.html`, `transactions-and-reservations.html`, `commit-path.html`
+- Space and transactions: `space-manager.html`, `free-queue-and-reaper.html`, `space-accounting.html` (how transactions, queues, the main area and the internal pool fit together, with the algorithms), `transactions-and-reservations.html`, `commit-path.html`, `checkpoint-file-tree.html`
 - Modes and features: `read-only-vs-read-write.html`, `snapshots-clones-encryption-status.html`, `sealed-volumes-and-integrity.html`
 - VFS and testing: `vfs-vnode-ops.html`, `testing.html`, `glossary.html`
 

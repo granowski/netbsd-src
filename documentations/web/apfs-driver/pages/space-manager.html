@@ -78,8 +78,8 @@
   <p>
     The declaration also has <code>sm_cibs_per_cab</code>, <code>sm_fs_reserve_block_count</code>, <code>sm_fs_reserve_alloc_count</code>,
     <code>sm_fq[3]</code> (the three free queues, each <code>spaceman_free_queue_t</code>), and the internal-pool bitmap fields.
-    The validator does not read the free queue fields by name. Its only use of free-queue state is the count printed at
-    <code>apfs_subr.c</code> line 1583 (see the free queue page).
+    The validator reads all three <code>sm_fq</code> slots (<code>apfs_subr.c</code> lines 1338 to 1362). It sums the counts, lowers <code>am_fq_oldest_xid</code>
+    to the smallest oldest XID, and rejects a slot whose tree OID or oldest XID is inconsistent (see the free queue page).
   </p>
 
   <h3><code>chunk_info_phys_t</code> (32 bytes) and <code>chunk_info_block_phys_t</code></h3>
@@ -144,8 +144,8 @@
 
   <h3>Callers</h3>
   <ul>
-    <li><code>apfs_alloc_block</code> (<code>apfs_subr.c</code> lines 3774 to 3786) no longer calls <code>apfs_resv_alloc</code>. It sets <code>*paddrp</code> to 0 and returns <code>EINVAL</code>, so it does not reserve blocks.</li>
-    <li>The transaction allocation path at <code>apfs_subr.c</code> line 3872 calls <code>apfs_resv_alloc(tx->tx_amp, &tx->tx_resv, count, paddrp)</code>.</li>
+    <li><code>apfs_alloc_block</code> (<code>apfs_subr.c</code> lines 4056 to 4062) no longer calls <code>apfs_resv_alloc</code>. It sets <code>*paddrp</code> to 0 and returns <code>EINVAL</code>, so it does not reserve blocks.</li>
+    <li>The transaction allocation path, <code>apfs_tx_alloc_block</code> at <code>apfs_subr.c</code> line 4278, calls <code>apfs_resv_alloc(tx->tx_amp, &tx->tx_resv, count, paddrp)</code>. <code>apfs_sm_stage_chunk</code> (line 4552) uses it for the replacement bitmap and chunk-info blocks, so they come from the main area.</li>
   </ul>
 
   <h3>Mount call site (<code>sys/fs/apfs/apfs_vfsops.c</code>)</h3>
@@ -173,6 +173,21 @@
   </p>
 </section>
 
+<section id="areas">
+  <h2>Main area and internal pool</h2>
+  <p>
+    The Space Manager describes two kinds of space: the <em>main area</em>, which the chunk bitmaps cover, and the <em>internal pool</em>
+    (<code>sm_ip_base</code>, <code>sm_ip_block_count</code>, with its own bitmap at <code>sm_ip_bm_base</code>). The reference lists the pool's fields and does not say how it is used.
+    From macOS disk dumps (not from the spec), macOS keeps chunk-info blocks, chunk bitmaps, and free-queue nodes in the pool and advances the pool bitmap on every commit.
+  </p>
+  <ul>
+    <li><strong>What this driver does.</strong> It allocates every block, including the replacement chunk-info blocks and bitmaps, from the main area. It excludes the pool's data range and bitmap range from allocation (<code>apfs_subr.c</code> lines 889 to 902) and copies all <code>sm_ip_*</code> fields forward unchanged in each new Space Manager block (lines 5037 to 5071).</li>
+    <li><strong>What it does not do.</strong> It never reads or writes the pool bitmap or the pool's free head and tail, and it does not place its own metadata in the pool. Whether macOS needs that is not known, and it is recorded as an open item in <code>TODO.md</code>.</li>
+    <li><strong>Where frees are queued.</strong> The driver writes <code>sm_fq[0]</code>. The reference's <code>sfq</code> enum names slot 0 for the internal pool and slot 1 for the main area, and macOS queued main-area frees in slot 1. The driver reaps slots 1 and 2 when it finds them, but does not write them.</li>
+  </ul>
+  <p>The full account of how transactions, queues, and these areas interact is on the <a href="space-accounting.html">block accounting page</a>.</p>
+</section>
+
 <section id="locking-and-ordering">
   <h2>Locking and ordering</h2>
   <ul>
@@ -186,10 +201,10 @@
 <section id="limits">
   <h2>Limits and what is not implemented</h2>
   <ul>
-    <li><strong>Reservations are only in memory until commit.</strong> <code>apfs_resv_alloc</code> records the chosen blocks only in the in-memory pool. They are written to disk at commit, by <code>apfs_spaceman_tx_update</code> (<code>apfs_subr.c</code> lines 4170 to 4482), which is called from <code>apfs_tx_commit</code> at line 4568. See the commit path page.</li>
+    <li><strong>Reservations are only in memory until commit.</strong> <code>apfs_resv_alloc</code> records the chosen blocks only in the in-memory pool. They are written to disk at commit, by <code>apfs_spaceman_tx_update</code> (<code>apfs_subr.c</code> lines 4801 to 5196), which is called from <code>apfs_tx_commit</code> at line 5373. See the commit path page and the <a href="space-accounting.html">block accounting page</a>.</li>
     <li><strong>Only device 0 is supported.</strong> Any CAB, or any non-zero field in device 1, fails validation with <code>EOPNOTSUPP</code> (lines 1248 to 1257).</li>
     <li><strong>The write-safe flag does not block writes.</strong> A read-write mount continues with a warning when the flag is false (lines 344 to 347 of <code>apfs_vfsops.c</code>).</li>
-    <li><strong>Free queues are handled at commit, not at mount.</strong> The validator only prints the count of active free-queue entries (line 1583). The reaping and the writing of the new free-queue root happen in <code>apfs_spaceman_tx_update</code>. See the <a href="free-queue-and-reaper.html">free queue and reaper page</a>.</li>
+    <li><strong>Free queues are handled at commit, not at mount.</strong> The validator only reads and checks the queue slots (lines 1338 to 1362). The reaping and the writing of the new free-queue root happen in <code>apfs_spaceman_tx_update</code>. See the <a href="free-queue-and-reaper.html">free queue and reaper page</a>.</li>
     <li><strong>Freeing from the middle of a pool entry is not handled.</strong> <code>apfs_resv_free</code> (lines 1141 to 1148) only shrinks an entry when the freed range starts at the entry's first block. A range that starts later in the entry does not match any branch and is not removed from the pool.</li>
     <li><strong>Abort after a partial free does not match.</strong> <code>apfs_resv_abort</code> matches pool entries by exact start and count (lines 1099 to 1100). If <code>apfs_resv_free</code> has shrunk a pool entry (lines 1141 to 1148), the transaction's original entry matches nothing. The shrunk pool entry then stays in the pool, and the abort does not remove it.</li>
     <li><strong>Allocation polarity is fixed.</strong> <code>apfs_resv_alloc</code> treats a clear bit as free (line 983), and <code>apfs_spaceman_tx_update</code> sets bits for allocations and clears them for frees (lines 4109 to 4117). Neither reads <code>free_bit_value</code> or <code>am_spaceman_write_safe</code>. A container whose bitmaps use the opposite polarity would be allocated from and written incorrectly. The validator's result (line 1610) is not consulted at allocation or commit time.</li>
@@ -217,6 +232,7 @@
     <li><a href="checkpoints.html">Checkpoints</a></li>
     <li><a href="object-maps.html">Object maps</a></li>
     <li><a href="free-queue-and-reaper.html">Free queue and reaper</a></li>
+    <li><a href="space-accounting.html">Block accounting</a></li>
     <li><a href="commit-path.html">Commit path</a></li>
     <li><a href="read-only-vs-read-write.html">Read-only vs read-write</a></li>
     <li><a href="checksums-and-object-types.html">Checksums and object types</a></li>

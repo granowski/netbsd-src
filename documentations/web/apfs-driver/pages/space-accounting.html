@@ -1,0 +1,389 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>APFS Driver: Block Accounting, Queues, and the Main and Internal Areas</title>
+  <link rel="stylesheet" href="../../style.css">
+</head>
+<body>
+<header>
+  <h1>Block Accounting: Transactions, Queues, Main Area and Internal Pool</h1>
+  <p>NetBSD APFS driver: how one transaction allocates, replaces, queues, and reaps blocks, and where the space manager's areas fit. Every block is either free, referenced by a checkpoint, or waiting in a free queue.</p>
+  <nav>
+    <a href="../index.html">Back to APFS driver index</a>
+  </nav>
+</header>
+
+<main>
+
+<section id="summary">
+  <h2>Summary</h2>
+  <p>
+    The driver is copy-on-write. It never changes a block that the newest checkpoint can reach. A change allocates a new block,
+    writes the new content there, and makes the new block reachable from a new checkpoint. The block it replaced still belongs to
+    the older checkpoint, so it is not freed at once. It goes into a free queue, and the space manager releases it only after
+    the checkpoint that used it has been overwritten in the ring.
+  </p>
+  <p>
+    The rule from <code>AGENTS.md</code> that this page explains is: every block is free in the bitmaps, referenced by live metadata,
+    or queued in a free queue. A block in none of the three is a leak. A block that is referenced but marked free is dangling.
+    The audit tool <code>sys/fs/apfs/tools/apfs_audit.py</code> checks exactly this on a dump.
+  </p>
+  <p>
+    <strong>Status.</strong> The code described here compiles with <code>gcc -fsyntax-only -Wall</code> against stub headers. It has not been
+    built into a kernel or run against a macOS mount in the sessions that produced this page. Line numbers are from
+    <code>sys/fs/apfs/apfs_subr.c</code> (7117 lines) and <code>apfs_vfsops.c</code> as they stood when the page was written.
+  </p>
+</section>
+
+<section id="areas">
+  <h2>The areas of a container</h2>
+  <p>
+    Four kinds of region matter to the allocator. Only the first is allocated from by the driver.
+  </p>
+  <table>
+    <thead>
+      <tr><th>Area</th><th>What it holds</th><th>Who manages it</th><th>Driver behavior</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Main area</strong></td>
+        <td>Everything the bitmaps cover: file data, file-system tree nodes, volume and container object-map copies, volume superblock copies, the free-queue-independent B-trees, and (in this driver) the chunk-info blocks and chunk bitmaps themselves.</td>
+        <td>Chunk bitmaps (<code>chunk_info_t</code>, one bit per block) under chunk-info blocks, reached from <code>spaceman_phys_t</code>.</td>
+        <td><code>apfs_resv_alloc</code> picks free runs. <code>apfs_spaceman_tx_update</code> sets and clears the bits at commit.</td>
+      </tr>
+      <tr>
+        <td><strong>Checkpoint descriptor ring</strong></td>
+        <td>Checkpoint maps and container superblocks, one group per checkpoint (<code>nx_xp_desc_*</code>).</td>
+        <td>The commit code, by ring index and length.</td>
+        <td>Excluded from allocation. Written by <code>apfs_tx_commit</code>, slot after slot.</td>
+      </tr>
+      <tr>
+        <td><strong>Checkpoint data ring</strong></td>
+        <td>Ephemeral objects: the space manager, the free-queue trees, and the reaper. Each checkpoint has its own contiguous copy (<code>nx_xp_data_*</code>).</td>
+        <td>The commit code, by <code>nx_xp_data_next</code>.</td>
+        <td>Excluded from allocation. Slots come from <code>apfs_tx_alloc_ephemeral</code> and are never entered in a bitmap.</td>
+      </tr>
+      <tr>
+        <td><strong>Internal pool</strong></td>
+        <td>A reserved range (<code>sm_ip_base</code>, <code>sm_ip_block_count</code>) with its own bitmap (<code>sm_ip_bm_*</code>). The reference lists the fields and says nothing about how the pool is used.</td>
+        <td>macOS. From macOS disk dumps (not from the spec): it keeps chunk-info blocks, chunk bitmaps, and free-queue nodes there, and advances the pool bitmap on every commit.</td>
+        <td>Kept out of allocation. Never written, never read for allocation, and its fields are copied unchanged into each new space manager.</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h3>Main area versus internal pool, as this driver sees it</h3>
+  <ul>
+    <li>
+      <strong>Exclusions.</strong> <code>apfs_build_container_exclusions</code> (<code>apfs_subr.c</code> line 700) lists block 0, both rings, and the blocked-out range.
+      <code>apfs_resv_alloc</code> adds the internal-pool data range and the internal-pool bitmap range to the same table (lines 889 to 902).
+      A candidate block is used only if <code>apfs_spaceman_candidate_safe</code> (line 742) accepts it.
+    </li>
+    <li>
+      <strong>Space manager copy.</strong> <code>apfs_spaceman_tx_update</code> copies the whole space manager block, then changes only
+      <code>sm_dev[0].sm_free_count</code>, <code>sm_fq[0..2]</code>, and the chunk-info block addresses (lines 5037 to 5071). All
+      <code>sm_ip_*</code> fields are carried forward as read.
+    </li>
+    <li>
+      <strong>Where the space manager's own metadata goes.</strong> <code>apfs_sm_stage_chunk</code> (line 4552) allocates the replacement
+      chunk-info block (line 4642) and the replacement chunk bitmap (line 4649) with <code>apfs_tx_alloc_block</code>. Both come from the main area.
+      macOS, per the dumps, would place them in the internal pool. The difference is recorded in <code>TODO.md</code> as an unresolved question and is not
+      shown to be why macOS ignores NetBSD checkpoints.
+    </li>
+    <li>
+      <strong>Free queues.</strong> NetBSD writes its queue in <code>sm_fq[0]</code> (slot index 0, the slot for the internal pool in the reference's
+      <code>sfq</code> enum). macOS puts main-area frees in <code>sm_fq[1]</code>. See <a href="#queues">Free queues</a> for how the driver reaps both.
+    </li>
+  </ul>
+
+  <pre>
+  container blocks
+  +--------+-----------------+-----------------------------+------------------+-----------+
+  | blk 0  | descriptor ring | data ring (ephemeral objs)  | internal pool    | main area |
+  | nx sb  | maps + nx sb    | spaceman, free-queue trees  | (macOS metadata) | everything|
+  +--------+-----------------+-----------------------------+------------------+-----------+
+     excluded    excluded            excluded                   excluded         allocated
+                                                                                 via bitmaps
+  </pre>
+  <p>
+    The layout order above is schematic. The real base addresses come from <code>nx_xp_desc_base</code>, <code>nx_xp_data_base</code>,
+    <code>sm_ip_base</code>, and the chunk geometry, and differ per container.
+  </p>
+</section>
+
+<section id="lifecycle">
+  <h2>Life of one transaction</h2>
+  <p>
+    One transaction is one <code>apfs_tx_t</code> (<code>apfs.h</code> lines 616 to 642). Its fields hold the XID, the reservations, the staged checkpoint
+    mappings, the frees, and the sorted free list built at commit. The mount holds <code>am_lock</code> from begin to commit or abort, so there is at most one transaction.
+  </p>
+
+  <h3>1. Begin (<code>apfs_tx_begin</code>, lines 4199 to 4254)</h3>
+  <ol>
+    <li>Take <code>am_lock</code> and set the XID to <code>am_checkpoint_xid + 1</code>. Set <code>am_tx_xid</code>, so lookups by the lock holder see this transaction's own writes (see <a href="#visibility">Reading your own writes</a>).</li>
+    <li>Snapshot <code>am_sb</code>, <code>nx_next_oid</code>, <code>nx_omap_oid</code>, and the checkpoint XID, so an abort can restore them.</li>
+    <li>Copy every mapping from the previous checkpoint's checkpoint maps into <code>tx_mappings</code>. The new checkpoint lists the whole ephemeral set, not only what changed.</li>
+  </ol>
+
+  <h3>2. Allocate (<code>apfs_tx_alloc_block</code>, line 4269)</h3>
+  <p>
+    Allocation reserves blocks in memory only. It calls <code>apfs_resv_alloc</code> (line 820), which scans the chunks from a saved cursor,
+    reads each chunk-info block and bitmap, and finds a run of clear bits that is outside every exclusion range and outside the in-memory pool.
+    The chosen run is entered in the pool and in <code>tx_resv</code>. No bitmap on disk changes until commit. An aborted transaction removes its entries
+    from the pool (<code>apfs_resv_abort</code>, line 1082).
+  </p>
+
+  <h3>3. Replace and queue (<code>apfs_free_queue_add</code>, line 4257)</h3>
+  <p>
+    Every copy-on-write update that stops using a block calls <code>apfs_free_queue_add(tx, paddr, count)</code>. It appends the span to <code>tx_frees</code>
+    with <code>apfs_span_append</code> (line 4095), which doubles the array when it is full. The call fails only for a NULL transaction, a zero address, or a zero count,
+    never because a list is full. The bitmaps are not touched yet. The callers that queue blocks are listed in the table below.
+  </p>
+  <table>
+    <thead>
+      <tr><th>What is replaced</th><th>Queued by</th><th>Lines</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>A file-system or object-map tree node copied by an insert or remove</td><td><code>apfs_btree_free_old_node</code>, <code>apfs_btree_free_path_nodes</code></td><td>2628, 2644</td></tr>
+      <tr><td>A tree root copied only to change its key count</td><td><code>apfs_btree_root_adjust_key</code></td><td>2664 to 2715</td></tr>
+      <tr><td>An object-map block copied for a new mapping</td><td><code>apfs_omap_update</code> (not when reused in the same transaction)</td><td>4016 to 4025</td></tr>
+      <tr><td>The previous volume superblock copy</td><td><code>apfs_tx_stage_superblock</code></td><td>5314 to 5322</td></tr>
+      <tr><td>Replaced chunk bitmaps and chunk-info blocks</td><td><code>apfs_spaceman_tx_update</code></td><td>4934 to 4947</td></tr>
+      <tr><td>An ephemeral object left outside the data ring by an older build</td><td><code>apfs_tx_stage_ephemerals</code> (early pass)</td><td>4371 to 4386</td></tr>
+      <tr><td>File data blocks of a truncated or removed file</td><td>The extent code (<code>apfs_remove_file_extents</code>, <code>apfs_truncate_file_extents</code>, <code>apfs_extent_replace</code>)</td><td>6247, 6286, 6391</td></tr>
+    </tbody>
+  </table>
+
+  <h3>4. Abort (<code>apfs_tx_abort</code>, line 4475)</h3>
+  <p>
+    An abort returns the reservations (<code>apfs_resv_abort</code>), restores <code>am_sb</code>, <code>nx_next_oid</code>, <code>nx_omap_oid</code>, and the checkpoint XID
+    from the snapshot, drops the mappings and the frees, clears <code>am_tx_xid</code>, and releases <code>am_lock</code>. It does not touch the mount's spill list, because
+    the spill list holds frees from checkpoints that were committed.
+  </p>
+
+  <h3>5. Commit (<code>apfs_tx_commit</code>, lines 5327 to 5657)</h3>
+  <p>The commit is a fixed sequence. Nothing is committed until the last write succeeds.</p>
+  <ol>
+    <li><strong>Stage the volume superblock</strong> (line 5354). If <code>am_sb</code> changed, <code>apfs_tx_stage_superblock</code> (line 5199) writes a new copy to a new block, carries the old tail forward, records the commit in the modification history, publishes the new location through <code>apfs_omap_update</code>, and queues the old copy.</li>
+    <li><strong>Early ephemeral pass</strong> (line 5363). <code>apfs_tx_stage_ephemerals(tx, true)</code> queues out-of-ring ephemeral blocks from older builds and copies the ephemeral objects other than the space manager and free-queue trees into the data ring.</li>
+    <li><strong>Space manager update</strong> (line 5373). <code>apfs_spaceman_tx_update</code> does the accounting. Its steps are in <a href="#spaceman-update">The space manager update</a>.</li>
+    <li><strong>Late ephemeral pass</strong> (line 5382). Copies what remains, so every ephemeral object of the checkpoint sits in consecutive data-ring slots.</li>
+    <li><strong>Ring-space and reclaim checks</strong> (lines 5391 to 5434). The new checkpoint needs <code>num_map_blocks + 1</code> descriptor slots, and the old checkpoint must still fit beside it. Then the <em>reclaim gate</em> reads each slot the commit will overwrite. The gate runs only when <code>am_fq_oldest_xid</code> is non-zero, that is, when the previous commit wrote a queue tree. If any slot has an XID at or above that value, the commit fails with <code>ENOSPC</code> after an abort. The reason is that such a checkpoint may still be needed to read blocks that the live queue is about to release.</li>
+    <li><strong>Write the checkpoint maps</strong> (lines 5439 to 5480), one block per <code>capacity</code> mappings, then <strong>flush the device cache</strong> (line 5489). The superblock must not reach the disk before the objects it names.</li>
+    <li><strong>Write the container superblock</strong> (lines 5498 to 5580). It starts from a copy of the previous checkpoint's superblock block (so fields macOS keeps past the struct survive), then sets the type to ephemeral, <code>nx_next_xid</code>, the descriptor index, length, and next, and the data ring index, length, and next. It is written to the next descriptor slot. This write is the commit point.</li>
+    <li><strong>Flush again</strong> (line 5584). A failure here is reported but does not roll back, because the checkpoint is already on disk. The in-memory state then follows it (lines 5599 to 5601).</li>
+    <li><strong>Hand over the spill list</strong> (lines 5608 to 5612). The frees that did not fit in this checkpoint's queue tree replace the mount's spill list. <code>apfs_tx_release</code> frees the transaction's arrays, the reservations leave the pool, and <code>am_lock</code> is released.</li>
+  </ol>
+  <p>
+    <strong>Why this order.</strong> Before step 7, a crash leaves the previous checkpoint complete and every block it needs untouched: the new objects live in
+    blocks the previous checkpoint did not reference, and the ring slots being overwritten are not the previous checkpoint's. The reclaim gate adds a further check on those slots while a free queue is live.
+    After step 7 the new checkpoint is complete. The spill list is changed only after step 7, so a failed commit cannot lose a free and a successful commit cannot free a block twice.
+  </p>
+</section>
+
+<section id="spaceman-update">
+  <h2>The space manager update</h2>
+  <p><code>apfs_spaceman_tx_update</code> (lines 4801 to 5196) turns the transaction's allocations and frees into on-disk state. It returns at once only when the transaction has no reservations, no frees, an empty spill list, and <code>am_fq_oldest_xid</code> is 0 (lines 4824 to 4826). A commit that has nothing to account for but an old queue still runs, so that queue gets reaped.</p>
+  <ol>
+    <li>
+      <strong>Read and copy.</strong> Resolve <code>nx_spaceman_oid</code> through the checkpoint map, read the block, copy it into a private buffer, and release the buffer (lines 4831 to 4855). The release matters: allocation re-reads the same block through the buffer cache.
+    </li>
+    <li>
+      <strong>Reap the old queues</strong> (lines 4873 to 4904). This is <a href="#reaping">the reaper</a>. It clears the bits of every entry older than this XID in the staged bitmaps.
+      The queue in <code>sm_fq[0]</code> is reaped, and failure aborts the commit. The legacy queues <code>sm_fq[1]</code> and <code>sm_fq[2]</code> are first only walked. If the walk succeeds they are reaped for real. If the walk fails, the queue is kept and retried at the next commit.
+    </li>
+    <li>
+      <strong>Allocate the new space manager block</strong> from the data ring (line 4907).
+    </li>
+    <li>
+      <strong>Set the bits of every reservation</strong> (lines 4916 to 4927). Staging a chunk reads its bitmap and allocates a new bitmap block, and the first chunk in a chunk-info block also allocates a new chunk-info block. Those allocations add reservations, so the loop repeats until a pass creates no new chunk or chunk-info block. This is a fixed-point loop: it ends because the set of chunks is finite.
+    </li>
+    <li>
+      <strong>Queue the replaced bitmaps and chunk-info blocks</strong> (lines 4934 to 4947). The old copy of each rewritten bitmap and chunk-info block belongs to the previous checkpoint.
+    </li>
+    <li>
+      <strong>Build the pending list</strong> (lines 4956 to 4982). Concatenate this transaction's frees and the mount's spill list, sort by address with <code>apfs_span_sort</code> (line 4135, an in-place heapsort), and put the first <code>apfs_fq_leaf_capacity</code> (line 4789) spans in this checkpoint's queue tree. <code>tx_fq_in_tree</code> counts them. The remainder stays in <code>tx_fq_spans</code> for the spill list.
+    </li>
+    <li>
+      <strong>Write, in dependency order</strong> (lines 4994 to 5139): bitmaps, then chunk-info blocks with updated free counts, then the space manager (new free count, <code>sm_fq</code>, chunk-info addresses), then the queue tree.
+    </li>
+    <li>
+      <strong>Update the mappings</strong> (lines 5142 to 5180): add the new space manager and queue-tree mappings, remove the mapping of the old <code>sm_fq[0]</code> tree, and, when no legacy queue was kept, remove every other free-queue mapping so stale ones do not use ring slots.
+    </li>
+  </ol>
+  <p>
+    <strong>Free count.</strong> The new <code>sm_free_count</code> is the old count, plus the bits cleared, minus the blocks allocated (lines 5042 to 5050). The per-chunk counts follow the same rule in the chunk-info blocks (lines 5011 to 5024). The audit tool compares both against a recount of the bitmaps.
+  </p>
+</section>
+
+<section id="queues">
+  <h2>Free queues</h2>
+  <p>
+    A free queue is a B-tree keyed by (XID, paddr) with the block count as value (<code>spaceman_free_queue_key_t</code>). The tree written by this driver is an ephemeral
+    B-tree with one fixed-size leaf that is also the root (lines 5106 to 5132). An entry says "this extent was freed by the transaction with this XID". The XID
+    is the key because the extent may still be needed by any checkpoint older than that XID.
+  </p>
+
+  <h3>Three places a pending free can live</h3>
+  <ol>
+    <li><strong>In the transaction</strong> (<code>tx_frees</code>), until commit.</li>
+    <li><strong>In the checkpoint's queue tree</strong>, on disk, up to one leaf's capacity. It is mapped in the checkpoint map and located by <code>sm_fq[0].sfq_tree_oid</code>.</li>
+    <li><strong>In the mount's spill list</strong> (<code>am_spill</code>, <code>apfs.h</code> lines 669 to 675), in memory only. It holds frees that did not fit in the tree. The next commit merges them into its own sorted list.</li>
+  </ol>
+
+  <h3 id="spill">The spill rule</h3>
+  <p>
+    A leaf holds a fixed number of entries. Rather than cap the number of frees, the commit writes the lowest addresses and keeps the rest.
+    <code>apfs_tx_commit</code> then replaces the spill list with the remainder (lines 5608 to 5612). Frees therefore move forward one commit at a time: transaction, tree or spill list,
+    reaped, free. An abort changes nothing in the spill list.
+  </p>
+  <p>
+    <code>apfs_vfsops_sync</code> (<code>apfs_vfsops.c</code> lines 706 to 767) drains the spill list. It begins a transaction, commits, and repeats until <code>apfs_free_pending</code> (line 4175) is zero.
+    If a round does not reduce the count, it logs <code>DATA NOT WRITTEN</code> and returns <code>ENOSPC</code>, so a stuck list is an error, not a silent leak.
+    <code>apfs_unmount</code> runs this sync, and <code>apfs_free_spill_destroy</code> (line 4186) prints a warning if anything is still queued when the mount is torn down.
+  </p>
+  <p>
+    <strong>Known gap.</strong> The spill list lives only in memory. A crash after a commit that left a spill leaks those blocks on disk until a future repair. Making it durable needs a free-queue tree with more than one node. It is listed in <code>TODO.md</code>.
+  </p>
+
+  <h3 id="reaping">The reaper</h3>
+  <p>
+    The reaper turns an old queue back into free bits. <code>apfs_fq_reap_tree</code> (line 4746) works like this:
+  </p>
+  <ol>
+    <li>Resolve the queue tree's oid through the checkpoint map to its block.</li>
+    <li>Walk the tree with <code>apfs_btree_iterate</code> and <code>apfs_fq_reap_cb</code> (line 4709). The callback accepts a 16-byte key and an 8-byte value, or no value. A value-less (ghost) entry is one block.
+        It skips any key whose XID is at or above the committing XID, so a free made in this very transaction is not reaped by it.</li>
+    <li>The callback fills a batch of up to <code>APFS_FQ_REAP_BATCH</code> (64) spans. When the batch is full it stores the key it could not take in <code>resume_key</code> and returns the batch-full marker.</li>
+    <li>For each span in the batch, <code>apfs_sm_stage_blocks(..., false)</code> clears the bits in the staged bitmaps.</li>
+    <li>If the batch was full, repeat from <code>resume_key</code>. There is no total limit.</li>
+    <li>Finally clear the tree's own root block, unless it lies in the data ring, which is not bitmap space (line 4782).</li>
+  </ol>
+  <p>
+    With <code>stage</code> false the same walk runs without clearing anything. The driver uses that for queues written by another implementation: a tree that cannot be fully read must not have part of its entries freed, because the tree would be kept and its entries would be freed again at the next commit.
+  </p>
+
+  <h3>The reclaim gate and when a queued block becomes free</h3>
+  <p>
+    A block queued at XID <em>N</em> is freed by the first commit that reaps the queue holding it, which is the commit after <em>N</em>. That is safe only if no live checkpoint can still reach the block.
+    The reachable checkpoints are the ones still in the descriptor ring. So the commit refuses to overwrite a ring slot whose checkpoint XID is at or above <code>am_fq_oldest_xid</code> (lines 5411 to 5434), and <code>am_fq_oldest_xid</code> is set to the commit XID whenever the commit wrote a queue tree (line 5601).
+    The value is deliberately coarse: it is the XID of the latest queue, not the oldest entry in it.
+  </p>
+</section>
+
+<section id="btree-cow">
+  <h2>Copy-on-write tree updates</h2>
+  <p>
+    An insert or remove in a file-system tree or an object-map tree replaces blocks along one path. <code>apfs_btree_insert_record</code> (line 2719) works as follows:
+  </p>
+  <ol>
+    <li><strong>Find the root.</strong> For a tree that is mapped through an object map, resolve its oid at the transaction XID (reading its own writes, see below). For a physical tree (the object-map tree itself), the oid is the block address.</li>
+    <li><strong>Descend</strong> from the root, at each interior node picking the last child whose key is not greater than the search key. Record the block, oid, index, and flags of each node in an <code>apfs_btree_path_t</code>.</li>
+    <li><strong>At the leaf</strong>, find the insertion index, or the existing record to replace.</li>
+    <li><strong>Rebuild the leaf in a new block</strong> with <code>apfs_btree_write_node_entries</code>, which also writes the free-space fields (offset and length) and marks both free lists empty with <code>BTOFF_INVALID</code>.</li>
+    <li><strong>Publish the new leaf.</strong>
+      <ul>
+        <li>In an object-map-mapped tree, the new block is published by adding an object-map record for (oid, this XID) through <code>apfs_omap_update</code>. Parents hold oids, not block addresses, so they do not change. If the leaf is below the root and the record is a new key, the root is copied once with its key count raised (<code>apfs_btree_root_adjust_key</code>, line 2664).</li>
+        <li>In a physical tree, every parent holds block addresses, so each parent on the path is copied in turn with its child pointer updated, up to the root.</li>
+      </ul>
+    </li>
+    <li><strong>Account for the old blocks.</strong> Every block that the path replaced is queued with <code>apfs_btree_free_old_node</code> or <code>apfs_btree_free_path_nodes</code> (lines 2628 and 2644) on every success exit. A split also queues the block that was allocated for the unsplit copy and never written. A non-root parent that would overflow is not yet split: the function logs and returns <code>ENOSPC</code> before anything is freed, so a half-done tree is never published.</li>
+  </ol>
+  <p>
+    <code>apfs_btree_remove_record</code> (line 3499) follows the same pattern for removal, queues the replaced leaf or path, and keeps the root key count as a 64-bit value.
+  </p>
+
+  <h3 id="omap-update">Publishing through the object map</h3>
+  <p><code>apfs_omap_update</code> (line 3879) does the following:</p>
+  <ol>
+    <li>Resolve the object-map block of the tree and decide whether it is the container's map (the one <code>nx_omap_oid</code> names) or a volume's.</li>
+    <li>Read it and check the checksum, type, and XID, then copy it.</li>
+    <li>Remove a record for the same (oid, XID) if this transaction already made one, then insert the new (oid, XID) &rarr; (paddr, size) record into the object-map tree. That insert is itself a copy-on-write tree update.</li>
+    <li>Write the object-map block to a new block with its own address as oid (an object-map object is physical). If a copy was already made in this transaction, rewrite that copy in place and do not queue it.</li>
+    <li>Repoint <code>nx_omap_oid</code> (container) or <code>apfs_omap_oid</code> (volume) at the new block, so a reader that follows the superblock reaches the newest mappings.</li>
+    <li>Queue the previous object-map block, unless it was this transaction's own copy.</li>
+  </ol>
+
+  <h3 id="visibility">Reading your own writes</h3>
+  <p>
+    While a transaction runs, the committed XID is still the previous one. A tree walk that looked up a node at the committed XID would reject the object-map copy that the transaction had just written
+    for its own XID. <code>apfs_omap_lookup_internal</code> therefore uses <code>am_tx_xid</code> when the calling thread holds <code>am_lock</code>. <code>apfs_tx_begin</code> sets the field and
+    <code>apfs_tx_commit</code> and <code>apfs_tx_abort</code> clear it before releasing the lock. A delete that failed with <code>EINVAL</code> after a create in the same session was caused by this lookup.
+  </p>
+</section>
+
+<section id="ephemerals">
+  <h2>Ephemeral objects and the data ring</h2>
+  <p>
+    The space manager, the free-queue trees, and the reaper are ephemeral objects. They live in the checkpoint data ring, are named by the checkpoint map, and are copied for every checkpoint.
+    The algorithm in <code>apfs_tx_alloc_ephemeral</code> (line 4301) is a ring allocator: slot = <code>(nx_xp_data_next + tx_eph_count) mod data_blocks</code>. It fails with <code>ENOSPC</code> if the previous checkpoint's objects plus the new ones would not fit, because the previous checkpoint must stay readable until the new superblock is written.
+  </p>
+  <p>
+    <code>apfs_tx_stage_ephemerals</code> (line 4344) gives every mapped ephemeral object a slot in this checkpoint's range. It runs twice so the space manager and queue trees, which the space manager update rewrites, are not copied before they are rewritten. After the commit, <code>nx_xp_data_index</code> and
+    <code>nx_xp_data_len</code> cover exactly this checkpoint's objects, and <code>nx_xp_data_next</code> points past them.
+  </p>
+  <p>
+    Because ring slots are not bitmap space, they are never entered in a bitmap and never queued for freeing. A ring block is reused simply by being overwritten, and the reclaim gate in <code>apfs_tx_commit</code> only guards the descriptor ring.
+  </p>
+</section>
+
+<section id="invariants">
+  <h2>Invariants and how they are checked</h2>
+  <table>
+    <thead>
+      <tr><th>Invariant</th><th>Held by</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>A block the newest checkpoint reaches is marked used</td><td>Reservations set the bit at commit before the superblock write (step 4 of the space manager update, then commit step 7)</td></tr>
+      <tr><td>A block that a live checkpoint can reach is not marked free</td><td>Frees are queued, never applied directly. The reaper clears bits only for entries older than the commit, and the reclaim gate keeps the ring checkpoints that could use them</td></tr>
+      <tr><td>A block that nothing reaches is free or queued</td><td>Every replacing call queues the old block. The spill list carries what does not fit. Sync drains the list or reports an error</td></tr>
+      <tr><td>No free is lost or applied twice on failure</td><td>The spill list is replaced only after the superblock is written. An unreadable legacy queue is walked before it is freed</td></tr>
+      <tr><td>The superblock never precedes what it names</td><td>Maps and objects, then a cache flush, then the container superblock, then another flush</td></tr>
+    </tbody>
+  </table>
+  <p>
+    <code>apfs_audit.py</code> rebuilds the set of blocks reachable from a chosen checkpoint (superblocks, both object maps, space manager, chunk-info blocks and bitmaps, queue trees, ring objects, file-tree nodes, and extents) and compares it with the bitmaps and the queue.
+    It reports <strong>LEAK</strong> (used, unreferenced, not queued), <strong>DANGLING</strong> (referenced, marked free), <strong>FREED-USED</strong>, <strong>DOUBLE-FREE</strong> (free and still queued), and orphaned ephemeral objects. It does not walk the integrity or file-extent trees yet.
+    Run it after any change to allocation, freeing, trees, the space manager, or the checkpoint code.
+  </p>
+</section>
+
+<section id="limits">
+  <h2>Limits and open questions</h2>
+  <ul>
+    <li><strong>The spill list is not durable.</strong> See <a href="#spill">the spill rule</a>.</li>
+    <li><strong>Non-root interior splits are not implemented.</strong> They fail with <code>ENOSPC</code> instead of corrupting the tree.</li>
+    <li><strong>The object-map alias table holds <code>APFS_TX_MAX_OMAPS</code> (8) entries per transaction</strong> (<code>apfs.h</code> line 602). A transaction that copies more object maps than that gets <code>ENOSPC</code> from <code>apfs_tx_stage_omap</code> (line 3870).</li>
+    <li><strong>Chunk-info blocks and bitmaps come from the main area</strong> and not from the internal pool. Whether macOS requires the pool placement is not known. It has not been shown to be the reason macOS ignores NetBSD's files.</li>
+    <li><strong>The internal pool bitmap and free list are never maintained.</strong> The driver copies the fields forward. A pool whose bitmap macOS advanced each commit therefore stops advancing after a NetBSD commit.</li>
+    <li><strong>NetBSD queues frees in <code>sm_fq[0]</code></strong> and leaves <code>sm_fq[1]</code> empty after reaping. macOS used <code>sm_fq[1]</code> for the main area.</li>
+    <li><strong>Volume allocation counters</strong> in the volume superblock are not kept up to date.</li>
+    <li><strong>Unaudited paths.</strong> <code>apfs_unlink_entry_tx</code>, <code>apfs_rename_file</code>, <code>apfs_create_symlink</code>, and the free in <code>apfs_extent_replace</code> have not been checked for block accounting.</li>
+    <li><strong>No unit tests.</strong> <code>AGENTS.md</code> requires tests for the allocate, replace, and free paths. None exist for the kernel code. The audit tool covers the on-disk result only.</li>
+    <li><strong>Not run in a kernel.</strong> The delete fix, spill list, ephemeral ring placement, and node bookkeeping were compiled with stubs and tested only by the audit tool's self-test and by decoding disks written by earlier builds.</li>
+  </ul>
+</section>
+
+<section id="related">
+  <h2>Related pages</h2>
+  <ul>
+    <li><a href="transactions-and-reservations.html">Transactions and reservations</a></li>
+    <li><a href="space-manager.html">Space manager</a></li>
+    <li><a href="free-queue-and-reaper.html">Free queue and reaper</a></li>
+    <li><a href="commit-path.html">Commit path</a></li>
+    <li><a href="checkpoints.html">Checkpoints</a></li>
+    <li><a href="object-maps.html">Object maps</a></li>
+    <li><a href="btrees.html">B-trees</a></li>
+    <li><a href="checkpoint-file-tree.html">Checkpoint file tree</a></li>
+  </ul>
+</section>
+
+</main>
+
+<footer>
+  <p><a href="../index.html">Back to APFS driver index</a></p>
+</footer>
+</body>
+</html>

@@ -20,67 +20,76 @@
 <section id="apple-reference">
   <h2>Apple reference concept</h2>
   <p>
-    A checkpoint is a container superblock in the descriptor ring together with the objects it references. The volume
-    superblock records the root of the file-system tree as an object identifier (OID), and the object map translates that
+    A checkpoint is a container superblock in the descriptor ring together with the objects it references. The container superblock names the
+    container object map (<code>nx_omap_oid</code>), which resolves the volume superblock. The volume superblock names the volume object map
+    (<code>apfs_omap_oid</code>) and records the root of the file-system tree as an object identifier (OID). The volume object map translates that
     OID to a physical address (paddr) as of a given transaction identifier (XID). Writing a new file means writing new
     file-system tree nodes at new addresses, recording those addresses in the object map under the new XID, and writing a
-    new volume superblock that points to the new root. A checkpoint is valid only when its container superblock is written.
+    new volume superblock. A checkpoint is valid only when its container superblock is written.
   </p>
   <p>
     The spec page numbers for the object map and the file-system tree were not recorded in this pass; see the open questions.
+    Object maps are physical objects, so a reader finds them through <code>nx_omap_oid</code> and <code>apfs_omap_oid</code>, not through the checkpoint map.
   </p>
 </section>
 
 <section id="on-disk-structures">
   <h2>On-disk structures used by the file-tree update</h2>
   <ul>
-    <li><code>apfs_superblock_t</code> (the volume superblock, <code>am_sb</code>). Its <code>apfs_root_tree_oid</code> field is the OID of the file-system tree root. <code>apfs_create_file</code> sets it (see below).</li>
+    <li><code>apfs_superblock_t</code> (the volume superblock, <code>am_sb</code>). Its <code>apfs_root_tree_oid</code> field is the OID of the file-system tree root, and <code>apfs_omap_oid</code> is the block address of the volume object map. <code>apfs_create_file</code> sets the first (see below), and <code>apfs_omap_update</code> sets the second.</li>
     <li><code>omap_phys_t</code> (the object map block). Its <code>omap_tree_oid</code> names the B-tree that holds the mappings. Each leaf record is keyed by <code>(ok_oid, ok_xid)</code> and holds an <code>ov_paddr</code>.</li>
-    <li><code>checkpoint_mapping_t</code> (an entry in a checkpoint map). It records <code>cpm_type</code>, <code>cpm_subtype</code>, <code>cpm_size</code>, <code>cpm_fs_oid</code>, <code>cpm_oid</code>, and <code>cpm_paddr</code>. The commit writes these entries to the ring (see the <a href="commit-path.html">commit path page</a>).</li>
-    <li><code>apfs_tx_t</code> (the transaction handle in <code>sys/fs/apfs/apfs.h</code>). The fields used here are <code>tx_xid</code>, <code>tx_mappings[]</code>, <code>tx_map_count</code>, <code>tx_omaps[]</code>, and <code>tx_omap_count</code>.</li>
+    <li><code>checkpoint_mapping_t</code> (an entry in a checkpoint map). It records ephemeral objects only: the Space Manager and the free-queue trees. Object-map blocks and file-tree nodes are not entered in it. The commit writes these entries to the ring (see the <a href="commit-path.html">commit path page</a>).</li>
+    <li><code>apfs_tx_t</code> (the transaction handle in <code>sys/fs/apfs/apfs.h</code>). The fields used here are <code>tx_xid</code>, <code>tx_omaps[]</code> and <code>tx_omap_count</code> (the alias table of object-map blocks copied in this transaction), and the free list <code>tx_frees</code>.</li>
   </ul>
 </section>
 
 <section id="netbsd-implementation">
   <h2>Implementation in NetBSD</h2>
 
-  <h3>Create (<code>apfs_create_file</code>, <code>apfs_subr.c</code> lines 4796 onward)</h3>
+  <h3>Create (<code>apfs_create_file</code>, <code>apfs_subr.c</code> lines 5926 to 6089)</h3>
+  <ol>
+    <li>Line 5952 begins the transaction with <code>apfs_tx_begin</code>.</li>
+    <li>Lines 5984 to 5994 build the new inode record (a name field and a data-stream field, see <a href="inodes-and-directories.html">inodes and directories</a>) and insert it with <code>apfs_btree_insert_record</code>, starting from the current root OID and the volume object map.</li>
+    <li>Lines 6005 to 6013 make sure the file's data-stream id record exists (<code>apfs_dstream_id_ensure</code>, line 5807).</li>
+    <li>Lines 6016 to 6037 build and insert the directory record.</li>
+    <li>Lines 6040 to 6067 read the parent directory's inode, add one to <code>nchildren</code>, set its modification and change times, and insert it back, so the parent's child count matches its records.</li>
+    <li>Lines 6070 to 6077 increment <code>apfs_num_files</code> and assign <code>am_sb.apfs_root_tree_oid</code> from the local <code>root_tree_oid</code>. The insert calls take the root OID by pointer, so a root split can change it.</li>
+    <li>Line 6079 commits. A failure in any earlier step logs <code>DATA NOT WRITTEN</code> where the code does so, and calls <code>apfs_tx_abort</code>, which restores <code>am_sb</code> from the snapshot taken in <code>apfs_tx_begin</code> (lines 4213 to 4216). A failure inside <code>apfs_tx_commit</code> aborts through the commit path (see the <a href="commit-path.html">commit path page</a>).</li>
+  </ol>
+
+  <h3>B-tree insert (<code>apfs_btree_insert_record</code>, lines 2718 onward)</h3>
   <ul>
-    <li>The function begins a transaction with <code>apfs_tx_begin</code> (around lines 4820-4824).</li>
-    <li>Lines 4888 to 4895 (after the trace-line additions) record <code>am_sb.apfs_root_tree_oid</code> before the assignment, set it to the new root tree OID, and record it again after the assignment.</li>
-    <li>The commit call is around lines 4895-4899. A failure inside <code>apfs_tx_commit</code> calls <code>apfs_tx_abort</code>, which restores <code>am_sb</code> from the snapshot taken in <code>apfs_tx_begin</code> (line 3801 onward). See the <a href="commit-path.html">commit path page</a> for the early-return cases.</li>
+    <li>Lines 2735 to 2742 resolve the tree root. If the tree is mapped through an object map, the root paddr comes from <code>apfs_omap_lookup_internal</code> at the transaction XID, which sees this transaction's own mappings. Otherwise the tree OID is used as the paddr.</li>
+    <li>Lines 2749 to 2828 walk from the root to the leaf and record the path. At an interior node the last child whose key is not greater than the search key is taken. At the leaf the insertion index, or the record to replace, is found.</li>
+    <li>The leaf is rebuilt in a new block with <code>apfs_btree_write_node_entries</code>, and published through <code>apfs_omap_update</code> for a mapped tree, or by copying every parent for a physical tree. For a new key in a leaf below the root, <code>apfs_btree_root_adjust_key</code> (line 2943) copies the root once with its key count raised. Every replaced block is queued for freeing. The step-by-step description is on the <a href="space-accounting.html#btree-cow">block accounting page</a>.</li>
+    <li>The node split code and the parent updates for splits were not read line by line in this pass. A non-root parent that would overflow returns <code>ENOSPC</code> instead of splitting.</li>
   </ul>
 
-  <h3>Staging the volume superblock (<code>apfs_tx_stage_superblock</code>, lines 4501 onward)</h3>
+  <h3>Object-map update (<code>apfs_omap_update</code>, <code>apfs_subr.c</code> lines 3878 to 4048)</h3>
+  <ul>
+    <li>Lines 3894 to 3898 reject a call with a NULL or inactive transaction, a zero OID, or a paddr outside the container, with <code>EINVAL</code>.</li>
+    <li>Lines 3900 to 3921 locate the object-map block, decide whether it is the container map (the block that <code>nx_omap_oid</code> names), and check whether this transaction already copied it.</li>
+    <li>Lines 3923 to 3945 read the block, check its checksum, OID, type, and XID, take its tree OID, and copy it.</li>
+    <li>Lines 3947 to 3969 build the key <code>(oid, tx_xid)</code> and the value <code>(ov_size = block size, ov_paddr = paddr)</code>. An existing record for the same key and XID is removed, and the new record is inserted with <code>apfs_btree_insert_record</code>.</li>
+    <li>Lines 3974 to 3993 write the object-map block to a new block (or rewrite this transaction's earlier copy in place) with its own address as its OID, a fresh checksum, and the transaction XID.</li>
+    <li>Lines 3999 to 4008 record the copy in <code>tx_omaps[]</code>, which holds at most <code>APFS_TX_MAX_OMAPS</code> (8) entries (<code>ENOSPC</code> beyond that, line 3870), so callers that still hold the old OID resolve to the new block.</li>
+    <li>Lines 4016 to 4025 queue the previous object-map block for freeing, unless it was this transaction's own copy.</li>
+    <li>Lines 4031 to 4039 point <code>nx_omap_oid</code> (container map) or <code>apfs_omap_oid</code> (volume map) at the new block, and drop any checkpoint-map entry for the container map. The superblocks that name the new block are written by <code>apfs_tx_commit</code>: the container superblock from <code>am_nx</code>, and the volume superblock by <code>apfs_tx_stage_superblock</code>.</li>
+  </ul>
+
+  <h3>Staging the volume superblock (<code>apfs_tx_stage_superblock</code>, lines 5198 to 5324)</h3>
   <ul>
     <li>Checks the filesystem OID, the omap OID, and the object type, as described on the <a href="commit-path.html">commit path page</a>.</li>
-    <li>Writes a new volume superblock copy to a newly allocated block, and updates <code>am_sb</code> to point to it.</li>
-    <li>Calls <code>apfs_omap_update</code> (line 4548) with the volume's omap OID, the filesystem OID, and the new paddr. This records the new location of the volume superblock under the transaction XID.</li>
+    <li>Writes a new volume superblock copy to a newly allocated block, starting from the previous copy so fields past the structure are carried forward, and updates <code>am_sb</code>.</li>
+    <li>Calls <code>apfs_omap_update</code> (line 5304) with the volume's omap OID, the filesystem OID, and the new paddr. This records the new location of the volume superblock under the transaction XID in the container object map, and queues the previous copy for freeing.</li>
   </ul>
 
-  <h3>Object-map update (<code>apfs_omap_update</code>, <code>apfs_subr.c</code> lines 3649 to 3775)</h3>
-  <ul>
-    <li>Lines 3664 to 3668 reject a call with a NULL transaction, an inactive transaction, a zero OID, or a paddr at or beyond the block count, and return <code>EINVAL</code>.</li>
-    <li>Lines 3670 to 3696 read the object-map block for the transaction, check its checksum, OID, type, and XID, get its tree OID, and copy the block into a temporary buffer.</li>
-    <li>Lines 3698 to 3720 build the key <code>(oid, tx_xid)</code> and the value <code>(ov_size = block size, ov_paddr = paddr)</code>. An existing record for the same key and XID is removed, and the new record is inserted with <code>apfs_btree_insert_record</code>.</li>
-    <li>Lines 3725 to 3739 allocate a new block, copy the object-map block into it, set its tree OID, initialize it with the transaction XID, set its checksum, and write it with <code>apfs_bwrite</code>. This is the copy-on-write step for the object map itself.</li>
-    <li>Lines 3741 to 3754 record the new object-map paddr in <code>tx_omaps[]</code>, which holds at most <code>APFS_TX_MAX_OMAPS</code> entries (<code>ENOSPC</code> beyond that).</li>
-    <li>Lines 3756 to 3770 decide where the new object-map paddr is recorded. For the container object map (<code>nx_omap_oid</code>), <code>apfs_tx_add_mapping</code> adds it to <code>tx_mappings</code>. For any other object map, the code updates the matching <code>tx_mappings</code> entry if one exists, and then calls <code>apfs_omap_update</code> recursively to record the new paddr in the container object map. If no matching entry exists, nothing is added to <code>tx_mappings</code> at this level; the recursive call is the only record.</li>
-  </ul>
-
-  <h3>B-tree insert (<code>apfs_btree_insert_record</code>, <code>apfs_subr.c</code> lines 2570 onward)</h3>
-  <ul>
-    <li>Lines 2587 to 2594 resolve the tree root. If the tree is not physical, the root paddr comes from <code>apfs_omap_lookup_internal</code> at the transaction XID. Otherwise the tree OID is used as the paddr.</li>
-    <li>The walk from the root to the leaf and the insertion index logic were not read line by line in this pass. <code>apfs_btree_resolve_child</code> (line 1927) is the helper for resolving child nodes, and its call site in the walk was not checked.</li>
-    <li>The copy-on-write cascade, node split, and parent-reference updates were not read in this pass. Lines 3527 to 3528 show the leaf-level COW path calling <code>apfs_omap_update</code> with the new leaf paddr when the tree is not physical and the tree OID differs from the omap OID.</li>
-  </ul>
-
-  <h3>Transaction mappings (<code>apfs_tx_add_mapping</code>, <code>apfs_subr.c</code> lines 3889 onward)</h3>
+  <h3>Transaction mappings (<code>apfs_tx_add_mapping</code>, lines 4432 to 4472)</h3>
   <ul>
     <li>Returns <code>EINVAL</code> for a NULL transaction or a transaction that is not active.</li>
-    <li>Searches <code>tx_mappings</code> for an existing entry with the same <code>fs_oid</code> and <code>oid</code>. If found, it updates the paddr in place (trace lines 3906 to 3910).</li>
-    <li>Otherwise it appends a new entry (trace lines 3923 to 3927). The capacity check and the remaining fields were not read in this pass.</li>
-    <li>The commit writes these entries into the checkpoint maps (see the <a href="commit-path.html">commit path page</a>).</li>
+    <li>Searches <code>tx_mappings</code> for an existing entry with the same <code>fs_oid</code> and <code>oid</code>. If found, it updates the entry in place.</li>
+    <li>Otherwise it grows the array if needed and appends a new entry.</li>
+    <li>The commit writes these entries into the checkpoint maps (see the <a href="commit-path.html">commit path page</a>). They name ephemeral objects only: the Space Manager (<code>apfs_spaceman_tx_update</code>, line 5142) and the free-queue tree (line 5177). A file-tree node never gets an entry here.</li>
   </ul>
 
   <figure class="diagram">
@@ -92,26 +101,29 @@
 <section id="limits">
   <h2>Limits and what is not implemented</h2>
   <ul>
-    <li><strong>The root OID is assigned before the commit.</strong> <code>apfs_create_file</code> sets <code>am_sb.apfs_root_tree_oid</code> before <code>apfs_tx_commit</code>. The restore depends on <code>apfs_tx_abort</code> running, so the early-return paths in the commit are the ones to check (see the commit path page).</li>
-    <li><strong>An object map that is not the container map relies on a recursive update.</strong> If the object map's OID is not already in <code>tx_mappings</code>, the new paddr is recorded only through the recursive call into the container map (lines 3760 to 3769).</li>
-    <li><strong>The checksum on the new object-map block is computed before the write.</strong> <code>apfs_obj_set_cksum</code> runs at line 3736, and <code>apfs_bwrite</code> at line 3737 writes that copy.</li>
+    <li><strong>The root OID is assigned before the commit.</strong> <code>apfs_create_file</code> sets <code>am_sb.apfs_root_tree_oid</code> (line 6075) before <code>apfs_tx_commit</code> (line 6079). The restore depends on <code>apfs_tx_abort</code> running, so the early-return paths in the commit are the ones to check (see the commit path page).</li>
+    <li><strong>The file-tree leaf is reachable only through the volume object map.</strong> Nothing in the checkpoint map names a file-tree node. A reader must go container superblock, then <code>nx_omap_oid</code>, then the volume superblock at its XID, then <code>apfs_omap_oid</code>, then the root and leaves at that XID. A reader that follows the checkpoint map for these objects would not find them. An earlier version of the driver recorded the container object-map block in the checkpoint map and left <code>nx_omap_oid</code> unchanged, which hid new files from macOS; that was corrected in <code>apfs_omap_update</code>.</li>
+    <li><strong>Several tree updates per create.</strong> A create makes at least four inserts (inode, data-stream id, directory record, parent inode), and each rebuilds a leaf and republishes it. The old leaf blocks are queued, not freed at once, so a create costs several blocks until the next commits reap them.</li>
+    <li><strong>The alias table has eight entries.</strong> A transaction that copies more than <code>APFS_TX_MAX_OMAPS</code> object-map blocks gets <code>ENOSPC</code>.</li>
+    <li><strong>The checksum on the new object-map block is computed before the write.</strong> <code>apfs_obj_set_cksum</code> runs at line 3990, and <code>apfs_bwrite</code> at line 3991 writes that copy.</li>
   </ul>
 </section>
 
 <section id="open-questions">
   <h2>Open questions</h2>
   <ul>
-    <li>The walk, copy-on-write cascade, and node split inside <code>apfs_btree_insert_record</code> were not read line by line. The parent-reference update when a child is copied was not checked.</li>
-    <li><code>apfs_btree_resolve_child</code> (line 1927), <code>apfs_omap_object_paddr</code> (line 1620), and <code>apfs_omap_lookup_internal</code> (line 1667) were not read in full, so the lookup at a given XID is not verified here.</li>
-    <li>The capacity check in <code>apfs_tx_add_mapping</code> and the value of <code>APFS_TX_MAX_OMAPS</code> were not read.</li>
+    <li>The node split and parent update code inside <code>apfs_btree_insert_record</code> was not read line by line.</li>
+    <li><code>apfs_btree_resolve_child</code>, <code>apfs_omap_object_paddr</code> (line 1620), and <code>apfs_omap_lookup_internal</code> (line 1667) were not read in full for this page, so the lookup at a given XID is not verified here.</li>
     <li>Whether <code>apfs_create_file</code> runs under a read-only mount was not checked.</li>
     <li>The spec page numbers for the object map and the file-system tree were not recorded in this pass.</li>
+    <li>Why macOS ignored NetBSD's files on earlier disks is not established. The object-map pointers, the ephemeral placement, the record sizes, and the superblock fields have been brought in line with what macOS writes, but a disk written by the current code and then mounted by macOS has not been checked.</li>
   </ul>
 </section>
 
 <section id="related">
   <h2>Related pages</h2>
   <ul>
+    <li><a href="space-accounting.html">Block accounting</a></li>
     <li><a href="commit-path.html">Commit path</a></li>
     <li><a href="container-superblock.html">Container superblock</a></li>
     <li><a href="checkpoints.html">Checkpoints</a></li>
