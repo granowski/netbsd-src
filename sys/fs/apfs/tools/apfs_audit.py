@@ -332,7 +332,12 @@ class Audit:
     def load_checkpoint_map(self):
         self.cpm = {}
         nmaps = 0
-        for i in range(self.desc_blocks):
+        order = []
+        # Walk the descriptor area from this checkpoint's first slot, so the
+        # entries are seen in map order.
+        first = u32(self.sb, 136) % max(self.desc_blocks, 1)
+        for n in range(self.desc_blocks):
+            i = (first + n) % self.desc_blocks
             b = self.img.read(self.desc_base + i)
             if u32(b, 24) & OBJ_TYPE_MASK != TYPE_CHECKPOINT_MAP:
                 continue
@@ -346,6 +351,8 @@ class Audit:
                 oid = u64(b, o + 24)
                 paddr = u64(b, o + 32)
                 self.cpm[oid] = (typ, sub, size, paddr)
+                order.append((oid, paddr))
+        self.check_cpm_order(order)
         if nmaps == 0:
             raise AuditError("no checkpoint map for xid %d" % self.xid)
         self.eph_used = set()
@@ -358,6 +365,20 @@ class Audit:
                              "checkpoint data area [%d, %d)" %
                              (oid, paddr, self.data_base,
                               self.data_base + self.data_blocks))
+
+    def check_cpm_order(self, order):
+        """macOS requires checkpoint map entry k to be the object stored in
+        data ring slot nx_xp_data_index + k. It discards the checkpoint with
+        "unexpected checkpoint map entry address" otherwise."""
+        idx = u32(self.sb, 144)
+        blocks = max(self.data_blocks, 1)
+        for k, (oid, paddr) in enumerate(order):
+            want = self.data_base + (idx + k) % blocks
+            if paddr != want:
+                self.problem("CPM-ORDER checkpoint map entry %d (oid %d) is "
+                             "at block %d, macOS expects block %d (data "
+                             "index %d + %d)" %
+                             (k, oid, paddr, want, idx, k))
 
     def eph(self, oid):
         self.eph_used.add(oid)
