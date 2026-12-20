@@ -20,27 +20,65 @@ blueberry_user_uid="1000"
 blueberry_user_gid="100"
 blueberry_user_entry='blueberry:$1$Pnc4kes1$ijnZpqbcT.dBzFAA6yK6k1:1000:100::0::Blueberry User:/home/blueberry:/bin/sh'
 
-blueberry_user_start()
+blueberry_user_skel="/etc/skel"
+
+# Create the home directory and fill it from /etc/skel, as useradd -m does.
+# An existing home directory is left alone, so user files are never replaced.
+blueberry_user_home_setup()
 {
-	if /usr/bin/id -u "${blueberry_user_name}" >/dev/null 2>&1; then
+	if [ -d "${blueberry_user_home}" ]; then
 		return 0
 	fi
 
-	echo "Adding ${blueberry_user_name} user on first boot."
+	echo "Creating ${blueberry_user_home} from ${blueberry_user_skel}."
 
-	if ! /usr/bin/grep -q "^${blueberry_user_name}:" /etc/master.passwd; then
-		printf '%s\n' "${blueberry_user_entry}" >> /etc/master.passwd
-	fi
-
-	if ! /usr/sbin/pwd_mkdb -p /etc/master.passwd; then
-		echo "Failed to rebuild the password database."
+	if ! /bin/mkdir -p "${blueberry_user_home}"; then
+		echo "Failed to create ${blueberry_user_home}."
 		return 1
 	fi
 
-	if [ ! -d "${blueberry_user_home}" ]; then
-		/bin/mkdir -p "${blueberry_user_home}"
-		/usr/sbin/chown "${blueberry_user_uid}:${blueberry_user_gid}" "${blueberry_user_home}"
+	if [ -d "${blueberry_user_skel}" ]; then
+		if ! (cd "${blueberry_user_skel}" && \
+		    /bin/pax -rw -pe . "${blueberry_user_home}"); then
+			echo "Failed to copy ${blueberry_user_skel} to ${blueberry_user_home}."
+			return 1
+		fi
+	else
+		echo "${blueberry_user_skel} not found; home directory left empty."
 	fi
+
+	if ! /usr/sbin/chown -R "${blueberry_user_uid}:${blueberry_user_gid}" \
+	    "${blueberry_user_home}"; then
+		echo "Failed to set the owner of ${blueberry_user_home}."
+		return 1
+	fi
+	if ! /bin/chmod -R u+w "${blueberry_user_home}"; then
+		echo "Failed to set permissions on ${blueberry_user_home}."
+		return 1
+	fi
+	if ! /bin/chmod 0755 "${blueberry_user_home}"; then
+		echo "Failed to set permissions on ${blueberry_user_home}."
+		return 1
+	fi
+	return 0
+}
+
+blueberry_user_start()
+{
+	if ! /usr/bin/id -u "${blueberry_user_name}" >/dev/null 2>&1; then
+		echo "Adding ${blueberry_user_name} user on first boot."
+
+		if ! /usr/bin/grep -q "^${blueberry_user_name}:" /etc/master.passwd; then
+			printf '%s\n' "${blueberry_user_entry}" >> /etc/master.passwd
+		fi
+
+		if ! /usr/sbin/pwd_mkdb -p /etc/master.passwd; then
+			echo "Failed to rebuild the password database."
+			return 1
+		fi
+	fi
+
+	blueberry_user_home_setup
 }
 
 load_rc_config $name
