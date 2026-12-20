@@ -204,6 +204,19 @@ those frees to bitmap/CIB accounting and updates its free-queue fields. The
 free-queue and crash-recovery behavior is still implementation work and must
 not be assumed equivalent to mature APFS behavior in all workloads.
 
+Queued frees are not applied at once. A block freed by commit `X` may still be
+read by an older checkpoint, so commit `X` records it in a free-queue tree and
+the bits are cleared by a later commit that reaps that tree. The list of frees
+grows on demand. One queue tree node holds a fixed number of entries, so frees
+that do not fit are carried over in a mount-level spill list and written by the
+next commit; `sync` and unmount keep committing until that list is empty. The
+spill list is held in memory only. Queues that another implementation wrote in
+`sm_fq[1]` and `sm_fq[2]` are walked first and reaped only if they can be read
+in full. The replaced bitmap and chunk-info blocks are queued like any other
+replaced block. See `web/apfs-driver/pages/space-accounting.html` for the
+complete account, including how the main area, the checkpoint rings, and the
+internal pool differ.
+
 ## Practical trace interpretation
 
 - `tx_begin ... acquired am_lock` means the operation entered the serialized
