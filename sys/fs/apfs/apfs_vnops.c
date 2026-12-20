@@ -525,6 +525,7 @@ apfs_vop_read(void *v)
 	struct apfsmount *amp = apnode->a_amp;
 	j_extent_key_t key, found_key;
 	j_phys_ext_val_t val;
+	size_t val_len;
 	struct buf *bp;
 	int error = 0;
 
@@ -540,7 +541,7 @@ apfs_vop_read(void *v)
 		    le64toh(amp->am_sb.apfs_omap_oid),
 		    le64toh(amp->am_sb.apfs_root_tree_oid), &key,
 		    sizeof(key), &val, sizeof(val), &found_key,
-		    sizeof(found_key), NULL);
+		    sizeof(found_key), &val_len);
 		if (error != 0 && error != ENOENT)
 			break;
 		if (error == ENOENT) {
@@ -1166,6 +1167,7 @@ apfs_vop_bmap(void *v)
 	struct apfsmount *amp = apnode->a_amp;
 	j_extent_key_t key, found_key;
 	j_phys_ext_val_t val;
+	size_t val_len;
 	int error;
 
 	if (ap->a_vpp)
@@ -1182,7 +1184,7 @@ apfs_vop_bmap(void *v)
 	error = apfs_btree_search(amp,
 	    le64toh(amp->am_sb.apfs_omap_oid),
 	    le64toh(amp->am_sb.apfs_root_tree_oid), &key, sizeof(key),
-	    &val, sizeof(val), &found_key, sizeof(found_key), NULL);
+	    &val, sizeof(val), &found_key, sizeof(found_key), &val_len);
 	if (error) {
 		*ap->a_bnp = -1; /* Hole */
 		return 0;
@@ -1257,6 +1259,7 @@ apfs_vop_readlink(void *v)
 	struct apfsmount *amp = apnode->a_amp;
 	j_extent_key_t key, found_key;
 	j_phys_ext_val_t val;
+	size_t val_len;
 	struct buf *bp;
 	int error;
 
@@ -1270,7 +1273,7 @@ apfs_vop_readlink(void *v)
 	    le64toh(amp->am_sb.apfs_omap_oid),
 	    le64toh(amp->am_sb.apfs_root_tree_oid), &key,
 	    sizeof(key), &val, sizeof(val), &found_key,
-	    sizeof(found_key), NULL);
+	    sizeof(found_key), &val_len);
 	if (error != 0)
 		return error;
 

@@ -47,6 +47,13 @@ typedef struct apfs_exclusion_table {
 #define NX_NUM_COUNTERS 32
 #define NX_EPH_INFO_COUNT 4
 #define APFS_MAX_HIST 8
+
+/*
+ * Offset of an 8-byte field after apfs_superblock_t in volume superblocks
+ * written by macOS. It holds the XID of macOS's latest commit. The reference
+ * does not describe it.
+ */
+#define APFS_VSB_LAST_XID_OFF 1056
 #define APFS_VOLNAME_LEN 256
 #define APFS_MODIFIED_NAMELEN 32
 #define BTREE_NODE_HASH_SIZE_MAX 64
@@ -375,6 +382,7 @@ typedef struct btree_node_phys {
 /* File-System Records */
 #define APFS_TYPE_ANY       0x0
 #define APFS_TYPE_INODE     0x3
+#define APFS_TYPE_DSTREAM_ID 0x6
 #define APFS_TYPE_DIR_REC   0x9
 #define APFS_TYPE_EXTENT    0x8
 #define APFS_ROOT_INO       2
@@ -418,8 +426,17 @@ typedef struct j_inode_val {
     uint8_t xfields[0];
 } __attribute__((packed)) j_inode_val_t;
 
+/* j_inode_val_t internal_flags */
+#define APFS_INODE_HAS_RSRC_FORK 0x4000ULL
+#define APFS_INODE_NO_RSRC_FORK  0x8000ULL
+
 #define APFS_XFIELD_TYPE_MASK    0x00ff
+#define APFS_XFIELD_TYPE_NAME    0x0004
 #define APFS_XFIELD_TYPE_DSTREAM 0x0008
+
+/* x_field_t flags, which macOS sets on the fields it writes */
+#define APFS_XF_DO_NOT_COPY      0x02
+#define APFS_XF_SYSTEM_FIELD     0x20
 
 typedef struct j_xfield_header {
     uint16_t num_xfields;
@@ -454,24 +471,41 @@ typedef struct j_drec_key {
 #define DREC_HASH_MASK 0xfffffc00
 #define DREC_HASH_SHIFT 10
 
+/*
+ * The value is 18 bytes. Extended fields, when present, follow the flags;
+ * a record without them ends at the flags, as macOS writes it.
+ */
 typedef struct j_drec_val {
     uint64_t file_id;
     uint64_t date_added;
     uint16_t flags;
-    uint16_t xfields_len;
+    uint8_t  xfields[0];
 } __attribute__((packed)) j_drec_val_t;
 
-#define APFS_DREC_VAL_BASE_SIZE offsetof(j_drec_val_t, xfields_len)
+#define APFS_DREC_VAL_BASE_SIZE offsetof(j_drec_val_t, xfields)
+
+/* Data-stream id record: the reference count of a data stream */
+typedef struct j_dstream_id_val {
+    uint32_t refcnt;
+} __attribute__((packed)) j_dstream_id_val_t;
 
 /* Extent Records */
 typedef struct j_phys_ext_key {
     uint64_t logical_addr;
 } j_phys_ext_key_t;
 
+/*
+ * File extent value (j_file_extent_val_t in the reference): 24 bytes.
+ * Records written by earlier versions of this driver are 16 bytes and have
+ * no crypto_id; APFS_EXT_VAL_V0_SIZE is the size readers still accept.
+ */
 typedef struct j_phys_ext_val {
     uint64_t len_and_flags;
     uint64_t phys_addr;
-} j_phys_ext_val_t;
+    uint64_t crypto_id;
+} __attribute__((packed)) j_phys_ext_val_t;
+
+#define APFS_EXT_VAL_V0_SIZE offsetof(j_phys_ext_val_t, crypto_id)
 
 #define EXTENT_LEN_MASK 0x00ffffffffffffffULL
 #define EXTENT_KIND_MASK 0xff00000000000000ULL
@@ -675,6 +709,7 @@ int apfs_getblk(struct apfsmount *, apfs_paddr_t, struct buf **);
 int apfs_bwrite(struct apfsmount *, apfs_paddr_t, struct buf *);
 int apfs_bwrite_cow(apfs_tx_t *, apfs_paddr_t, struct buf *);
 int apfs_cache_flush(struct apfsmount *);
+int apfs_flush_superblock(struct apfsmount *);
 bool apfs_checksum_valid(struct apfsmount *, const void *);
 int apfs_select_checkpoint(struct apfsmount *);
 int apfs_checkpoint_lookup(struct apfsmount *, oid_t, oid_t,
