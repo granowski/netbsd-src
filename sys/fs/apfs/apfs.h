@@ -367,6 +367,7 @@ typedef struct btree_node_phys {
 #define BTNODE_ROOT           0x0001
 #define BTNODE_LEAF           0x0002
 #define BTNODE_FIXED_KV_SIZE  0x0004
+#define BTREE_SEQUENTIAL_INSERT 0x00000002
 #define BTREE_ALLOW_GHOSTS     0x00000004
 #define BTREE_EPHEMERAL        0x00000008
 #define BTREE_PHYSICAL         0x00000010

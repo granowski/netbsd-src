@@ -89,6 +89,61 @@ def ceil_div(a, b):
     return (a + b - 1) // b
 
 
+IP_SLOT_NONE = 0xFFFF
+
+
+def pool_ring_check(slots, cur, head, tail, nxt):
+    """Check the internal-pool bitmap ring: the current copy plus the free
+    list from head to tail must cover every copy exactly once. Returns an
+    error text, or None."""
+    if slots < 3 or slots >= IP_SLOT_NONE:
+        return "%d bitmap copies" % slots
+    if cur >= slots or head >= slots or tail >= slots:
+        return "current %d, head %d or tail %d outside %d copies" % (
+            cur, head, tail, slots)
+    seen = {cur}
+    s = head
+    while True:
+        if s in seen:
+            return "copy %d is listed twice or is the current copy" % s
+        seen.add(s)
+        if s == tail:
+            break
+        s = nxt[s]
+        if s >= slots:
+            return "free list leaves the ring at copy %d" % s
+    if len(seen) != slots:
+        return "%d of %d copies are reachable" % (len(seen), slots)
+    return None
+
+
+def pool_ring_advance(slots, cur, head, tail, nxt):
+    """The ring state after one commit: the copy at the head becomes
+    current and the old current copy joins the tail of the free list. This
+    is what apfs_sm_pool_commit does and what macOS writes."""
+    nxt = list(nxt)
+    if head == tail:
+        new_head = new_tail = cur
+    else:
+        new_head = nxt[head]
+        nxt[tail] = cur
+        new_tail = cur
+    nxt[cur] = IP_SLOT_NONE
+    nxt[head] = IP_SLOT_NONE    # the new current copy is in no list
+    return head, new_head, new_tail, nxt
+
+
+def pool_account(count, used, live, queued):
+    """Compare the pool bitmap with what a checkpoint references.
+    used, live and queued are sets of pool indexes. Returns the three
+    problem sets."""
+    return {
+        "POOL-DANGLING": sorted(live - used),
+        "POOL-DOUBLE-FREE": sorted(queued - used),
+        "POOL-LEAK": sorted(used - live - queued),
+    }
+
+
 def ranges(fl, pred):
     """Coalesce the blocks of fl for which pred(flags) holds into ranges."""
     out = []
@@ -413,6 +468,8 @@ class Audit:
         self.mark(ip_bm_base, ip_bm_blocks, F_RESV | F_REACH)
         self.ip_base = ip_base
         self.ip_count = ip_count
+        self.pool_live = set()
+        self.pool_queued = set()
 
         addrs = struct.unpack_from("<%dQ" % (cabs or cibs), b, addr_off)
         cib_list = []
@@ -432,9 +489,13 @@ class Audit:
             if not checksum_ok(cb):
                 self.problem("chunk info block %d has a bad checksum" % ca)
             self.claim(ca, 1, "chunk info block")
+            if ip_base <= ca < ip_base + ip_count:
+                self.pool_live.add(ca - ip_base)
             for i in range(u32(cb, 36)):
                 o = 40 + 32 * i
                 xid, addr, nb, nfree, bm = struct.unpack_from("<QQIIQ", cb, o)
+                if ip_base <= bm < ip_base + ip_count:
+                    self.pool_live.add(bm - ip_base)
                 if bm == 0:
                     if nfree == nb:
                         total_free += nb
@@ -502,6 +563,9 @@ class Audit:
                 self.mark(paddr, n, F_QUEUE)
                 inside = (self.ip_base <= paddr and
                           paddr + n <= self.ip_base + self.ip_count)
+                for q in range(paddr, paddr + n):
+                    if self.ip_base <= q < self.ip_base + self.ip_count:
+                        self.pool_queued.add(q - self.ip_base)
                 # Slot 0 is the internal-pool queue, slot 1 the main queue.
                 if (k == 0 and not inside) or (k == 1 and inside):
                     wrong[0] += n
@@ -517,6 +581,55 @@ class Audit:
                              "the tree holds %d" % (k, count, got[0]))
             queued += got[0]
         print("free queue: %d block(s) waiting to be freed" % queued)
+
+    # ---- internal pool ----------------------------------------------
+    def audit_pool(self):
+        """The pool bitmap must mark used exactly the pool blocks this
+        checkpoint references (chunk-info blocks, chunk bitmaps) and the
+        pool blocks queued for freeing; the ring state must be sound."""
+        b = self.sm
+        if self.ip_count == 0:
+            return
+        bm_size = u32(b, 160)
+        ring_blocks = u32(b, 164)
+        bm_base = u64(b, 168)
+        head, tail = struct.unpack_from("<HH", b, 320)
+        xid_off, idx_off, next_off = struct.unpack_from("<III", b, 324)
+        if bm_size == 0 or ring_blocks % bm_size:
+            self.problem("POOL-RING bad pool bitmap geometry (%d of %d "
+                         "blocks)" % (ring_blocks, bm_size))
+            return
+        slots = ring_blocks // bm_size
+        if max(xid_off, idx_off) + 8 > self.bs or \
+                next_off + 2 * slots > self.bs:
+            self.problem("POOL-RING ring state offsets lie outside the "
+                         "space manager block")
+            return
+        cur = u64(b, idx_off)
+        nxt = list(struct.unpack_from("<%dH" % slots, b, next_off))
+        err = pool_ring_check(slots, cur, head, tail, nxt)
+        if err:
+            self.problem("POOL-RING %s" % err)
+            return
+        sm_xid = u64(b, 16)
+        if u64(b, xid_off) != sm_xid:
+            self.problem("POOL-RING the pool bitmap says xid %d, the space "
+                         "manager is xid %d" % (u64(b, xid_off), sm_xid))
+        bits = b"".join(self.img.read(bm_base + cur * bm_size + i)
+                        for i in range(bm_size))
+        used = {j for j in range(self.ip_count)
+                if bits[j >> 3] >> (j & 7) & 1}
+        res = pool_account(self.ip_count, used, self.pool_live,
+                           self.pool_queued)
+        for name, items in res.items():
+            if not items:
+                continue
+            self.problem("%s %d internal pool block(s) (first %d, last %d)"
+                         % (name, len(items), self.ip_base + items[0],
+                            self.ip_base + items[-1]))
+        print("internal pool: copy %d of %d current, %d used = %d live + "
+              "%d queued" % (cur, slots, len(used), len(self.pool_live),
+                             len(self.pool_queued)))
 
     # ---- volumes ----------------------------------------------------
     def resolver(self, storage, live):
@@ -590,6 +703,7 @@ class Audit:
         self.load_checkpoint_map()
         self.load_spaceman()
         self.load_free_queues()
+        self.audit_pool()
         for oid in (self.spaceman_oid, self.reaper_oid):
             self.eph(oid)
         rb = self.eph(self.reaper_oid)
@@ -691,6 +805,48 @@ def selftest():
     clean = bytearray([F_ALLOC | F_REACH, F_ALLOC | F_QUEUE, 0, F_RESV])
     check(all(not v for v in account(clean).values()),
           "a fully accounted array reports nothing")
+
+    # internal pool bitmap ring: macOS states decoded from a real disk
+    # (container xids 668 to 670, 16 copies).
+    nx668 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0xFFFF, 0xFFFF, 13, 14, 15, 0]
+    nx669 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0xFFFF, 0xFFFF, 14, 15, 0]
+    nx670 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0xFFFF, 0xFFFF, 15, 0]
+    check(pool_ring_check(16, 11, 12, 10, nx668) is None,
+          "pool ring: macOS xid 668 state is sound")
+    cur, head, tail, nxt = 11, 12, 10, nx668
+    cur, head, tail, nxt = pool_ring_advance(16, cur, head, tail, nxt)
+    check((cur, head, tail) == (12, 13, 11) and nxt[10:12] == [11, 0xFFFF],
+          "pool ring: one commit reproduces macOS xid 669")
+    check(pool_ring_check(16, cur, head, tail, nxt) is None,
+          "pool ring: state after one commit is sound")
+    cur, head, tail, nxt = pool_ring_advance(16, cur, head, tail, nxt)
+    check((cur, head, tail) == (13, 14, 12) and
+          nxt[11:13] == [12, 0xFFFF], "pool ring: two commits reproduce "
+          "macOS xid 670")
+    check(nxt[:15] == nx670[:15] and nxt[15] == nx670[15],
+          "pool ring: free-next array equals macOS xid 670")
+    c, h, t, n = 0, 1, 15, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+                            15, 0xFFFF]
+    for _ in range(40):
+        c, h, t, n = pool_ring_advance(16, c, h, t, n)
+        if pool_ring_check(16, c, h, t, n):
+            break
+    check(pool_ring_check(16, c, h, t, n) is None,
+          "pool ring: stays sound over 40 commits")
+    check(pool_ring_check(16, 5, 5, 4, nx668) is not None,
+          "pool ring: head equal to the current copy is rejected")
+    check(pool_ring_check(16, 11, 12, 9, nx668) is not None,
+          "pool ring: a copy missing from the list is rejected")
+    c1, h1, t1, n1 = pool_ring_advance(3, 0, 1, 1, [0xFFFF, 0xFFFF, 0xFFFF])
+    check((c1, h1, t1) == (1, 0, 0), "pool ring: a one-copy list rotates")
+    res = pool_account(8, {1, 2, 3}, {1, 2}, {3})
+    check(not any(res.values()), "pool account: live plus queued is clean")
+    res = pool_account(8, {1, 2, 3, 5}, {1, 4}, {3})
+    check(res["POOL-DANGLING"] == [4] and res["POOL-LEAK"] == [2, 5],
+          "pool account: dangling and leaked pool blocks found")
+    res = pool_account(8, {1}, {1}, {3})
+    check(res["POOL-DOUBLE-FREE"] == [3],
+          "pool account: a queued block that is already free is found")
 
     # fixed size leaf node: two 16 byte keys, 8 byte values
     bs = 4096
