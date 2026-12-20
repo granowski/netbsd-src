@@ -584,6 +584,18 @@ apfs_unmount(struct mount *mp, int mntflags)
 	if (error)
 		return error;
 
+	/*
+	 * Keep block 0 equal to the newest checkpoint, as macOS does. Not
+	 * fatal if it fails: the checkpoint ring already holds that state.
+	 */
+	if ((mp->mnt_flag & MNT_RDONLY) == 0 && sync_error == 0) {
+		error = apfs_flush_superblock(amp);
+		if (error != 0)
+			printf("apfs_unmount: block 0 not refreshed error=%d, "
+			    "the checkpoint ring holds the newest state\n",
+			    error);
+	}
+
 	vn_lock(amp->am_devvp, LK_EXCLUSIVE | LK_RETRY);
 	VOP_CLOSE(amp->am_devvp, (mp->mnt_flag & MNT_RDONLY) ? FREAD : FREAD|FWRITE, l->l_cred);
 	VOP_UNLOCK(amp->am_devvp);
