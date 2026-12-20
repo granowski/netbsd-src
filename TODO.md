@@ -136,3 +136,16 @@ Still open:
 - [ ] Disks written by the old driver (for example `sdd2` at XID 672) hold pool blocks that the old driver freed into the chunk bitmaps (9700, 9722 to 9724). The pool bitmap still marks them used, and the chunk bitmaps mark them free. The new driver does not repair either. Pool blocks that sit in a legacy `sm_fq[1]` queue are released into the pool bitmap when that queue is reaped, but blocks already reaped are leaked until the disk is reformatted. Decide whether to repair these on mount.
 - [ ] A pool allocation advances through the pool in order and macOS delays its own pool frees by about 30 checkpoints (`sm_fq[0]` holds about 95 entries). This driver frees pool blocks at once and reuses them after two checkpoints. Check on a real disk that macOS accepts a pool bitmap whose freed blocks are not in `sm_fq[0]`.
 - [ ] The pool bitmap and the chunk bitmaps cover the pool differently: the chunk bitmaps always mark the whole pool used. Add an audit check that a macOS-formatted container's chunk bitmaps mark the pool used, and keep POOL-FREE as the failure case.
+
+## macOS verdict on the NetBSD checkpoint (`sdd-master.img`, `apfs_mac_test.sh` run, 2026-12-20)
+
+macOS 12.7.6 mounted the never-mounted `sdd` image read-only and logged why it did not use NetBSD's XIDs 672 and 671: `nx_checkpoint_load_data: unexpected checkpoint map entry address: 0x1372, expected 0x1370` (and `0x136d`, expected `0x136b`). It then used XID 670 ("reloading after unclean unmount") and showed only `apple.txt`. `fsck_apfs` did not run: macOS 12's `fsck_apfs` has no `-v` option, so `apfs_mac_test.sh` needs `-n` only.
+
+Cause: macOS requires checkpoint map entry k to describe the object in data ring slot `nx_xp_data_index + k`. NetBSD wrote the entries in `tx_mappings` order (oid order), while the slots are handed out in staging order. Changed: `apfs_tx_sort_mappings` in `apfs_tx_commit` orders the mappings by ring position before the maps are written. `apfs_audit.py` has a new `CPM-ORDER` check. It fires on every entry of XIDs 671 and 672 of the image and is clean on macOS's XID 670 and on `apfs-disk.img`.
+
+- [ ] Build the kernel, write a file on a Mac-formatted disk, unmount, and mount it on the Mac with `apfs_mac_test.sh`. The log should show no `unexpected checkpoint map entry address` line and the NetBSD file should be listed. Run `apfs_audit.py` on the dump: no `CPM-ORDER`.
+- [ ] Unit test for `apfs_tx_sort_mappings` and `apfs_tx_mapping_ring_pos`: ring wrap-around, entries outside the range kept at the end, the sort stable.
+- [ ] `apfs_checkpoint_maps_valid` (mount-time check) does not enforce the slot order. Decide whether NetBSD's own mount should reject an out-of-order map like macOS does.
+- [ ] macOS maps 7 to 8 ephemeral objects per checkpoint and NetBSD 5 (oids 1029 and 1041 are gone). macOS accepted the checkpoint at XID 670 with 7. Check on the next test that it also accepts 5.
+- [ ] `apfs_mac_test.sh`: drop `-v` from the `fsck_apfs` call (macOS 12 rejects it), so the fsck verdict is collected.
+- [ ] The audit reports POOL-LEAK 4 on XID 672 of this image. It was written by the older driver, before the internal pool change.

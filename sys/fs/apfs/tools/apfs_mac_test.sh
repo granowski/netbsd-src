@@ -241,8 +241,8 @@ cmd_fsck()
 
 	[ -n "$STORE" ] || die "no APFS store known"
 	dev=/dev/r${STORE#/dev/}
-	say "fsck_apfs -n -v $dev"
-	sudo fsck_apfs -n -v "$dev" > "$RUN/fsck.txt" 2>&1
+	say "fsck_apfs -n $dev"
+	sudo fsck_apfs -n "$dev" > "$RUN/fsck.txt" 2>&1
 	rc=$?
 	say "fsck_apfs exit status: $rc (0 means clean)"
 	say "first problems reported:"

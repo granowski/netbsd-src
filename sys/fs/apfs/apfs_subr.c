@@ -4434,6 +4434,55 @@ apfs_tx_stage_ephemerals(apfs_tx_t *tx, bool early)
 	return 0;
 }
 
+/*
+ * Ring position of a mapping relative to this checkpoint's first data slot,
+ * or UINT64_MAX when the object is not in this checkpoint's range.
+ */
+static uint64_t
+apfs_tx_mapping_ring_pos(apfs_tx_t *tx, const checkpoint_mapping_t *entry)
+{
+	struct apfsmount *amp = tx->tx_amp;
+	uint64_t base = le64toh((uint64_t)amp->am_nx.nx_xp_data_base);
+	uint32_t blocks = le32toh(amp->am_nx.nx_xp_data_blocks);
+	uint32_t next = le32toh(amp->am_nx.nx_xp_data_next);
+	uint64_t paddr, pos;
+
+	if ((le32toh(entry->cpm_type) & OBJ_STORAGE_MASK) != OBJ_EPHEMERAL)
+		return UINT64_MAX;
+	paddr = le64toh((uint64_t)entry->cpm_paddr);
+	if (!apfs_paddr_in_xp_data(amp, paddr))
+		return UINT64_MAX;
+	pos = (paddr - base + blocks - next) % blocks;
+	if (pos >= tx->tx_eph_count)
+		return UINT64_MAX;
+	return pos;
+}
+
+/*
+ * macOS requires checkpoint map entry k to describe the object stored in data
+ * ring slot nx_xp_data_index + k (it reports "unexpected checkpoint map entry
+ * address" and discards the checkpoint otherwise). Objects are staged in an
+ * order that differs from the order of tx_mappings, so sort the mappings by
+ * ring position before the maps are written. The sort is stable and keeps
+ * entries outside the range at the end.
+ */
+static void
+apfs_tx_sort_mappings(apfs_tx_t *tx)
+{
+	for (uint32_t i = 1; i < tx->tx_map_count; i++) {
+		checkpoint_mapping_t cur = tx->tx_mappings[i];
+		uint64_t key = apfs_tx_mapping_ring_pos(tx, &cur);
+		uint32_t j = i;
+
+		while (j > 0 && apfs_tx_mapping_ring_pos(tx,
+		    &tx->tx_mappings[j - 1]) > key) {
+			tx->tx_mappings[j] = tx->tx_mappings[j - 1];
+			j--;
+		}
+		tx->tx_mappings[j] = cur;
+	}
+}
+
 int
 apfs_tx_add_mapping(apfs_tx_t *tx, uint32_t type, uint32_t subtype,
     uint32_t size, oid_t fs_oid, oid_t oid, apfs_paddr_t paddr)
@@ -5880,6 +5929,9 @@ apfs_tx_commit(apfs_tx_t *tx)
 		apfs_tx_abort(tx);
 		return error;
 	}
+
+	/* Entry k of the checkpoint map must be at data slot index + k */
+	apfs_tx_sort_mappings(tx);
 
 	capacity = (amp->am_block_size - sizeof(checkpoint_map_phys_t)) /
 	    sizeof(checkpoint_mapping_t);
