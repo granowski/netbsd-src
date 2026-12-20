@@ -4416,6 +4416,14 @@ apfs_tx_stage_ephemerals(apfs_tx_t *tx, bool early)
 		}
 		memcpy(new_bp->b_data, old_bp->b_data, amp->am_block_size);
 		brelse(old_bp, 0);
+		/*
+		 * macOS stamps every ephemeral object of a checkpoint, changed
+		 * or not, with the checkpoint's XID, and rejects a checkpoint
+		 * whose reaper still carries an older one ("failed to load
+		 * checkpoint data of type 0x80000011"). Restamp the copy.
+		 */
+		((obj_phys_t *)new_bp->b_data)->o_xid = htole64(tx->tx_xid);
+		apfs_obj_set_cksum(amp, new_bp->b_data);
 		error = apfs_bwrite(amp, new_paddr, new_bp);
 		if (error != 0) {
 			printf("apfs: tx_stage_ephemerals xid=0x%llx cannot write "
