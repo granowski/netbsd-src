@@ -149,3 +149,21 @@ Cause: macOS requires checkpoint map entry k to describe the object in data ring
 - [ ] macOS maps 7 to 8 ephemeral objects per checkpoint and NetBSD 5 (oids 1029 and 1041 are gone). macOS accepted the checkpoint at XID 670 with 7. Check on the next test that it also accepts 5.
 - [ ] `apfs_mac_test.sh`: drop `-v` from the `fsck_apfs` call (macOS 12 rejects it), so the fsck verdict is collected.
 - [ ] The audit reports POOL-LEAK 4 on XID 672 of this image. It was written by the older driver, before the internal pool change.
+
+## `ENOSPC` on a wrapped checkpoint ring (2 GB disk, 2026-12-20)
+
+On a 2 GB macOS-formatted disk the first NetBSD commit failed with `error=28` ("filesystem full") although the disk was nearly empty. The descriptor ring has 24 blocks, so macOS had already wrapped it (slot 2 held XID 0x1a). The mount read macOS's pending free queue with oldest XID 0x5 into `am_fq_oldest_xid`. The reclaim gate in `apfs_tx_commit` refuses to overwrite a slot whose XID is at or above that value, so slot 2 was refused. The same commit would have reaped that queue. The 16 GB disks have a 100-block ring that was never wrapped, so every slot read XID 0, below the queue's XID, and the gate passed.
+
+Changed: `apfs_spaceman_tx_update` now sets `tx->tx_fq_oldest` from the queues the new space manager keeps (slots 1 and 2). `apfs_tx_commit` uses it for the gate and for `am_fq_oldest_xid`. A gate failure now logs `apfs: DATA NOT WRITTEN`.
+
+- [ ] Build, mount the 2 GB macOS-formatted disk read-write, create and write a file. The commit must succeed and `apfs_audit.py` must stay clean.
+- [ ] Unit test for the gate: ring wrapped, mount-time queue older than every slot, first commit succeeds. Also a legacy queue that cannot be released must still block reuse of newer slots.
+- [ ] Decide the real invariant. The gate protects "checkpoints that could read blocks the queue frees", but the reaper frees entries one commit after they are queued, while older checkpoints stay in the ring. macOS delays its frees by about 30 checkpoints. Check whether a fallback to an older checkpoint can read a reused block, and fix it if so.
+- [ ] A ring of 12 checkpoints is small. Check `apfs_checkpoint_maps_valid` and the mount-time ring scan on other small containers.
+
+## sdc, `netbsd.txt` ignored by macOS (2026-12-20, kernel build #36)
+
+`/dev/sdc2`: `netbsd.txt` is in leaves 9956 to 9984 and NetBSD's volume superblocks for XIDs 712 and 713 are at blocks 9975 and 9987. Their differences from macOS's XID 711 superblock are the expected ones. macOS resumed from XID 711 and wrote its own 712 to 715 over the same ring slots, so NetBSD's container superblocks and checkpoint maps are gone. NetBSD's XID 712 checkpoint held 5 ephemeral objects (macOS's had 7: oids 1029, 1041 and 1196 were the reaped free queue). The build (16:43 EST) came after the map-ordering fix, so this was the first test of it. The disk cannot show whether macOS accepted the ordering.
+
+- [ ] On the Mac, read the apfs kernel log for the mount: `log show --last 1d --info --debug --predicate 'sender == "apfs"' | grep -i -E "checkpoint|nx_|unexpected|corrupt"`. It names the check that rejected XIDs 712 and 713.
+- [ ] Next sdc test: dump the partition after NetBSD unmounts and before the Mac mounts it, so NetBSD's container superblock and map survive. Run `apfs_audit.py` and `apfs_mac_test.sh` on the dump.

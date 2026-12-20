@@ -5583,6 +5583,20 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 		new_sm->sm_fq[1].sfq_tree_oid = htole64(fq_oid);
 		new_sm->sm_fq[1].sfq_oldest_xid = htole64(tx->tx_xid);
 	}
+	/*
+	 * Oldest XID among the queues this checkpoint keeps. Slot 0 is the
+	 * pool queue and does not hold back ring reuse (see mount).
+	 */
+	tx->tx_fq_oldest = 0;
+	for (int k = 1; k < 3; k++) {
+		xid_t q_oldest;
+
+		if (le64toh(new_sm->sm_fq[k].sfq_count) == 0)
+			continue;
+		q_oldest = le64toh(new_sm->sm_fq[k].sfq_oldest_xid);
+		if (tx->tx_fq_oldest == 0 || q_oldest < tx->tx_fq_oldest)
+			tx->tx_fq_oldest = q_oldest;
+	}
 
 	uint64_t *sm_cib_paddrs = (uint64_t *)((char *)new_sm + addr_offset);
 	for (uint32_t j = 0; j < st.st_num_cibs; j++) {
@@ -5952,8 +5966,15 @@ apfs_tx_commit(apfs_tx_t *tx)
 
 	new_desc_index = (old_desc_index + old_desc_len) % desc_blocks;
 
-	/* Reclaim gate: a ring slot is reusable only if its XID is older than every live free-queue XID */
-	if (amp->am_fq_oldest_xid != 0) {
+	/*
+	 * Reclaim gate: a ring slot is reusable only if its XID is older than
+	 * every free-queue XID that this checkpoint keeps. The queues read at
+	 * mount were reaped by the space manager update above, so the gate
+	 * must use the state of the new checkpoint (tx_fq_oldest), not
+	 * am_fq_oldest_xid. The mount-time value made the first commit after a
+	 * macOS-written queue fail with ENOSPC on a disk whose ring had wrapped.
+	 */
+	if (tx->tx_fq_oldest != 0) {
 		for (uint32_t i = 0; i < new_desc_len; i++) {
 			uint32_t slot = (new_desc_index + i) % desc_blocks;
 			struct buf *slot_bp;
@@ -5966,12 +5987,13 @@ apfs_tx_commit(apfs_tx_t *tx)
 			}
 			slot_xid = le64toh(((obj_phys_t *)slot_bp->b_data)->o_xid);
 			brelse(slot_bp, 0);
-			if (slot_xid >= amp->am_fq_oldest_xid) {
-				APFS_TRACE("tx_commit xid=0x%llx ring slot %u xid 0x%llx "
-				    "blocks reclaim (fq oldest 0x%llx)\n",
+			if (slot_xid >= tx->tx_fq_oldest) {
+				printf("apfs: DATA NOT WRITTEN: tx_commit xid=0x%llx "
+				    "ring slot %u xid 0x%llx blocks reclaim "
+				    "(fq oldest 0x%llx)\n",
 				    (unsigned long long)tx->tx_xid, slot,
 				    (unsigned long long)slot_xid,
-				    (unsigned long long)amp->am_fq_oldest_xid);
+				    (unsigned long long)tx->tx_fq_oldest);
 				apfs_tx_abort(tx);
 				return ENOSPC;
 			}
@@ -6143,7 +6165,7 @@ apfs_tx_commit(apfs_tx_t *tx)
 	/* Update in-memory mount state */
 	amp->am_checkpoint_xid = tx->tx_xid;
 	memcpy(&amp->am_nx, &committed_nx, sizeof(amp->am_nx));
-	amp->am_fq_oldest_xid = tx->tx_fq_in_tree > 0 ? tx->tx_xid : 0;
+	amp->am_fq_oldest_xid = tx->tx_fq_oldest;
 
 	/*
 	 * The frees that did not fit in this checkpoint's free-queue tree
