@@ -38,8 +38,11 @@
       <li><code>sfq_oldest_xid</code>: the oldest XID still represented in the
         queue.</li>
     </ul>
-    <p>Slot 0 is the newest queue. At each commit the slots rotate, so slot 0
-      becomes slot 1 and slot 1 becomes slot 2.</p>
+    <p>The driver writes slot 0 at each commit. It does not rotate the slots.
+      Slots 1 and 2 hold queues written by another implementation (macOS keeps
+      its pending frees in slot 1). At each commit the driver reaps all three
+      queues, and it clears slots 1 and 2 once their entries are released.
+      A queue it cannot read in full is kept for the next commit.</p>
     <h2>What failed</h2>
     <p>The commit path stored <code>tx_frees[0].fs_paddr</code> into
       <code>sfq_tree_oid</code>. That field held a physical block number where

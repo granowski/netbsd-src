@@ -33,12 +33,15 @@
   -> apfs_tx_begin          hold am_lock, reserve blocks
   -> copy-on-write updates  fs-tree, omap, file extents (new paddrs)
   -> apfs_tx_stage_superblock
-  -> apfs_spaceman_tx_update  bitmaps, CIBs, Space Manager, reaper walk
+  -> stage ephemerals       data ring, early pass
+  -> apfs_spaceman_tx_update  reap old queues, bitmaps, CIBs, Space Manager,
+                              new free-queue tree (rest goes to the spill list)
+  -> stage ephemerals       data ring, late pass
   -> checkpoint map write   descriptor ring
   -> apfs_cache_flush       DIOCCACHESYNC, before the superblock
   -> container superblock write
   -> apfs_cache_flush       DIOCCACHESYNC, failure logged and returned
-  -> am_checkpoint_xid advances</pre>
+  -> am_checkpoint_xid advances, spill list replaced</pre>
     <p>Pages are grouped below by layer. Read the container layer first, since
       the volume layer depends on its transaction and allocation rules.</p>
 
@@ -56,6 +59,10 @@
           <td>Chunks, chunk info blocks (CIBs), bitmaps, and the allocator.</td></tr>
         <tr><td><a href="pages/free-queue-and-reaper.html">Free queues and reaper</a></td>
           <td>Delayed frees, the batched reaper walk, and its resume-key design.</td></tr>
+        <tr><td><a href="pages/space-accounting.html">Block accounting</a></td>
+          <td>How transactions, free queues, the spill list, and the main area and internal pool fit together, with the allocation, copy-on-write, reaper, and commit algorithms.</td></tr>
+        <tr><td><a href="pages/checkpoint-file-tree.html">Checkpoint file tree</a></td>
+          <td>How a checkpoint's file-tree root is updated through the object map.</td></tr>
         <tr><td><a href="pages/commit-path.html">Commit path</a></td>
           <td>apfs_tx_commit step by step, copy-on-write publication, and the cache flush.</td></tr>
       </tbody>

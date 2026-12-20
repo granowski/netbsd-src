@@ -62,7 +62,7 @@
 <h2>3. What one commit does</h2>
 
 <ol>
-<li><strong>Stage frees.</strong> The write path calls <code>apfs_free_queue_add()</code> for each replaced block. The call stores the span in <code>tx->tx_frees[]</code>, which holds at most <code>APFS_TX_MAX_FREES</code> (16) spans per commit.</li>
+<li><strong>Stage frees.</strong> The write path calls <code>apfs_free_queue_add()</code> for each replaced block. The call stores the span in <code>tx->tx_frees</code>, an array that grows on demand, so a commit can record any number of frees. At commit the spans are merged with the mount's spill list and sorted by address. As many as fit in one free-queue tree node go into this checkpoint's tree. The rest are kept in the spill list and written by a later commit.</li>
 <li><strong>Reap the previous tree.</strong> <code>apfs_spaceman_tx_update()</code> looks up the previous free-queue tree through the checkpoint map and walks it in batches (section 4). Every entry with XID older than the current commit is staged for clearing.</li>
 <li><strong>Set new allocations.</strong> Blocks reserved by the transaction, including the new free-queue tree and the new Space Manager block, get their bits set.</li>
 <li><strong>Write.</strong> Only after the walk and all staging finish are the bitmap blocks, CIBs, free-queue tree, and Space Manager written to freshly allocated paddrs.</li>
@@ -72,7 +72,7 @@
 <figure>
 <svg viewBox="0 0 760 290" xmlns="http://www.w3.org/2000/svg" font-family="Helvetica, Arial, sans-serif" font-size="13">
   <rect x="10" y="10" width="740" height="36" fill="#eee" stroke="#333"/>
-  <text x="380" y="33" text-anchor="middle">Stage frees: tx_frees[], at most APFS_TX_MAX_FREES (16) per commit</text>
+  <text x="380" y="33" text-anchor="middle">Stage frees: tx_frees (grows on demand), merged with the spill list at commit</text>
   <rect x="10" y="56" width="740" height="36" fill="#fde7e7" stroke="#333"/>
   <text x="380" y="79" text-anchor="middle">Reap: walk previous tree in batches of APFS_FQ_REAP_BATCH (64), resume key between batches</text>
   <rect x="10" y="102" width="740" height="36" fill="#fde7e7" stroke="#333"/>
@@ -101,7 +101,7 @@
 <p>The batch size of 64 only bounds the memory used per pass. It does not limit how many old entries are reclaimed.</p>
 
 <div class="note">
-<strong>Remaining cap.</strong> The per-commit staging limit <code>APFS_TX_MAX_FREES</code> (16) still applies to frees made by a single commit. It is separate from the reaper, which has no limit on the entries it reclaims.
+<strong>No cap on frees.</strong> The per-commit limit of 16 frees (<code>APFS_TX_MAX_FREES</code>) has been removed. The staging array grows on demand. One free-queue tree node holds a fixed number of entries, so a commit that frees more than that writes the lowest addresses and carries the rest in the mount's spill list. <code>apfs_vfsops_sync()</code> keeps committing until the spill list is empty. The spill list is in memory only, so a crash can leak the blocks it holds. See the <a href="../apfs-driver/pages/space-accounting.html">block accounting page</a>.
 </div>
 
 <h2>5. Atomicity and abort</h2>
@@ -133,7 +133,7 @@
 </table>
 
 <div class="note">
-<strong>Open question.</strong> A single commit stages at most 16 frees, yet the previous tree held 35 entries. Either entries from more than one commit landed in one leaf, or the leaf was not written by this code. This has not been confirmed. The batched reaper does not depend on the answer, but the cause should still be checked.
+<strong>Open question.</strong> When that log was taken, a single commit staged at most 16 frees, yet the previous tree held 35 entries. Either entries from more than one commit landed in one leaf, or the leaf was not written by this code. This has not been confirmed. The batched reaper does not depend on the answer, but the cause should still be checked.
 </div>
 
 <h2>7. What is in place and what is not</h2>
@@ -144,10 +144,10 @@
 <tr><td>Previous tree read through the on-disk checkpoint map</td><td>Implemented.</td></tr>
 <tr><td>Batched reaper with resume key (batch size 64)</td><td>Implemented. No cap on reclaimed entries.</td></tr>
 <tr><td>Growable chunk and CIB staging</td><td>Implemented. <code>APFS_TX_UPDATE_MAX_CHUNKS</code> and <code>APFS_TX_UPDATE_MAX_CIBS</code> are removed.</td></tr>
-<tr><td>Per-commit frees limit (16)</td><td>Still in place. It bounds staging, not reaping.</td></tr>
+<tr><td>Per-commit frees limit (16)</td><td>Removed. The staging array grows, and frees that do not fit in one queue node go to the spill list.</td></tr>
 <tr><td>Abort releases transaction reservations</td><td>Implemented through <code>apfs_tx_abort()</code> and <code>apfs_resv_abort()</code>.</td></tr>
 <tr><td>Kernel RUMP test <code>apfs_failed_commit_releases_space</code></td><td>Added to <code>tests/fs/apfs/t_vfs_rw.c</code>. Not run. It needs a NetBSD host.</td></tr>
-<tr><td>Test with more than 64 older entries</td><td>Not added. The write path stages at most 16 frees per commit, so building that free queue needs a test hook into the tree builder.</td></tr>
+<tr><td>Test with more than 64 older entries</td><td>Not added. A queue tree node holds a fixed number of entries, so building more than 64 needs either a large leaf or a test hook into the tree builder.</td></tr>
 <tr><td>macOS <code>fsck_apfs -n</code> after a write</td><td>Not run on the write path.</td></tr>
 </table>
 
