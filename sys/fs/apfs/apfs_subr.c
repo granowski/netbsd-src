@@ -2576,6 +2576,21 @@ apfs_btree_write_node_entries(struct apfsmount *amp, void *node_buf, uint16_t fl
 		curr_key_off += entries[i].key_len;
 	}
 
+	/*
+	 * Free-space bookkeeping. The shared gap sits between the packed keys
+	 * and the lowest value; its offset counts from the start of the key
+	 * area. Both free lists are empty, which the spec writes as an
+	 * invalid offset with zero length. macOS checks that the table, keys,
+	 * free space and values add up to the node size.
+	 */
+	node->btn_free_space_off = htole16(curr_key_off);
+	node->btn_free_space_len = htole16(data_end - key_area_start -
+	    curr_key_off - curr_val_off);
+	node->btn_key_free_list_off = htole16(BTOFF_INVALID);
+	node->btn_key_free_list_len = htole16(0);
+	node->btn_val_free_list_off = htole16(BTOFF_INVALID);
+	node->btn_val_free_list_len = htole16(0);
+
 	if (flags & BTNODE_ROOT) {
 		btree_info_t *rinfo = (btree_info_t *)((char *)node + amp->am_block_size - sizeof(btree_info_t));
 		memcpy(rinfo, info, sizeof(*rinfo));
