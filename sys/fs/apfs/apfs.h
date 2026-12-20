@@ -640,6 +640,14 @@ typedef struct apfs_tx {
     apfs_free_span_t       *tx_fq_spans;
     uint32_t                tx_fq_total;
     uint32_t                tx_fq_in_tree;
+    /*
+     * Set by apfs_spaceman_tx_update: the oldest XID of the free queues
+     * that the new space manager keeps (this commit's queue and any legacy
+     * queue that could not be released), 0 when it keeps none. The queues
+     * read at mount are reaped by the same commit, so the reclaim gate and
+     * am_fq_oldest_xid use this value, not the mount-time one.
+     */
+    xid_t                   tx_fq_oldest;
 } apfs_tx_t;
 
 #ifdef _KERNEL
