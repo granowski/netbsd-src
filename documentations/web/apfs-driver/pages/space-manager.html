@@ -183,7 +183,7 @@
   <ul>
     <li><strong>What this driver does.</strong> It allocates every block, including the replacement chunk-info blocks and bitmaps, from the main area. It excludes the pool's data range and bitmap range from allocation (<code>apfs_subr.c</code> lines 889 to 902) and copies all <code>sm_ip_*</code> fields forward unchanged in each new Space Manager block (lines 5037 to 5071).</li>
     <li><strong>What it does not do.</strong> It never reads or writes the pool bitmap or the pool's free head and tail, and it does not place its own metadata in the pool. Whether macOS needs that is not known, and it is recorded as an open item in <code>TODO.md</code>.</li>
-    <li><strong>Where frees are queued.</strong> The driver writes <code>sm_fq[0]</code>. The reference's <code>sfq</code> enum names slot 0 for the internal pool and slot 1 for the main area, and macOS queued main-area frees in slot 1. The driver reaps slots 1 and 2 when it finds them, but does not write them.</li>
+    <li><strong>Where frees are queued.</strong> The reference's <code>sfq</code> enum names slot 0 for the internal pool and slot 1 for the main area, and macOS queues main-area frees in slot 1. The driver writes slot 1. It leaves slot 0 untouched when every entry lies inside the pool, because the chunk bitmaps keep the pool allocated and the pool bitmap tracks its reuse. An older build wrote slot 0 and released macOS's pool queue into the chunk bitmaps; a disk written that way shows pool blocks free in chunk 0 (<code>apfs_audit.py</code> reports POOL-FREE). Slots 1 and 2 are reaped when found.</li>
   </ul>
   <p>The full account of how transactions, queues, and these areas interact is on the <a href="space-accounting.html">block accounting page</a>.</p>
 </section>
