@@ -93,8 +93,7 @@
       shown to be why macOS ignores NetBSD checkpoints.
     </li>
     <li>
-      <strong>Free queues.</strong> NetBSD writes its queue in <code>sm_fq[0]</code> (slot index 0, the slot for the internal pool in the reference's
-      <code>sfq</code> enum). macOS puts main-area frees in <code>sm_fq[1]</code>. See <a href="#queues">Free queues</a> for how the driver reaps both.
+      <strong>Free queues.</strong> Slot 0 of <code>sm_fq</code> is the internal-pool queue and slot 1 the main-area queue (the reference's <code>sfq</code> enum). macOS fills slot 0 with pool blocks and slot 1 with all other blocks. NetBSD now writes its own frees in <code>sm_fq[1]</code> and leaves a pool-only slot 0 as it found it. The chunk bitmaps keep the whole pool allocated, so pool blocks must never be cleared there. See <a href="#queues">Free queues</a>.
     </li>
   </ul>
 
@@ -192,7 +191,7 @@
     </li>
     <li>
       <strong>Reap the old queues</strong> (lines 4873 to 4904). This is <a href="#reaping">the reaper</a>. It clears the bits of every entry older than this XID in the staged bitmaps.
-      The queue in <code>sm_fq[0]</code> is reaped, and failure aborts the commit. The legacy queues <code>sm_fq[1]</code> and <code>sm_fq[2]</code> are first only walked. If the walk succeeds they are reaped for real. If the walk fails, the queue is kept and retried at the next commit.
+      <code>sm_fq[0]</code> is first classified by walking its entries against the pool range (<code>apfs_fq_tree_pool_only</code>). A pool-only queue is kept untouched with its tree mapping. A queue with entries outside the pool, written by an older build of this driver, is reaped, and failure aborts the commit. <code>sm_fq[1]</code> and <code>sm_fq[2]</code> are first only walked. If the walk succeeds they are reaped for real. If the walk fails, the queue is kept and retried at the next commit, and the transaction's frees wait in the spill list.
     </li>
     <li>
       <strong>Allocate the new space manager block</strong> from the data ring (line 4907).
@@ -210,7 +209,7 @@
       <strong>Write, in dependency order</strong> (lines 4994 to 5139): bitmaps, then chunk-info blocks with updated free counts, then the space manager (new free count, <code>sm_fq</code>, chunk-info addresses), then the queue tree.
     </li>
     <li>
-      <strong>Update the mappings</strong> (lines 5142 to 5180): add the new space manager and queue-tree mappings, remove the mapping of the old <code>sm_fq[0]</code> tree, and, when no legacy queue was kept, remove every other free-queue mapping so stale ones do not use ring slots.
+      <strong>Update the mappings</strong>: add the new space manager and queue-tree mappings, remove the mapping of each reaped queue tree, and, when no legacy queue was kept, remove every other free-queue mapping so stale ones do not use ring slots. The mapping of a preserved pool queue is kept. If that tree has interior nodes, no free-queue mapping is removed, because the nodes are not enumerated. (Line numbers on this page predate the queue-slot change.)
     </li>
   </ol>
   <p>
@@ -229,7 +228,7 @@
   <h3>Three places a pending free can live</h3>
   <ol>
     <li><strong>In the transaction</strong> (<code>tx_frees</code>), until commit.</li>
-    <li><strong>In the checkpoint's queue tree</strong>, on disk, up to one leaf's capacity. It is mapped in the checkpoint map and located by <code>sm_fq[0].sfq_tree_oid</code>.</li>
+    <li><strong>In the checkpoint's queue tree</strong>, on disk, up to one leaf's capacity. It is mapped in the checkpoint map and located by <code>sm_fq[1].sfq_tree_oid</code>.</li>
     <li><strong>In the mount's spill list</strong> (<code>am_spill</code>, <code>apfs.h</code> lines 669 to 675), in memory only. It holds frees that did not fit in the tree. The next commit merges them into its own sorted list.</li>
   </ol>
 
@@ -358,7 +357,7 @@
     <li><strong>The object-map alias table holds <code>APFS_TX_MAX_OMAPS</code> (8) entries per transaction</strong> (<code>apfs.h</code> line 602). A transaction that copies more object maps than that gets <code>ENOSPC</code> from <code>apfs_tx_stage_omap</code> (line 3870).</li>
     <li><strong>Chunk-info blocks and bitmaps come from the main area</strong> and not from the internal pool. Whether macOS requires the pool placement is not known. It has not been shown to be the reason macOS ignores NetBSD's files.</li>
     <li><strong>The internal pool bitmap and free list are never maintained.</strong> The driver copies the fields forward. A pool whose bitmap macOS advanced each commit therefore stops advancing after a NetBSD commit.</li>
-    <li><strong>NetBSD queues frees in <code>sm_fq[0]</code></strong> and leaves <code>sm_fq[1]</code> empty after reaping. macOS used <code>sm_fq[1]</code> for the main area.</li>
+    <li><strong>Queue slots.</strong> The driver now queues its frees in <code>sm_fq[1]</code> and leaves a pool-only <code>sm_fq[0]</code> alone. The pool bitmap is still not advanced, and a preserved pool queue is never reaped by this driver, so macOS's pending pool frees stay until macOS reaps them. Not run in a kernel.</li>
     <li><strong>Volume allocation counters</strong> in the volume superblock are not kept up to date.</li>
     <li><strong>Unaudited paths.</strong> <code>apfs_unlink_entry_tx</code>, <code>apfs_rename_file</code>, <code>apfs_create_symlink</code>, and the free in <code>apfs_extent_replace</code> have not been checked for block accounting.</li>
     <li><strong>No unit tests.</strong> <code>AGENTS.md</code> requires tests for the allocate, replace, and free paths. None exist for the kernel code. The audit tool covers the on-disk result only.</li>

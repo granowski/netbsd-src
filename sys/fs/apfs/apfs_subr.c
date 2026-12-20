@@ -1342,8 +1342,13 @@ apfs_validate_spaceman(struct apfsmount *amp)
 
 		if (sfq_count > 0) {
 			active_fq_entries += sfq_count;
-			if (amp->am_fq_oldest_xid == 0 ||
-			    sfq_oldest_xid < amp->am_fq_oldest_xid)
+			/*
+			 * Slot 0 is the internal-pool queue. Its blocks are
+			 * never allocated by this driver, so it does not hold
+			 * back reuse of checkpoint ring slots.
+			 */
+			if (q != 0 && (amp->am_fq_oldest_xid == 0 ||
+			    sfq_oldest_xid < amp->am_fq_oldest_xid))
 				amp->am_fq_oldest_xid = sfq_oldest_xid;
 			if (sfq_tree_oid == 0 || sfq_oldest_xid > amp->am_checkpoint_xid) {
 				printf("apfs_spaceman: invalid active free queue %d "
@@ -4784,6 +4789,76 @@ apfs_fq_reap_tree(struct apfsmount *amp, apfs_tx_t *tx,
 	return error;
 }
 
+/*
+ * macOS keeps the frees of its internal pool in sm_fq[0] (SFQ_IP) and the
+ * frees of ordinary blocks in sm_fq[1] (SFQ_MAIN). Pool blocks are tracked
+ * by the pool bitmap, not by the chunk bitmaps, so a pool queue must not be
+ * released into the chunk bitmaps and must not receive ordinary frees.
+ */
+struct apfs_fq_pool_scan {
+	uint64_t	ps_base;
+	uint64_t	ps_count;
+	bool		ps_outside;
+};
+
+static int
+apfs_fq_pool_cb(void *arg, const void *k, size_t klen, const void *v, size_t vlen)
+{
+	struct apfs_fq_pool_scan *scan = arg;
+	const spaceman_free_queue_key_t *key = k;
+	uint64_t paddr, n;
+
+	if (klen != sizeof(*key) || (vlen != sizeof(n) && vlen != 0))
+		return EINVAL;
+	if (vlen == 0)
+		n = 1;	/* ghost entry: one block, length implied */
+	else {
+		memcpy(&n, v, sizeof(n));
+		n = le64toh(n);
+	}
+	paddr = le64toh(key->sfqk_paddr);
+	if (paddr < scan->ps_base || n > scan->ps_count ||
+	    paddr - scan->ps_base > scan->ps_count - n)
+		scan->ps_outside = true;
+	return 0;
+}
+
+/*
+ * Walk one free-queue tree and report whether every entry lies inside the
+ * internal pool, and whether the tree has more than its root node.
+ */
+static int
+apfs_fq_tree_pool_only(struct apfsmount *amp, oid_t tree_oid, uint64_t base,
+    uint64_t count, bool *pool_only, bool *multilevel)
+{
+	spaceman_free_queue_key_t start_key;
+	struct apfs_fq_pool_scan scan;
+	apfs_paddr_t paddr;
+	struct buf *bp;
+	int error;
+
+	memset(&start_key, 0, sizeof(start_key));
+	scan.ps_base = base;
+	scan.ps_count = count;
+	scan.ps_outside = false;
+
+	error = apfs_checkpoint_lookup(amp, tree_oid, 0, &paddr);
+	if (error != 0)
+		return error;
+	error = apfs_bread(amp, paddr, &bp);
+	if (error != 0)
+		return error;
+	*multilevel = le16toh(((btree_node_phys_t *)bp->b_data)->btn_level) != 0;
+	brelse(bp, 0);
+
+	error = apfs_btree_iterate(amp, 0, (oid_t)paddr, &start_key,
+	    sizeof(start_key), apfs_fq_pool_cb, &scan);
+	if (error != 0)
+		return error;
+	*pool_only = !scan.ps_outside;
+	return 0;
+}
+
 /* Number of free-queue entries that fit in one fixed-size leaf root node. */
 static uint32_t
 apfs_fq_leaf_capacity(struct apfsmount *amp)
@@ -4809,6 +4884,7 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 	struct apfs_sm_stage st;
 	struct apfs_fq_reap *reap = NULL;
 	bool legacy_kept[3] = { false, false, false };
+	bool ip_multilevel = false;
 	uint32_t blocks_per_chunk, chunks_per_cib, cib_count, addr_offset;
 	int error = 0;
 
@@ -4864,18 +4940,44 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 
 	/*
 	 * Phase 1: release the entries of the previous free-queue trees.
-	 * sm_fq[0] is the queue this driver writes. sm_fq[1] and sm_fq[2] hold
-	 * entries queued by another writer (macOS keeps its pending frees
-	 * there); dropping them would leak their blocks. A legacy queue that
-	 * cannot be read is kept and tried again at the next commit, so no
-	 * block is lost and the commit does not fail because of it.
+	 * sm_fq[1] is the queue this driver writes (SFQ_MAIN). sm_fq[0] is
+	 * the internal-pool queue: macOS fills it with pool blocks, which the
+	 * pool bitmap tracks. A pool-only queue is left untouched, with its
+	 * tree mapping, because releasing it into the chunk bitmaps would
+	 * free blocks that belong to the pool. An older build of this driver
+	 * wrote its own queue into sm_fq[0]; that one holds ordinary blocks
+	 * and is released like any other. A queue that cannot be read is kept
+	 * and tried again at the next commit, so no block is lost and the
+	 * commit does not fail because of it.
 	 */
 	reap = kmem_zalloc(sizeof(*reap), KM_SLEEP);
 	if (le64toh(sm->sm_fq[0].sfq_tree_oid) != 0) {
-		error = apfs_fq_reap_tree(amp, tx, &st, reap,
-		    le64toh(sm->sm_fq[0].sfq_tree_oid), true);
-		if (error != 0)
-			goto out;
+		uint64_t pool_base = le64toh((uint64_t)sm->sm_ip_base);
+		uint64_t pool_count = le64toh(sm->sm_ip_block_count);
+		bool pool_only = false;
+		int ip_error;
+
+		ip_error = apfs_fq_tree_pool_only(amp,
+		    le64toh(sm->sm_fq[0].sfq_tree_oid), pool_base, pool_count,
+		    &pool_only, &ip_multilevel);
+		if (ip_error != 0) {
+			printf("apfs: spaceman_update xid=0x%llx free queue 0 "
+			    "(tree %llu) cannot be classified error=%d, kept "
+			    "for the next commit\n",
+			    (unsigned long long)tx->tx_xid,
+			    (unsigned long long)le64toh(sm->sm_fq[0].sfq_tree_oid),
+			    ip_error);
+			ip_multilevel = true;
+			legacy_kept[0] = true;
+		} else if (pool_only && pool_count > 0) {
+			legacy_kept[0] = true;
+		}
+		if (!legacy_kept[0]) {
+			error = apfs_fq_reap_tree(amp, tx, &st, reap,
+			    le64toh(sm->sm_fq[0].sfq_tree_oid), true);
+			if (error != 0)
+				goto out;
+		}
 	}
 	for (int k = 1; k < 3; k++) {
 		oid_t legacy_oid = le64toh(sm->sm_fq[k].sfq_tree_oid);
@@ -4978,7 +5080,15 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 			memcpy(tx->tx_fq_spans + tx->tx_free_count, amp->am_spill,
 			    sizeof(*tx->tx_fq_spans) * amp->am_spill_count);
 		apfs_span_sort(tx->tx_fq_spans, total);
-		tx->tx_fq_in_tree = (total < fq_cap) ? total : fq_cap;
+		/*
+		 * If the old main queue could not be released it stays in
+		 * sm_fq[1], so this checkpoint has no free slot for a new
+		 * tree. Everything then waits in the spill list.
+		 */
+		if (legacy_kept[1])
+			tx->tx_fq_in_tree = 0;
+		else
+			tx->tx_fq_in_tree = (total < fq_cap) ? total : fq_cap;
 	}
 
 	if (tx->tx_fq_in_tree > 0) {
@@ -5049,8 +5159,11 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 	    (old_sm_free + total_freed - total_allocated) : 0;
 	new_sm->sm_dev[0].sm_free_count = htole64(new_sm_free_val);
 
-	/* Reaped queues are cleared; an unreadable legacy queue is kept */
-	for (int k = 1; k < 3; k++) {
+	/*
+	 * Reaped queues are cleared; a queue that could not be released, and
+	 * a pool queue left to its owner, is kept as it was.
+	 */
+	for (int k = 0; k < 3; k++) {
 		if (!legacy_kept[k])
 			memset(&new_sm->sm_fq[k], 0, sizeof(new_sm->sm_fq[k]));
 	}
@@ -5058,11 +5171,9 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 		uint64_t frees_sum = 0;
 		for (uint32_t i = 0; i < tx->tx_fq_in_tree; i++)
 			frees_sum += tx->tx_fq_spans[i].fs_count;
-		new_sm->sm_fq[0].sfq_count = htole64(frees_sum);
-		new_sm->sm_fq[0].sfq_tree_oid = htole64(fq_oid);
-		new_sm->sm_fq[0].sfq_oldest_xid = htole64(tx->tx_xid);
-	} else {
-		memset(&new_sm->sm_fq[0], 0, sizeof(new_sm->sm_fq[0]));
+		new_sm->sm_fq[1].sfq_count = htole64(frees_sum);
+		new_sm->sm_fq[1].sfq_tree_oid = htole64(fq_oid);
+		new_sm->sm_fq[1].sfq_oldest_xid = htole64(tx->tx_xid);
 	}
 
 	uint64_t *sm_cib_paddrs = (uint64_t *)((char *)new_sm + addr_offset);
@@ -5148,19 +5259,29 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 	 * The previous free-queue tree was reaped above, so its mapping would
 	 * only linger and fill the mapping table.
 	 */
-	if (le64toh(sm->sm_fq[0].sfq_tree_oid) != 0 &&
-	    le64toh(sm->sm_fq[0].sfq_tree_oid) != fq_oid)
-		apfs_tx_remove_mapping(tx, 0,
-		    le64toh(sm->sm_fq[0].sfq_tree_oid));
+	for (int k = 0; k < 2; k++) {
+		oid_t old_oid = le64toh(sm->sm_fq[k].sfq_tree_oid);
+
+		if (old_oid != 0 && old_oid != fq_oid && !legacy_kept[k])
+			apfs_tx_remove_mapping(tx, 0, old_oid);
+	}
 	/*
 	 * The nodes of a reaped legacy tree are ephemeral objects too. Once
 	 * every old queue is reaped, no mapping of a free-queue object other
 	 * than the new tree may remain, or it would use a ring slot for good.
+	 * A preserved pool queue keeps its own tree mapping. If that tree has
+	 * interior nodes, which are not enumerated here, nothing is removed.
 	 */
-	if (!legacy_kept[1] && !legacy_kept[2]) {
+	if (!legacy_kept[1] && !legacy_kept[2] &&
+	    !(legacy_kept[0] && ip_multilevel)) {
+		oid_t ip_root_oid = legacy_kept[0] ?
+		    le64toh(sm->sm_fq[0].sfq_tree_oid) : 0;
+
 		for (uint32_t i = 0; i < tx->tx_map_count; ) {
 			if (le32toh(tx->tx_mappings[i].cpm_subtype) ==
 			    OBJECT_TYPE_SPACEMAN_FREE_QUEUE &&
+			    (ip_root_oid == 0 ||
+			    le64toh(tx->tx_mappings[i].cpm_oid) != ip_root_oid) &&
 			    (tx->tx_fq_in_tree == 0 ||
 			    le64toh(tx->tx_mappings[i].cpm_oid) != fq_oid)) {
 				for (uint32_t j = i + 1; j < tx->tx_map_count; j++)
