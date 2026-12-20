@@ -4543,6 +4543,29 @@ struct apfs_sm_stage {
 	struct apfs_sm_cib_mod   *st_cibs;
 	uint32_t                  st_num_cibs;
 	uint32_t                  st_cap_cibs;
+	/*
+	 * Internal pool (see apfs_sm_pool_init). The pool bitmap is a ring of
+	 * st_pool_slots copies. st_pool_cur is the copy of the last checkpoint
+	 * and st_pool_prev the one before it. st_pool_new is the copy this
+	 * transaction builds, for slot st_pool_head.
+	 */
+	bool                      st_pool_on;
+	uint64_t                  st_pool_base;
+	uint64_t                  st_pool_count;
+	uint64_t                  st_pool_cursor;
+	uint64_t                  st_pool_bm_base;
+	uint32_t                  st_pool_bm_blocks;
+	uint32_t                  st_pool_slots;
+	uint32_t                  st_pool_cur_slot;
+	uint32_t                  st_pool_head;
+	uint32_t                  st_pool_tail;
+	uint32_t                  st_pool_xid_off;
+	uint32_t                  st_pool_idx_off;
+	uint32_t                  st_pool_next_off;
+	uint16_t                 *st_pool_next;
+	uint8_t                  *st_pool_new;
+	uint8_t                  *st_pool_cur;
+	uint8_t                  *st_pool_prev;
 };
 
 struct apfs_fq_reap {
@@ -4552,6 +4575,281 @@ struct apfs_fq_reap {
 	bool                      more;
 	spaceman_free_queue_key_t resume_key;
 };
+
+#define APFS_IP_SLOT_NONE	0xffff
+
+static bool
+apfs_ip_test(const uint8_t *bm, uint64_t bit)
+{
+	return (bm[bit >> 3] & (1U << (bit & 7))) != 0;
+}
+
+static bool
+apfs_sm_in_pool(const struct apfs_sm_stage *st, uint64_t paddr)
+{
+	return st->st_pool_on && paddr >= st->st_pool_base &&
+	    paddr - st->st_pool_base < st->st_pool_count;
+}
+
+/* Read ring slot `slot` of the pool bitmap into dst. */
+static int
+apfs_sm_pool_read_slot(struct apfs_sm_stage *st, uint32_t slot, uint8_t *dst)
+{
+	struct apfsmount *amp = st->st_amp;
+	struct buf *bp;
+	int error;
+
+	for (uint32_t b = 0; b < st->st_pool_bm_blocks; b++) {
+		error = apfs_bread(amp, (apfs_paddr_t)(st->st_pool_bm_base +
+		    (uint64_t)slot * st->st_pool_bm_blocks + b), &bp);
+		if (error != 0)
+			return error;
+		memcpy(dst + (size_t)b * amp->am_block_size, bp->b_data,
+		    amp->am_block_size);
+		brelse(bp, 0);
+	}
+	return 0;
+}
+
+/*
+ * The internal pool is a reserved range of blocks (sm_ip_base,
+ * sm_ip_block_count) in which macOS keeps the space manager's own
+ * metadata: the chunk-info blocks and the chunk bitmaps. The chunk bitmaps
+ * always mark the whole pool as used, so ordinary allocation never hands a
+ * pool block out. A separate pool bitmap says which pool blocks are in use.
+ *
+ * The pool bitmap is copy-on-write like everything else. It is a ring of
+ * sm_ip_bm_block_count / sm_ip_bm_size_in_blocks copies, so that older
+ * checkpoints keep a bitmap that matches the metadata they reference. The
+ * space manager block holds the ring state at the offsets it names: the XID
+ * of the current copy (sm_ip_bm_xid_offset), the index of the current copy
+ * (sm_ip_bitmap_offset) and a free-next array linking the unused copies
+ * (sm_ip_bm_free_next_offset), plus the head and tail of that list. A commit
+ * builds the new bitmap, writes it to the copy at the head, makes that copy
+ * current, and puts the previous current copy at the tail of the list.
+ *
+ * A pool block replaced by this transaction is cleared in the new bitmap.
+ * It is still referenced by the previous checkpoint, so it must not be
+ * handed out again until that checkpoint is gone. A block is therefore
+ * allocated only if it is free in the current copy and in the one before,
+ * which is the tail of the list. Allocation is next-fit, as on macOS.
+ * Blocks that macOS itself queued for freeing stay in sm_fq[0] and stay
+ * marked used until macOS releases them.
+ */
+static int
+apfs_sm_pool_init(struct apfs_sm_stage *st)
+{
+	struct apfsmount *amp = st->st_amp;
+	const spaceman_phys_t *sm = st->st_sm;
+	const uint8_t *smb = (const uint8_t *)sm;
+	uint64_t count = le64toh(sm->sm_ip_block_count);
+	uint64_t base = (uint64_t)le64toh((uint64_t)sm->sm_ip_base);
+	uint64_t bm_base = (uint64_t)le64toh((uint64_t)sm->sm_ip_bm_base);
+	uint32_t bm_blocks = le32toh(sm->sm_ip_bm_size_in_blocks);
+	uint32_t ring_blocks = le32toh(sm->sm_ip_bm_block_count);
+	uint32_t bs = amp->am_block_size;
+	uint32_t xid_off = le32toh(sm->sm_ip_bm_xid_offset);
+	uint32_t idx_off = le32toh(sm->sm_ip_bitmap_offset);
+	uint32_t next_off = le32toh(sm->sm_ip_bm_free_next_offset);
+	uint32_t head = le16toh(sm->sm_ip_bm_free_head);
+	uint32_t tail = le16toh(sm->sm_ip_bm_free_tail);
+	uint32_t slots, s, steps;
+	uint64_t cur;
+	size_t bytes;
+	int error;
+
+	if (count == 0)
+		return 0;	/* no pool: nothing to manage */
+
+	if (bm_blocks == 0 || ring_blocks == 0 || ring_blocks % bm_blocks != 0)
+		goto bad;
+	slots = ring_blocks / bm_blocks;
+	if (slots < 3 || slots >= APFS_IP_SLOT_NONE)
+		goto bad;
+	if (count > (uint64_t)bm_blocks * bs * 8)
+		goto bad;
+	if (!apfs_range_valid(amp, base, count) ||
+	    !apfs_range_valid(amp, bm_base, ring_blocks))
+		goto bad;
+	if ((uint64_t)xid_off + 8 > bs || (uint64_t)idx_off + 8 > bs ||
+	    (uint64_t)next_off + 2 * (uint64_t)slots > bs)
+		goto bad;
+	memcpy(&cur, smb + idx_off, sizeof(cur));
+	cur = le64toh(cur);
+	if (cur >= slots || head >= slots || tail >= slots || head == cur ||
+	    tail == cur)
+		goto bad;
+
+	st->st_pool_base = base;
+	st->st_pool_count = count;
+	st->st_pool_bm_base = bm_base;
+	st->st_pool_bm_blocks = bm_blocks;
+	st->st_pool_slots = slots;
+	st->st_pool_cur_slot = (uint32_t)cur;
+	st->st_pool_head = head;
+	st->st_pool_tail = tail;
+	st->st_pool_xid_off = xid_off;
+	st->st_pool_idx_off = idx_off;
+	st->st_pool_next_off = next_off;
+
+	bytes = (size_t)bm_blocks * bs;
+	st->st_pool_next = kmem_alloc(sizeof(uint16_t) * slots, KM_SLEEP);
+	st->st_pool_new = kmem_alloc(bytes, KM_SLEEP);
+	st->st_pool_cur = kmem_alloc(bytes, KM_SLEEP);
+	st->st_pool_prev = kmem_alloc(bytes, KM_SLEEP);
+	for (s = 0; s < slots; s++) {
+		uint16_t v;
+
+		memcpy(&v, smb + next_off + 2 * s, sizeof(v));
+		st->st_pool_next[s] = le16toh(v);
+	}
+
+	/* The free list must lead from the head to the tail without cur. */
+	s = head;
+	for (steps = 0; s != tail; steps++) {
+		s = st->st_pool_next[s];
+		if (s >= slots || s == cur || steps >= slots)
+			goto bad;
+	}
+
+	error = apfs_sm_pool_read_slot(st, (uint32_t)cur, st->st_pool_cur);
+	if (error != 0)
+		return error;
+	error = apfs_sm_pool_read_slot(st, tail, st->st_pool_prev);
+	if (error != 0)
+		return error;
+	memcpy(st->st_pool_new, st->st_pool_cur, bytes);
+
+	/* Next-fit: continue after the highest block in use. */
+	st->st_pool_cursor = 0;
+	for (uint64_t j = count; j > 0; j--) {
+		if (apfs_ip_test(st->st_pool_cur, j - 1)) {
+			st->st_pool_cursor = j % count;
+			break;
+		}
+	}
+	st->st_pool_on = true;
+	return 0;
+
+bad:
+	printf("apfs: DATA NOT WRITTEN: internal pool bitmap is unusable "
+	    "(blocks %llu, bitmap copies %u of %u blocks, head %u, tail %u)\n",
+	    (unsigned long long)count, ring_blocks, bm_blocks, head, tail);
+	return EINVAL;
+}
+
+/* Allocate one pool block, or ENOSPC if no block is safe to hand out. */
+static int
+apfs_sm_pool_alloc(struct apfs_sm_stage *st, apfs_paddr_t *paddrp)
+{
+	uint64_t n = st->st_pool_count, j;
+
+	for (uint64_t i = 0; i < n; i++) {
+		j = (st->st_pool_cursor + i) % n;
+		if (apfs_ip_test(st->st_pool_new, j) ||
+		    apfs_ip_test(st->st_pool_cur, j) ||
+		    apfs_ip_test(st->st_pool_prev, j))
+			continue;
+		st->st_pool_new[j >> 3] |= (uint8_t)(1U << (j & 7));
+		st->st_pool_cursor = (j + 1) % n;
+		*paddrp = (apfs_paddr_t)(st->st_pool_base + j);
+		return 0;
+	}
+	return ENOSPC;
+}
+
+/* Release a pool block in the bitmap this transaction builds. */
+static void
+apfs_sm_pool_free(struct apfs_sm_stage *st, uint64_t paddr)
+{
+	uint64_t j = paddr - st->st_pool_base;
+
+	if (!apfs_ip_test(st->st_pool_new, j)) {
+		printf("apfs: spaceman_update xid=0x%llx pool block %llu is "
+		    "released but not marked used in the pool bitmap\n",
+		    (unsigned long long)st->st_tx->tx_xid,
+		    (unsigned long long)paddr);
+		return;
+	}
+	st->st_pool_new[j >> 3] &= (uint8_t)~(1U << (j & 7));
+}
+
+/*
+ * Allocate a block for a chunk-info block or a chunk bitmap: from the pool
+ * when there is room, otherwise from the main area.
+ */
+static int
+apfs_sm_alloc_meta(struct apfs_sm_stage *st, apfs_paddr_t *paddrp)
+{
+	int error;
+
+	if (st->st_pool_on) {
+		error = apfs_sm_pool_alloc(st, paddrp);
+		if (error != ENOSPC)
+			return error;
+		printf("apfs: spaceman_update xid=0x%llx internal pool is full, "
+		    "allocating space manager metadata from the main area\n",
+		    (unsigned long long)st->st_tx->tx_xid);
+	}
+	return apfs_tx_alloc_block(st->st_tx, 1, paddrp);
+}
+
+/*
+ * Write the pool bitmap built by this transaction to the copy at the head
+ * of the free list and advance the ring state in the new space manager.
+ */
+static int
+apfs_sm_pool_commit(struct apfs_sm_stage *st, spaceman_phys_t *new_sm)
+{
+	struct apfsmount *amp = st->st_amp;
+	uint8_t *nb = (uint8_t *)new_sm;
+	uint32_t slots = st->st_pool_slots;
+	uint32_t old_cur = st->st_pool_cur_slot, old_head = st->st_pool_head;
+	uint32_t old_tail = st->st_pool_tail, new_head, new_tail;
+	uint64_t v64;
+	struct buf *bp;
+	int error;
+
+	for (uint32_t b = 0; b < st->st_pool_bm_blocks; b++) {
+		apfs_paddr_t paddr = (apfs_paddr_t)(st->st_pool_bm_base +
+		    (uint64_t)old_head * st->st_pool_bm_blocks + b);
+
+		error = apfs_getblk(amp, paddr, &bp);
+		if (error != 0)
+			return error;
+		memcpy(bp->b_data, st->st_pool_new + (size_t)b * amp->am_block_size,
+		    amp->am_block_size);
+		error = apfs_bwrite(amp, paddr, bp);
+		if (error != 0)
+			return error;
+	}
+
+	/* The head copy becomes current; the old current one joins the tail. */
+	if (old_head == old_tail) {
+		new_head = old_cur;
+		new_tail = old_cur;
+	} else {
+		new_head = st->st_pool_next[old_head];
+		new_tail = old_cur;
+		st->st_pool_next[old_tail] = (uint16_t)old_cur;
+	}
+	st->st_pool_next[old_cur] = APFS_IP_SLOT_NONE;
+	/* The new current copy is in no list; macOS clears its entry too. */
+	st->st_pool_next[old_head] = APFS_IP_SLOT_NONE;
+
+	new_sm->sm_ip_bm_free_head = htole16((uint16_t)new_head);
+	new_sm->sm_ip_bm_free_tail = htole16((uint16_t)new_tail);
+	v64 = htole64(st->st_tx->tx_xid);
+	memcpy(nb + st->st_pool_xid_off, &v64, sizeof(v64));
+	v64 = htole64((uint64_t)old_head);
+	memcpy(nb + st->st_pool_idx_off, &v64, sizeof(v64));
+	for (uint32_t s = 0; s < slots; s++) {
+		uint16_t v = htole16(st->st_pool_next[s]);
+
+		memcpy(nb + st->st_pool_next_off + 2 * s, &v, sizeof(v));
+	}
+	return 0;
+}
 
 static int
 apfs_sm_stage_chunk(struct apfs_sm_stage *st, uint64_t chk, uint32_t *idxp)
@@ -4644,14 +4942,14 @@ apfs_sm_stage_chunk(struct apfs_sm_stage *st, uint64_t chk, uint32_t *idxp)
 		brelse(cibbp, 0);
 		cibbp = NULL;
 
-		error = apfs_tx_alloc_block(st->st_tx, 1, &cb->cibm_new_paddr);
+		error = apfs_sm_alloc_meta(st, &cb->cibm_new_paddr);
 		if (error != 0)
 			return error;
 	}
 	if (cibbp != NULL)
 		brelse(cibbp, 0);
 
-	error = apfs_tx_alloc_block(st->st_tx, 1, &cm->cm_new_bm);
+	error = apfs_sm_alloc_meta(st, &cm->cm_new_bm);
 	return error;
 }
 
@@ -4666,6 +4964,23 @@ apfs_sm_stage_blocks(struct apfs_sm_stage *st, apfs_paddr_t paddr, uint64_t coun
 		uint64_t p = paddr + b;
 		uint64_t chk = p / st->st_blocks_per_chunk;
 		uint32_t bit = p % st->st_blocks_per_chunk;
+
+		/*
+		 * Pool blocks are tracked by the pool bitmap. The chunk
+		 * bitmaps keep them marked used for good.
+		 */
+		if (apfs_sm_in_pool(st, p)) {
+			if (set) {
+				printf("apfs: spaceman_update xid=0x%llx cannot "
+				    "allocate pool block %llu from the main "
+				    "area\n",
+				    (unsigned long long)st->st_tx->tx_xid,
+				    (unsigned long long)p);
+				return EINVAL;
+			}
+			apfs_sm_pool_free(st, p);
+			continue;
+		}
 
 		error = apfs_sm_stage_chunk(st, chk, &idx);
 		if (error != 0)
@@ -4702,6 +5017,23 @@ apfs_sm_stage_destroy(struct apfs_sm_stage *st, uint32_t block_size)
 	}
 	if (st->st_cibs != NULL)
 		kmem_free(st->st_cibs, sizeof(*st->st_cibs) * st->st_cap_cibs);
+	if (st->st_pool_next != NULL)
+		kmem_free(st->st_pool_next,
+		    sizeof(uint16_t) * st->st_pool_slots);
+	if (st->st_pool_new != NULL)
+		kmem_free(st->st_pool_new,
+		    (size_t)st->st_pool_bm_blocks * block_size);
+	if (st->st_pool_cur != NULL)
+		kmem_free(st->st_pool_cur,
+		    (size_t)st->st_pool_bm_blocks * block_size);
+	if (st->st_pool_prev != NULL)
+		kmem_free(st->st_pool_prev,
+		    (size_t)st->st_pool_bm_blocks * block_size);
+	st->st_pool_next = NULL;
+	st->st_pool_new = NULL;
+	st->st_pool_cur = NULL;
+	st->st_pool_prev = NULL;
+	st->st_pool_on = false;
 	st->st_chunks = NULL;
 	st->st_cibs = NULL;
 	st->st_num_chunks = 0;
@@ -4938,6 +5270,11 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 	st.st_cib_count = cib_count;
 	st.st_addr_offset = addr_offset;
 
+	/* Load the pool bitmap ring before anything is allocated or freed. */
+	error = apfs_sm_pool_init(&st);
+	if (error != 0)
+		goto out;
+
 	/*
 	 * Phase 1: release the entries of the previous free-queue trees.
 	 * sm_fq[1] is the queue this driver writes (SFQ_MAIN). sm_fq[0] is
@@ -5031,11 +5368,19 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 	/*
 	 * Staging is complete. Every bitmap block and chunk-info block that was
 	 * rewritten replaces a block of the previous checkpoint, so queue the
-	 * old ones for freeing. Adding to the list allocates no blocks.
+	 * old ones for freeing. Adding to the list allocates no blocks. A
+	 * replaced block inside the internal pool is not queued: it is
+	 * cleared in the new pool bitmap, and the allocator will not reuse it
+	 * until the checkpoint that still references it is gone.
 	 */
 	for (uint32_t i = 0; i < st.st_num_chunks; i++) {
 		if (st.st_chunks[i].cm_old_bm == 0)
 			continue;
+		if (apfs_sm_in_pool(&st, (uint64_t)st.st_chunks[i].cm_old_bm)) {
+			apfs_sm_pool_free(&st,
+			    (uint64_t)st.st_chunks[i].cm_old_bm);
+			continue;
+		}
 		error = apfs_free_queue_add(tx, st.st_chunks[i].cm_old_bm, 1);
 		if (error != 0)
 			goto out;
@@ -5043,6 +5388,12 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 	for (uint32_t j = 0; j < st.st_num_cibs; j++) {
 		if (st.st_cibs[j].cibm_old_paddr == 0)
 			continue;
+		if (apfs_sm_in_pool(&st,
+		    (uint64_t)st.st_cibs[j].cibm_old_paddr)) {
+			apfs_sm_pool_free(&st,
+			    (uint64_t)st.st_cibs[j].cibm_old_paddr);
+			continue;
+		}
 		error = apfs_free_queue_add(tx, st.st_cibs[j].cibm_old_paddr, 1);
 		if (error != 0)
 			goto out;
@@ -5167,6 +5518,14 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 		if (!legacy_kept[k])
 			memset(&new_sm->sm_fq[k], 0, sizeof(new_sm->sm_fq[k]));
 	}
+	/*
+	 * The node limit belongs to the queue slot, not to one tree. macOS
+	 * records 512 for the main queue and keeps it when the queue is empty,
+	 * so carry the value forward instead of zeroing it with the slot.
+	 */
+	if (!legacy_kept[1])
+		new_sm->sm_fq[1].sfq_tree_node_limit =
+		    sm->sm_fq[1].sfq_tree_node_limit;
 	if (tx->tx_fq_in_tree > 0) {
 		uint64_t frees_sum = 0;
 		for (uint32_t i = 0; i < tx->tx_fq_in_tree; i++)
@@ -5179,6 +5538,13 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 	uint64_t *sm_cib_paddrs = (uint64_t *)((char *)new_sm + addr_offset);
 	for (uint32_t j = 0; j < st.st_num_cibs; j++) {
 		sm_cib_paddrs[st.st_cibs[j].cibm_idx] = htole64((uint64_t)st.st_cibs[j].cibm_new_paddr);
+	}
+
+	/* The new pool bitmap goes to the next ring copy, and the ring turns. */
+	if (st.st_pool_on) {
+		error = apfs_sm_pool_commit(&st, new_sm);
+		if (error != 0)
+			goto out;
 	}
 
 	apfs_obj_set_cksum(amp, new_sm);
@@ -5215,7 +5581,13 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 		}
 
 		memset(&fq_info, 0, sizeof(fq_info));
-		fq_info.bt_flags = htole32(BTREE_EPHEMERAL);
+		/*
+		 * macOS writes its free-queue trees with these three flags
+		 * (0xe). Entries here carry explicit lengths, which a tree
+		 * that allows ghosts also holds.
+		 */
+		fq_info.bt_flags = htole32(BTREE_SEQUENTIAL_INSERT |
+		    BTREE_ALLOW_GHOSTS | BTREE_EPHEMERAL);
 		fq_info.bt_node_size = htole32(amp->am_block_size);
 		fq_info.bt_key_size = htole32(sizeof(fq_keys[0]));
 		fq_info.bt_val_size = htole32(sizeof(fq_vals[0]));
