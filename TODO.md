@@ -167,3 +167,15 @@ Changed: `apfs_spaceman_tx_update` now sets `tx->tx_fq_oldest` from the queues t
 
 - [ ] On the Mac, read the apfs kernel log for the mount: `log show --last 1d --info --debug --predicate 'sender == "apfs"' | grep -i -E "checkpoint|nx_|unexpected|corrupt"`. It names the check that rejected XIDs 712 and 713.
 - [ ] Next sdc test: dump the partition after NetBSD unmounts and before the Mac mounts it, so NetBSD's container superblock and map survive. Run `apfs_audit.py` and `apfs_mac_test.sh` on the dump.
+
+## macOS rejects the reaper in NetBSD's checkpoint (2026-12-20, `logjunk.txt`)
+
+The macOS kernel log for sdc (XIDs 712 and 713, build #36) no longer reports "unexpected checkpoint map entry address", so the map-ordering fix passed that check. The next failure is `nx_checkpoint_load_data: failed to load checkpoint data of type 0x80000011 (the reaper) @ 5296`, from `obj_checkpoint_get` (error 92), for XID 713, then the same at 5291 for XID 712. macOS then falls back to the older superblock ("checkpoint superblock has a lower XID 712 than the main superblock 713").
+
+Finding: in every macOS checkpoint on sdc (XIDs 710, 711, 714, 715) all ephemeral objects, including the unchanged reaper (oid 1025) and reap list (oid 1044), have `o_xid` equal to the checkpoint XID. `apfs_tx_stage_ephemerals` copied them byte for byte, so the reaper kept its old XID and checksum.
+
+Changed: `apfs_tx_stage_ephemerals` now sets `o_xid` to `tx_xid` and recomputes the checksum on every copied object.
+
+- [ ] Build, format a disk on the Mac, write a file on NetBSD, then mount on the Mac. The apfs log must show no `nx_checkpoint_load_data` error. This is a hypothesis: the failing check inside `obj_checkpoint_get` is not visible, so it may be a different field.
+- [ ] If macOS still fails on the reaper, dump the disk before the Mac mounts it, and compare the NetBSD reaper block with macOS's byte by byte (`nr_*` fields, flags, size).
+- [ ] Unit test: after a commit, every ephemeral object in the checkpoint range has `o_xid == nx_o.o_xid`, a valid checksum, and `cpm_size` equal to the block size. Add it as a `CPM-XID` check in `apfs_audit.py`.
