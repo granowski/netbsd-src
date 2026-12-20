@@ -68,8 +68,8 @@
       <tr>
         <td><strong>Internal pool</strong></td>
         <td>A reserved range (<code>sm_ip_base</code>, <code>sm_ip_block_count</code>) with its own bitmap (<code>sm_ip_bm_*</code>). The reference lists the fields and says nothing about how the pool is used.</td>
-        <td>macOS. From macOS disk dumps (not from the spec): it keeps chunk-info blocks, chunk bitmaps, and free-queue nodes there, and advances the pool bitmap on every commit.</td>
-        <td>Kept out of allocation. Never written, never read for allocation, and its fields are copied unchanged into each new space manager.</td>
+        <td>The space manager. From macOS disk dumps (not from the spec): chunk-info blocks and chunk bitmaps live there, and the pool bitmap (a ring of copies) advances on every commit.</td>
+        <td>Kept out of ordinary allocation. The space manager update allocates its replacement chunk-info blocks and chunk bitmaps from the pool and rotates the pool bitmap ring each commit.</td>
       </tr>
     </tbody>
   </table>
@@ -82,15 +82,17 @@
       A candidate block is used only if <code>apfs_spaceman_candidate_safe</code> (line 742) accepts it.
     </li>
     <li>
-      <strong>Space manager copy.</strong> <code>apfs_spaceman_tx_update</code> copies the whole space manager block, then changes only
-      <code>sm_dev[0].sm_free_count</code>, <code>sm_fq[0..2]</code>, and the chunk-info block addresses (lines 5037 to 5071). All
-      <code>sm_ip_*</code> fields are carried forward as read.
+      <strong>Space manager copy.</strong> <code>apfs_spaceman_tx_update</code> copies the whole space manager block, then changes
+      <code>sm_dev[0].sm_free_count</code>, <code>sm_fq[0..2]</code>, the chunk-info block addresses, and the pool ring state
+      (<code>sm_ip_bm_free_head</code>, <code>sm_ip_bm_free_tail</code>, and the XID, current index and free-next array at the offsets the block names).
+      The other <code>sm_ip_*</code> fields are carried forward as read.
     </li>
     <li>
-      <strong>Where the space manager's own metadata goes.</strong> <code>apfs_sm_stage_chunk</code> (line 4552) allocates the replacement
-      chunk-info block (line 4642) and the replacement chunk bitmap (line 4649) with <code>apfs_tx_alloc_block</code>. Both come from the main area.
-      macOS, per the dumps, would place them in the internal pool. The difference is recorded in <code>TODO.md</code> as an unresolved question and is not
-      shown to be why macOS ignores NetBSD checkpoints.
+      <strong>Where the space manager's own metadata goes.</strong> <code>apfs_sm_stage_chunk</code> allocates the replacement
+      chunk-info block and the replacement chunk bitmap with <code>apfs_sm_alloc_meta</code>. That takes a block from the internal pool when one is safe
+      (free in the current and the previous pool bitmap copy, next-fit), and from the main area through <code>apfs_tx_alloc_block</code> only when the pool is full.
+      A replaced block inside the pool is cleared in the new pool bitmap at once instead of being queued, and the allocator will not reuse it for two commits.
+      <code>apfs_sm_pool_commit</code> writes the new pool bitmap to the ring copy at the head of the free list and rotates the ring. It is not shown to be why macOS ignores NetBSD checkpoints.
     </li>
     <li>
       <strong>Free queues.</strong> Slot 0 of <code>sm_fq</code> is the internal-pool queue and slot 1 the main-area queue (the reference's <code>sfq</code> enum). macOS fills slot 0 with pool blocks and slot 1 with all other blocks. NetBSD now writes its own frees in <code>sm_fq[1]</code> and leaves a pool-only slot 0 as it found it. The chunk bitmaps keep the whole pool allocated, so pool blocks must never be cleared there. See <a href="#queues">Free queues</a>.
@@ -344,7 +346,7 @@
   </table>
   <p>
     <code>apfs_audit.py</code> rebuilds the set of blocks reachable from a chosen checkpoint (superblocks, both object maps, space manager, chunk-info blocks and bitmaps, queue trees, ring objects, file-tree nodes, and extents) and compares it with the bitmaps and the queue.
-    It reports <strong>LEAK</strong> (used, unreferenced, not queued), <strong>DANGLING</strong> (referenced, marked free), <strong>FREED-USED</strong>, <strong>DOUBLE-FREE</strong> (free and still queued), and orphaned ephemeral objects. It does not walk the integrity or file-extent trees yet.
+    It reports <strong>LEAK</strong> (used, unreferenced, not queued), <strong>DANGLING</strong> (referenced, marked free), <strong>FREED-USED</strong>, <strong>DOUBLE-FREE</strong> (free and still queued), and orphaned ephemeral objects. For the internal pool it also reports <strong>POOL-RING</strong> (the ring of bitmap copies is not sound), <strong>POOL-DANGLING</strong>, <strong>POOL-LEAK</strong> and <strong>POOL-DOUBLE-FREE</strong>, comparing the current pool bitmap with the pool blocks the checkpoint references plus its pending pool frees. It does not walk the integrity or file-extent trees yet.
     Run it after any change to allocation, freeing, trees, the space manager, or the checkpoint code.
   </p>
 </section>
@@ -355,9 +357,10 @@
     <li><strong>The spill list is not durable.</strong> See <a href="#spill">the spill rule</a>.</li>
     <li><strong>Non-root interior splits are not implemented.</strong> They fail with <code>ENOSPC</code> instead of corrupting the tree.</li>
     <li><strong>The object-map alias table holds <code>APFS_TX_MAX_OMAPS</code> (8) entries per transaction</strong> (<code>apfs.h</code> line 602). A transaction that copies more object maps than that gets <code>ENOSPC</code> from <code>apfs_tx_stage_omap</code> (line 3870).</li>
-    <li><strong>Chunk-info blocks and bitmaps come from the main area</strong> and not from the internal pool. Whether macOS requires the pool placement is not known. It has not been shown to be the reason macOS ignores NetBSD's files.</li>
-    <li><strong>The internal pool bitmap and free list are never maintained.</strong> The driver copies the fields forward. A pool whose bitmap macOS advanced each commit therefore stops advancing after a NetBSD commit.</li>
-    <li><strong>Queue slots.</strong> The driver now queues its frees in <code>sm_fq[1]</code> and leaves a pool-only <code>sm_fq[0]</code> alone. The pool bitmap is still not advanced, and a preserved pool queue is never reaped by this driver, so macOS's pending pool frees stay until macOS reaps them. Not run in a kernel.</li>
+    <li><strong>Pool placement is not run in a kernel.</strong> Chunk-info blocks and bitmaps now come from the internal pool and the pool bitmap ring rotates each commit. It compiles and the audit's ring model reproduces the macOS rotation, but whether macOS accepts the result is untested.</li>
+    <li><strong>Pool frees are applied at once.</strong> macOS delays its own pool frees (its <code>sm_fq[0]</code> holds about 95 entries). This driver clears a replaced pool block in the new bitmap and reuses it after two checkpoints.</li>
+    <li><strong>Disks written by the old driver</strong> can hold pool blocks that were freed into the chunk bitmaps and are still marked used in the pool bitmap. The new driver does not repair them (see <code>TODO.md</code>).</li>
+    <li><strong>Queue slots.</strong> The driver queues its frees in <code>sm_fq[1]</code> and leaves a pool-only <code>sm_fq[0]</code> alone. A preserved pool queue is never reaped by this driver, so macOS's pending pool frees stay marked used until macOS reaps them.</li>
     <li><strong>Volume allocation counters</strong> in the volume superblock are not kept up to date.</li>
     <li><strong>Unaudited paths.</strong> <code>apfs_unlink_entry_tx</code>, <code>apfs_rename_file</code>, <code>apfs_create_symlink</code>, and the free in <code>apfs_extent_replace</code> have not been checked for block accounting.</li>
     <li><strong>No unit tests.</strong> <code>AGENTS.md</code> requires tests for the allocate, replace, and free paths. None exist for the kernel code. The audit tool covers the on-disk result only.</li>
