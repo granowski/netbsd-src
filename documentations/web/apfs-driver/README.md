@@ -18,7 +18,7 @@ Open `index.html` first. Each page lists the functions it covers, the on-disk st
 - Mount, checkpoints and container: `container-superblock.html`, `checkpoints.html`, `mount-and-unmount.html`, `volume-superblock.html`
 - Trees: `btrees.html`, `btree-nodes.html`, `filesystem-tree.html`
 - Files and directories: `inodes-and-directories.html`, `file-extents-and-data.html`, `name-hashing-and-unicode.html`, `ownership-and-permissions.html`
-- Space and transactions: `space-manager.html`, `free-queue-and-reaper.html`, `space-accounting.html` (how transactions, queues, the main area and the internal pool fit together, with the algorithms), `transactions-and-reservations.html`, `commit-path.html`, `checkpoint-file-tree.html`
+- Space and transactions: `space-manager.html`, `free-queue-and-reaper.html`, `space-accounting.html` (how transactions, queues, the main area and the internal pool fit together, with the algorithms), `internal-pool.html` (what the pool is, why its size follows the disk size, the three free-queue slots), `transactions-and-reservations.html`, `commit-path.html`, `checkpoint-file-tree.html`
 - Modes and features: `read-only-vs-read-write.html`, `snapshots-clones-encryption-status.html`, `sealed-volumes-and-integrity.html`
 - VFS and testing: `vfs-vnode-ops.html`, `testing.html`, `glossary.html`
 
