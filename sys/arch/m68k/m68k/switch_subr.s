@@ -1,4 +1,4 @@
-/*	$NetBSD: switch_subr.s,v 1.53 2026/11/14 02:01:53 thorpej Exp $	*/
+/*	$NetBSD: switch_subr.s,v 1.55 2026/11/14 19:43:16 thorpej Exp $	*/
 
 /*
  * Copyright (c) 2001 The NetBSD Foundation.
@@ -131,13 +131,8 @@ GLOBAL(cpu_switchto_savefpu_done)
 1:
 	movl	L_PCB(%a2),%a1		| get new pcb
 	movl	4(%sp),%d1		| get oldlwp for return value
-	lea	_ASM_LABEL(tmpstk),%sp	| switch to tmp stack in case of NMI
-
-	/*
-	 *	%a1 = new pcb
-	 */
-
-	moveml	PCB_REGS(%a1),%d2-%d7/%a2-%a7 | restore registers
+	movl	PCB_REG_SP(%a1),%sp	| switch to new stack first
+	moveml	PCB_REGS(%a1),%d2-%d7/%a2-%a6 | restore other registers
 	movl	PCB_USP(%a1),%a0
 	movl	%a0,%usp		      | and USP
 
@@ -366,8 +361,11 @@ GLOBAL(fpu_restore)
 
 /*
  * lwp_trampoline: call function in register %a2 with %a3 as an arg
- * and then rei.
+ * and then rte.
  * %a0 will have old lwp from cpu_switchto(), and %a4 is new lwp
+ *
+ * N.B. it's totally possible to have been sent a signal before getting
+ * a chance to run, so we must check for ASTs.
  */
 ENTRY_NOPROFILE(lwp_trampoline)
 	movl	%a4,-(%sp)		| new lwp
@@ -379,6 +377,7 @@ ENTRY_NOPROFILE(lwp_trampoline)
 	addql	#4,%sp			| pop arg
 	movl	FR_SP(%sp),%a0		| grab and load
 	movl	%a0,%usp		|   user SP
+	CHECK_ASTPENDING(%a0)		| check for AST
 	moveml	(%sp)+,#0x7FFF		| restore most user regs
 	addql	#8,%sp			| toss SP and stack adjust
-	jra	_ASM_LABEL(rei)		| and return
+	RTE_AST

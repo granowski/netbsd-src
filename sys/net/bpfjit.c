@@ -1,4 +1,4 @@
-/*	$NetBSD: bpfjit.c,v 1.50 2026/10/30 21:23:29 alnsn Exp $	*/
+/*	$NetBSD: bpfjit.c,v 1.53 2026/12/05 14:20:53 alnsn Exp $	*/
 
 /*-
  * Copyright (c) 2011-2015 Alexander Nasonov.
@@ -31,9 +31,9 @@
 
 #include <sys/cdefs.h>
 #ifdef _KERNEL
-__KERNEL_RCSID(0, "$NetBSD: bpfjit.c,v 1.50 2026/10/30 21:23:29 alnsn Exp $");
+__KERNEL_RCSID(0, "$NetBSD: bpfjit.c,v 1.53 2026/12/05 14:20:53 alnsn Exp $");
 #else
-__RCSID("$NetBSD: bpfjit.c,v 1.50 2026/10/30 21:23:29 alnsn Exp $");
+__RCSID("$NetBSD: bpfjit.c,v 1.53 2026/12/05 14:20:53 alnsn Exp $");
 #endif
 
 #include <sys/types.h>
@@ -266,11 +266,6 @@ nscratches(bpfjit_hint_t hints)
 
 	if (hints & BJ_HINT_XREG)
 		rv = 4; /* uses BJ_XREG */
-
-#ifdef _KERNEL
-	if (hints & BJ_HINT_LDX)
-		rv = 5; /* uses BJ_TMP3REG */
-#endif
 
 	if (hints & BJ_HINT_COPX)
 		rv = 5; /* uses BJ_TMP3REG */
@@ -671,7 +666,7 @@ emit_cop(struct sljit_compiler *compiler, bpfjit_hint_t hints,
 
 	BJ_ASSERT(bc != NULL && bc->copfuncs != NULL);
 
-	if (hints & BJ_HINT_LDX) {
+	if (hints & BJ_HINT_XREG) {
 		/* save X */
 		status = sljit_emit_op1(compiler,
 		    SLJIT_MOV_U32,
@@ -775,7 +770,7 @@ emit_cop(struct sljit_compiler *compiler, bpfjit_hint_t hints,
 		return status;
 #endif
 
-	if (hints & BJ_HINT_LDX) {
+	if (hints & BJ_HINT_XREG) {
 		/* restore X */
 		status = sljit_emit_op1(compiler,
 		    SLJIT_MOV_U32,
@@ -1142,7 +1137,8 @@ modulus(sljit_uw x, sljit_uw y)
  * @pc BPF_DIV or BPF_MOD instruction.
  */
 static int
-emit_moddiv(struct sljit_compiler *compiler, const struct bpf_insn *pc)
+emit_moddiv(struct sljit_compiler *compiler, bpfjit_hint_t hints,
+    const struct bpf_insn *pc)
 {
 	int status;
 	const bool xdiv = BPF_OP(pc->code) == BPF_DIV;
@@ -1195,10 +1191,34 @@ emit_moddiv(struct sljit_compiler *compiler, const struct bpf_insn *pc)
 	if (status != SLJIT_SUCCESS)
 		return status;
 #else
+	if (hints & BJ_HINT_XREG) {
+		/* save X */
+		status = sljit_emit_op1(compiler,
+		    SLJIT_MOV_U32,
+		    SLJIT_MEM1(SLJIT_SP),
+		    offsetof(struct bpfjit_stack, reg),
+		    BJ_XREG, 0);
+		if (status != SLJIT_SUCCESS)
+			return status;
+	}
+
 	status = sljit_emit_ijump(compiler,
 	    SLJIT_CALL2,
 	    SLJIT_IMM, xdiv ? SLJIT_FUNC_OFFSET(divide) :
 		SLJIT_FUNC_OFFSET(modulus));
+	if (status != SLJIT_SUCCESS)
+		return status;
+
+	if (hints & BJ_HINT_XREG) {
+		/* restore X */
+		status = sljit_emit_op1(compiler,
+		    SLJIT_MOV_U32,
+		    BJ_XREG, 0,
+		    SLJIT_MEM1(SLJIT_SP),
+		    offsetof(struct bpfjit_stack, reg));
+		if (status != SLJIT_SUCCESS)
+			return status;
+	}
 
 #if BJ_AREG != SLJIT_RETURN_REG
 	status = sljit_emit_op1(compiler,
@@ -1996,12 +2016,12 @@ generate_insn_code(struct sljit_compiler *compiler, bpfjit_hint_t hints,
 			}
 
 			if (src == BPF_X) {
-				status = emit_moddiv(compiler, pc);
+				status = emit_moddiv(compiler, hints, pc);
 				if (status != SLJIT_SUCCESS)
 					goto fail;
 			} else if (pc->k != 0) {
 				if (pc->k & (pc->k - 1)) {
-					status = emit_moddiv(compiler, pc);
+					status = emit_moddiv(compiler, hints, pc);
 				} else {
 					status = emit_pow2_moddiv(compiler, pc);
 				}

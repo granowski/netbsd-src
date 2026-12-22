@@ -239,3 +239,10 @@ Audit results on the macOS-written volumes (2026-12-22):
 - [ ] `newfs_apfs -s` output has not been mounted on a Mac or checked with `fsck_apfs -n`. Host checks only: `apfs_audit.py` reports every block accounted for at sizes from 1 MB to 20 GB, and the volume differs from the default image only in the incompatible flag, checksums, UUIDs and timestamps.
 - [ ] `t_names.c` is a host program, not an ATF test. Turn it into an ATF test or a rump test when the tree can build it, and add the kernel-level tests listed above.
 - [ ] `tests/sbin/newfs_apfs/t_newfs_apfs.sh` (20 cases, 5 of them for `-s`) was run through a stand-in for `atf-sh` on a Linux host, not under real ATF.
+
+## Merge of trunk into `apfs-ai-driver` (2026-12-22)
+
+Trunk added Amiga PFS (`amigapfs`) in the same places this branch registers APFS, and both claimed disklabel filesystem type 34. Amiga PFS keeps 34 (it is trunk's). APFS is now type 35 in `sys/sys/disklabel.h` (`FS_APFS`, via the `x(APFS, 35, ...)` entry), so its `DKW_PTYPE_APFS` mapping in `getfstypename.c` follows.
+
+- [ ] Check outside this tree for anything that assumed `FS_APFS` is 34 (disklabel images, partition tools). Nothing in this tree does.
+- [ ] Build a kernel and the release sets from the merged tree (the set lists, `MKAPFS` and `MKAMIGAPFS` in `share/mk/bsd.own.mk`, `sys/fs/Makefile`). Only the APFS driver files were compile-checked on the host.

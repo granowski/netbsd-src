@@ -1,4 +1,4 @@
-/*	$NetBSD: locore.s,v 1.169 2026/11/07 13:16:46 thorpej Exp $	*/
+/*	$NetBSD: locore.s,v 1.171 2026/12/08 16:01:57 thorpej Exp $	*/
 
 /*
  * Copyright (c) 1988 University of Utah.
@@ -53,15 +53,7 @@
 
 #include "ksyms.h"
 
-/*
- * Temporary stack for a variety of purposes.
- * Try and make this the first thing is the data segment so it
- * is page aligned.  Note that if we overflow here, we run into
- * our text segment.
- */
-	.data
-	.space	PAGE_SIZE
-ASGLOBAL(tmpstk)
+#include <m68k/m68k/locore_data.s>
 
 /*
  * Macro to relocate a symbol, used before MMU is enabled.
@@ -578,7 +570,6 @@ Lmmuenabled:
 	movl	%d7,%sp@-		| push nextpa saved above
 	jbsr	_C_LABEL(machine_init)	| additional pre-main initialization
 	addql	#4,%sp
-	movw	#PSL_LOWIPL,%sr		| lower SPL
 	jra	_C_LABEL(main)		| main() (never returns)
 
 #if defined(MVME162) || defined(MVME167) || defined(MVME172) || defined(MVME177)

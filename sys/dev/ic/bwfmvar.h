@@ -1,4 +1,4 @@
-/* $NetBSD: bwfmvar.h,v 1.14 2022/12/03 16:06:20 mlelstv Exp $ */
+/* $NetBSD: bwfmvar.h,v 1.20 2026/12/21 22:49:45 jmcneill Exp $ */
 /* $OpenBSD: bwfmvar.h,v 1.1 2017/10/11 17:19:50 patrick Exp $ */
 /*
  * Copyright (c) 2010-2016 Broadcom Corporation
@@ -26,6 +26,7 @@
 #include <sys/device_if.h>
 #include <sys/queue.h>
 #include <sys/workqueue.h>
+#include <sys/sysctl.h>
 
 #include <net/if_ether.h>
 
@@ -246,8 +247,12 @@ struct bwfm_softc {
 	uint8_t			*sc_cal;
 	size_t			sc_calsize;
 
-	int			sc_pm;
-	bool			sc_setpm;
+	struct sysctllog	*sc_sysctllog;
+	char			*sc_fwcaps;
+
+	bool			sc_link_up;
+
+	bool			sc_is_sdio;
 };
 
 void bwfm_attach(struct bwfm_softc *);
@@ -264,6 +269,7 @@ int bwfm_chip_sr_capable(struct bwfm_softc *);
 struct bwfm_core *bwfm_chip_get_core(struct bwfm_softc *, int);
 struct bwfm_core *bwfm_chip_get_pmu(struct bwfm_softc *);
 void bwfm_rx(struct bwfm_softc *, struct mbuf *m);
+uint32_t bwfm_get_txrate(struct bwfm_softc *);
 
 void	bwfm_firmware_context_init(struct bwfm_firmware_context *,
 	    uint32_t, uint32_t, const char *, uint32_t);

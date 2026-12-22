@@ -1,4 +1,4 @@
-/*	$NetBSD: ptyfs_vfsops.c,v 1.58 2020/03/16 21:20:10 pgoyette Exp $	*/
+/*	$NetBSD: ptyfs_vfsops.c,v 1.63 2026/12/14 13:38:53 riastradh Exp $	*/
 
 /*
  * Copyright (c) 1992, 1993, 1995
@@ -38,7 +38,7 @@
  */
 
 #include <sys/cdefs.h>
-__KERNEL_RCSID(0, "$NetBSD: ptyfs_vfsops.c,v 1.58 2020/03/16 21:20:10 pgoyette Exp $");
+__KERNEL_RCSID(0, "$NetBSD: ptyfs_vfsops.c,v 1.63 2026/12/14 13:38:53 riastradh Exp $");
 
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -77,6 +77,8 @@ static int ptyfs__makename(struct mount *, struct lwp *, char *, size_t,
 static void ptyfs__getvattr(struct mount *, struct lwp *, struct vattr *);
 static int ptyfs__getmp(struct lwp *, struct mount **);
 
+static kmutex_t ptyfs_lock;
+
 /*
  * ptm glue: When we mount, we make ptm point to us.
  */
@@ -86,19 +88,20 @@ static int ptyfs_count;
 static TAILQ_HEAD(, ptyfsmount) ptyfs_head;
 
 struct ptm_pty ptm_ptyfspty = {
-	ptyfs__allocvp,
-	ptyfs__makename,
-	ptyfs__getvattr,
-	ptyfs__getmp,
+	.allocvp = ptyfs__allocvp,
+	.makename = ptyfs__makename,
+	.getvattr = ptyfs__getvattr,
+	.getmp = ptyfs__getmp,
 };
 
 static int
 ptyfs__getmp(struct lwp *l, struct mount **mpp)
 {
- 	struct cwdinfo *cwdi = l->l_proc->p_cwdi;
- 	struct mount *mp;
+	struct cwdinfo *cwdi = l->l_proc->p_cwdi;
+	struct mount *mp = NULL;
 	struct ptyfsmount *pmnt;
- 
+
+	mutex_enter(&ptyfs_lock);
 	TAILQ_FOREACH(pmnt, &ptyfs_head, pmnt_le) {
 		mp = pmnt->pmnt_mp;
 		if (cwdi->cwdi_rdir == NULL)
@@ -107,9 +110,11 @@ ptyfs__getmp(struct lwp *l, struct mount **mpp)
 		if (vn_isunder(mp->mnt_vnodecovered, cwdi->cwdi_rdir, l))
 			goto ok;
 	}
- 	*mpp = NULL;
- 	return EOPNOTSUPP;
+	mutex_exit(&ptyfs_lock);
+	*mpp = NULL;
+	return EOPNOTSUPP;
 ok:
+	mutex_exit(&ptyfs_lock);
 	*mpp = mp;
 	return 0;
 }
@@ -168,7 +173,7 @@ ptyfs__makename(struct mount *mp, struct lwp *l, char *tbuf, size_t bufsiz,
 		 * Return it only outside chroot for more security .
 		 */
 		if (l->l_proc->p_cwdi->cwdi_rdir == NULL
-		    && ptyfs_save_ptm != NULL 
+		    && ptyfs_save_ptm != NULL
 		    && ptyfs_next_active(mp, pty) != pty)
 			return (*ptyfs_save_ptm->makename)(mp, l,
 			    tbuf, bufsiz, dev, ms);
@@ -237,6 +242,7 @@ void
 ptyfs_init(void)
 {
 
+	mutex_init(&ptyfs_lock, MUTEX_DEFAULT, IPL_NONE);
 	TAILQ_INIT(&ptyfs_head);
 	malloc_type_attach(M_PTYFSMNT);
 	malloc_type_attach(M_PTYFSTMP);
@@ -256,6 +262,8 @@ ptyfs_done(void)
 	ptyfs_hashdone();
 	malloc_type_detach(M_PTYFSTMP);
 	malloc_type_detach(M_PTYFSMNT);
+	KASSERT(!TAILQ_EMPTY(&ptyfs_head));
+	mutex_destroy(&ptyfs_lock);
 }
 
 #define OSIZE sizeof(struct { int f; gid_t g; mode_t m; })
@@ -326,16 +334,19 @@ ptyfs_mount(struct mount *mp, const char *path, void *data, size_t *data_len)
 
 	if ((error = set_statvfs_info(path, UIO_USERSPACE, "ptyfs",
 	    UIO_SYSSPACE, mp->mnt_op->vfs_name, mp, l)) != 0) {
+		mutex_destroy(&pmnt->pmnt_lock);
 		free(pmnt, M_PTYFSMNT);
 		return error;
 	}
 
 	pmnt->pmnt_mp = mp;
+	mutex_enter(&ptyfs_lock);
 	TAILQ_INSERT_TAIL(&ptyfs_head, pmnt, pmnt_le);
 	if (ptyfs_count++ == 0) {
 		/* Point pty access to us */
 		ptyfs_save_ptm = pty_sethandler(&ptm_ptyfspty);
 	}
+	mutex_exit(&ptyfs_lock);
 	return 0;
 }
 
@@ -360,6 +371,7 @@ ptyfs_unmount(struct mount *mp, int mntflags)
 	if ((error = vflush(mp, 0, flags)) != 0)
 		return error;
 
+	mutex_enter(&ptyfs_lock);
 	ptyfs_count--;
 	if (ptyfs_count == 0) {
 		/* Restore where pty access was pointing */
@@ -371,7 +383,8 @@ ptyfs_unmount(struct mount *mp, int mntflags)
 			TAILQ_REMOVE(&ptyfs_head, pmnt, pmnt_le);
 			break;
 		}
- 	}
+	}
+	mutex_exit(&ptyfs_lock);
 
 	/*
 	 * Finally, throw away the ptyfsmount structure
@@ -501,11 +514,11 @@ SYSCTL_SETUP(ptyfs_sysctl_setup, "ptyfs sysctl")
 {
 
 	sysctl_createv(clog, 0, NULL, NULL,
-		       CTLFLAG_PERMANENT,
-		       CTLTYPE_NODE, "ptyfs",
-		       SYSCTL_DESCR("Pty file system"),
-		       NULL, 0, NULL, 0,
-		       CTL_VFS, 23, CTL_EOL);
+	    CTLFLAG_PERMANENT,
+	    CTLTYPE_NODE, "ptyfs",
+	    SYSCTL_DESCR("Pty file system"),
+	    NULL, 0, NULL, 0,
+	    CTL_VFS, 23, CTL_EOL);
 	/*
 	 * XXX the "23" above could be dynamic, thereby eliminating
 	 * one more instance of the "number to vfs" mapping problem,

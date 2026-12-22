@@ -1,4 +1,4 @@
-# $NetBSD: mi,v 1.1435 2026/11/08 05:14:44 blymn Exp $
+# $NetBSD: mi,v 1.1440 2026/12/20 16:26:19 sjg Exp $
 #
 # Note: don't delete entries from here - mark them as "obsolete" instead.
 ./etc/mtree/set.tests					tests-sys-root
@@ -1438,7 +1438,7 @@
 ./usr/tests/crypto/libcrypto/h_divtest			tests-crypto-tests	compattestfile,atf
 ./usr/tests/crypto/libcrypto/h_dsatest			tests-crypto-tests	compattestfile,atf
 ./usr/tests/crypto/libcrypto/h_ecdhtest			tests-obsolete		obsolete
-./usr/tests/crypto/libcrypto/h_ecdsatest		tests-obsolete		obsolete
+./usr/tests/crypto/libcrypto/h_ecdsatest		tests-crypto-tests	compattestfile,atf
 ./usr/tests/crypto/libcrypto/h_ectest			tests-crypto-tests	compattestfile,atf
 ./usr/tests/crypto/libcrypto/h_enginetest		tests-crypto-tests	compattestfile,atf
 ./usr/tests/crypto/libcrypto/h_evp_test			tests-crypto-tests	compattestfile,atf
@@ -1717,6 +1717,7 @@
 ./usr/tests/fs/zfs					tests-fs-tests		compattestfile,atf
 ./usr/tests/fs/zfs/Atffile				tests-fs-tests		atf,zfs,rump
 ./usr/tests/fs/zfs/Kyuafile				tests-fs-tests		atf,zfs,rump,kyua
+./usr/tests/fs/zfs/t_snapshot				tests-fs-tests		atf,zfs,rump
 ./usr/tests/fs/zfs/t_zpool				tests-fs-tests		atf,zfs,rump
 ./usr/tests/games					tests-games-tests	compattestfile,atf
 ./usr/tests/games/Atffile				tests-games-tests	compattestfile,atf
@@ -3242,6 +3243,7 @@
 ./usr/tests/lib/libc/net/t_getprotoent			tests-lib-tests		compattestfile,atf
 ./usr/tests/lib/libc/net/t_hostent			tests-lib-tests		compattestfile,atf
 ./usr/tests/lib/libc/net/t_if_nametoindex		tests-lib-tests		compattestfile,atf
+./usr/tests/lib/libc/net/t_inet_net			tests-lib-tests		compattestfile,atf
 ./usr/tests/lib/libc/net/t_nsdispatch			tests-lib-tests		compattestfile,atf
 ./usr/tests/lib/libc/net/t_protoent			tests-lib-tests		compattestfile,atf
 ./usr/tests/lib/libc/net/t_servent			tests-lib-tests		compattestfile,atf
@@ -3281,6 +3283,7 @@
 ./usr/tests/lib/libc/regex/data/subtle.in		tests-lib-tests		compattestfile,atf
 ./usr/tests/lib/libc/regex/data/word_bound.in		tests-lib-tests		compattestfile,atf
 ./usr/tests/lib/libc/regex/data/zero.in			tests-lib-tests		compattestfile,atf
+./usr/tests/lib/libc/regex/h_match			tests-lib-tests		compattestfile,atf
 ./usr/tests/lib/libc/regex/h_regex			tests-lib-tests		compattestfile,atf
 ./usr/tests/lib/libc/regex/h_regex_att			tests-obsolete		obsolete
 ./usr/tests/lib/libc/regex/t_exhaust			tests-lib-tests		compattestfile,atf
@@ -6503,6 +6506,8 @@
 ./usr/tests/usr.bin/make/unit-tests/varmod-remember.mk				tests-usr.bin-tests	compattestfile,atf
 ./usr/tests/usr.bin/make/unit-tests/varmod-root.exp				tests-usr.bin-tests	compattestfile,atf
 ./usr/tests/usr.bin/make/unit-tests/varmod-root.mk				tests-usr.bin-tests	compattestfile,atf
+./usr/tests/usr.bin/make/unit-tests/varmod-scope.exp				tests-usr.bin-tests	compattestfile,atf
+./usr/tests/usr.bin/make/unit-tests/varmod-scope.mk				tests-usr.bin-tests	compattestfile,atf
 ./usr/tests/usr.bin/make/unit-tests/varmod-select-words.exp			tests-usr.bin-tests	compattestfile,atf
 ./usr/tests/usr.bin/make/unit-tests/varmod-select-words.mk			tests-usr.bin-tests	compattestfile,atf
 ./usr/tests/usr.bin/make/unit-tests/varmod-shell.exp				tests-usr.bin-tests	compattestfile,atf
@@ -7988,8 +7993,8 @@
 ./usr/tests/usr.sbin/certctl/certs4/DigiCert_Global_Root_CA.pem	tests-usr.sbin-tests	compattestfile,atf
 ./usr/tests/usr.sbin/certctl/certs5			tests-usr.sbin-tests	compattestfile,atf
 ./usr/tests/usr.sbin/certctl/certs5/Comodo_AAA_Services_root.pem	tests-usr.sbin-tests	compattestfile,atf
-./usr/tests/usr.sbin/certctl/certs5/DigiCert_Global_Root_CA.pem	tests-usr.sbin-tests	compattestfile,atf
-./usr/tests/usr.sbin/certctl/certs5/emSign_ECC_Root_CA_-_G3.pem	tests-usr.sbin-tests	compattestfile,atf
+./usr/tests/usr.sbin/certctl/certs5/DigiCert_Global_Root_CA.pem		tests-usr.sbin-tests	compattestfile,atf
+./usr/tests/usr.sbin/certctl/certs5/emSign_ECC_Root_CA_-_G3.pem		tests-usr.sbin-tests	compattestfile,atf
 ./usr/tests/usr.sbin/certctl/t_certctl			tests-usr.sbin-tests	compattestfile,atf
 ./usr/tests/usr.sbin/cpuctl				tests-usr.sbin-tests	compattestfile,atf
 ./usr/tests/usr.sbin/cpuctl/Atffile			tests-usr.sbin-tests	compattestfile,atf

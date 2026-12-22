@@ -1,4 +1,4 @@
-# $NetBSD: t_regex.sh,v 1.1 2012/08/24 20:24:40 jmmv Exp $
+# $NetBSD: t_regex.sh,v 1.5 2026/12/17 01:39:37 riastradh Exp $
 #
 # Copyright (c) 2008 The NetBSD Foundation, Inc.
 # All rights reserved.
@@ -37,16 +37,55 @@ check()
 	atf_check -x "${prog} -er <${data}"
 }
 
+cleanup()
+{
+
+	if [ -f h_regex.core ]; then
+		gdb -batch -ex bt "$(atf_get_srcdir)"/h_regex h_regex.core
+	fi
+}
+
 create_tc()
 {
 	local name="${1}"; shift
 	local descr="${1}"; shift
 
-	atf_test_case "${name}"
+	atf_test_case "${name}" cleanup
 	eval "${name}_head() { atf_set 'descr' '${descr}'; }"
 	eval "${name}_body() { check '${name}'; }"
+	eval "${name}_cleanup() { cleanup '${name}'; }"
 
 	atf_add_test_case "${name}"
+}
+
+multiback_data() {
+    cat << \_EOF 
+'\\B(a|b)[ab]' 20c3836262 1 case,rc=0 rm_so=3 rm_eo=5 (string is 5 bytes)
+'\\B(a|b)[ab]' 20c3836262 1 icase,rc=0 rm_so=3 rm_eo=5 (string is 5 bytes)
+'\\B[ab]' 20c3836262 1 case,rc=0 rm_so=3 rm_eo=4 (string is 5 bytes)
+'\\B(a|b)b' 20c3836262 1 case edge,rc=0 rm_so=3 rm_eo=5 (string is 5 bytes)
+'(a|b)[ab]' 20c3836262 1 case,rc=0 rm_so=3 rm_eo=5 (string is 5 bytes)
+'\\B(a|b)b' 20626262 1 case,rc=0 rm_so=2 rm_eo=4 (string is 4 bytes)
+'\\B[ab]' 0920c3836262206261 1 case edge,rc=0 rm_so=4 rm_eo=5 (string is 9 bytes)
+_EOF
+}
+
+atf_test_case multiback
+multiback_head()
+{
+	atf_set "descr" "Check that moving to the previous multibyte char works"
+}
+
+multiback_body()
+{
+	# for PR/61017
+	OIFS="$IFS"
+	IFS=","
+	prog="$(atf_get_srcdir)/h_match"
+	multiback_data | while read a b; do
+		eval atf_check -o inline:'"$b"\\n' ${prog} $a
+	done
+	IFS="$OIFS"
 }
 
 atf_init_test_cases()
@@ -70,4 +109,6 @@ atf_init_test_cases()
 	create_tc zero "Checks NULs"
 	create_tc word_bound "Checks word boundaries"
 	create_tc regress "Checks various past problems and suspected problems"
+
+	atf_add_test_case multiback
 }

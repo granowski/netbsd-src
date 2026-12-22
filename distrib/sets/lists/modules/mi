@@ -1,4 +1,4 @@
-# $NetBSD: mi,v 1.168 2026/10/19 07:33:45 martin Exp $
+# $NetBSD: mi,v 1.170 2026/12/18 06:00:44 thorpej Exp $
 #
 # Note: don't delete entries from here - mark them as "obsolete" instead.
 #
@@ -19,6 +19,8 @@
 ./@MODULEDIR@/aio/aio.kmod			modules-base-kernel	kmod
 ./@MODULEDIR@/am2315temp			modules-base-kernel	kmod
 ./@MODULEDIR@/am2315temp/am2315temp.kmod	modules-base-kernel	kmod
+./@MODULEDIR@/amigapfs				modules-base-kernel	kmod
+./@MODULEDIR@/amigapfs/amigapfs.kmod		modules-base-kernel	kmod
 ./@MODULEDIR@/amr				base-obsolete		obsolete
 ./@MODULEDIR@/amr/amr.kmod			base-obsolete		obsolete
 ./@MODULEDIR@/apfs				modules-base-kernel	kmod
@@ -145,6 +147,8 @@
 ./@MODULEDIR@/dm/dm.kmod			modules-base-kernel	lvm,kmod
 ./@MODULEDIR@/drvctl				modules-base-kernel	kmod
 ./@MODULEDIR@/drvctl/drvctl.kmod		modules-base-kernel	kmod
+./@MODULEDIR@/ds2413gpio			modules-base-kernel	kmod
+./@MODULEDIR@/ds2413gpio/ds2413gpio.kmod	modules-base-kernel	kmod
 ./@MODULEDIR@/ds2482ow				modules-base-kernel	kmod
 ./@MODULEDIR@/ds2482ow/ds2482ow.kmod		modules-base-kernel	kmod
 ./@MODULEDIR@/ds28e17iic			modules-base-kernel	kmod

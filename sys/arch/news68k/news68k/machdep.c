@@ -1,4 +1,4 @@
-/*	$NetBSD: machdep.c,v 1.144 2026/09/20 10:29:12 tsutsui Exp $	*/
+/*	$NetBSD: machdep.c,v 1.146 2026/12/21 00:03:55 thorpej Exp $	*/
 
 /*
  * Copyright (c) 1988 University of Utah.
@@ -39,7 +39,7 @@
  */
 
 #include <sys/cdefs.h>
-__KERNEL_RCSID(0, "$NetBSD: machdep.c,v 1.144 2026/09/20 10:29:12 tsutsui Exp $");
+__KERNEL_RCSID(0, "$NetBSD: machdep.c,v 1.146 2026/12/21 00:03:55 thorpej Exp $");
 
 #include "opt_ddb.h"
 #include "opt_modular.h"
@@ -48,6 +48,7 @@ __KERNEL_RCSID(0, "$NetBSD: machdep.c,v 1.144 2026/09/20 10:29:12 tsutsui Exp $"
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/buf.h>
+#include <sys/bus.h>
 #include <sys/conf.h>
 #include <sys/kernel.h>
 #include <sys/device.h>
@@ -96,6 +97,9 @@ __KERNEL_RCSID(0, "$NetBSD: machdep.c,v 1.144 2026/09/20 10:29:12 tsutsui Exp $"
 
 #include <news68k/news68k/machid.h>
 #include <news68k/news68k/isr.h>
+
+#include <news68k/dev/nwb225reg.h>
+#include <news68k/dev/popreg.h>
 
 #include "le.h"
 #include "fbbm.h"
@@ -213,18 +217,7 @@ machine_print_model(void (*pr)(const char *, ...)
  */
 SYSCTL_SETUP(sysctl_machdep_setup, "sysctl machdep subtree setup")
 {
-
-	sysctl_createv(clog, 0, NULL, NULL,
-	    CTLFLAG_PERMANENT,
-	    CTLTYPE_NODE, "machdep", NULL,
-	    NULL, 0, NULL, 0,
-	    CTL_MACHDEP, CTL_EOL);
-
-	sysctl_createv(clog, 0, NULL, NULL,
-	    CTLFLAG_PERMANENT,
-	    CTLTYPE_STRUCT, "console_device", NULL,
-	    sysctl_consdev, 0, NULL, sizeof(dev_t),
-	    CTL_MACHDEP, CPU_CONSDEV, CTL_EOL);
+	sysctl_machdep_setup_common(clog);
 }
 
 void
@@ -496,7 +489,7 @@ intrhand_lev4(void)
 extern struct consdev consdev_rom, consdev_zs;
 
 #if NFBBM > 0
-int fbbm_cnattach(void);
+int fbbm_cnattach(bus_addr_t);
 #endif
 #if NKB_KBC > 0
 int kb_kbc_cnattach(void);
@@ -515,9 +508,16 @@ consinit(void)
 
 	switch (dipsw & SW_CONSOLE) {
 	case SW_NWB225:
+	case SW_FBPOP:
 #if NFBBM > 0 && NKB_KBC > 0
 		if (systype == NEWS1700) {
-			if (fbbm_cnattach() == 0) {
+			bus_addr_t addr;
+
+			if ((dipsw & SW_CONSOLE) == SW_NWB225)
+				addr = NWB225_RCONT_BASE;
+			else
+				addr = POPC_BASE;
+			if (fbbm_cnattach(addr) == 0) {
 				(void)kb_kbc_cnattach();
 				break;
 			}

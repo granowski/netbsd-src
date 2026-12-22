@@ -1,4 +1,4 @@
-#	$NetBSD: 3RDPARTY,v 1.2278 2026/11/13 16:43:33 christos Exp $
+#	$NetBSD: 3RDPARTY,v 1.2292 2026/12/20 14:24:48 taca Exp $
 #
 # This file contains a list of the software that has been integrated into
 # NetBSD where we are not the primary maintainer.
@@ -82,11 +82,11 @@ Update date of release in external/bsd/am-utils/man/Makefile (two places).
 
 Package:	Automated Testing Framework (ATF)
 Version:	0.20
-Current Vers:	0.23
+Current Vers:	0.27.1
 Maintainer:	The FreeBSD Foundation
 Archive site:	https://github.com/freebsd/atf/releases
 Home page:	https://github.com/freebsd/atf
-Date:		2025-03.29
+Date:		2026-12-18
 Responsible:	-
 License:	The NetBSD Foundation's license (BSD 2-clause)
 Location:	external/bsd/atf/dist
@@ -436,11 +436,11 @@ Notes:
 
 Package:	expat
 Version:	2.8.5
-Current Vers:	2.10.0
+Current Vers:	2.11.0
 Maintainer:	Expat Project
 Archive Site:	https://github.com/libexpat/libexpat/releases
 Home Page:	http://www.libexpat.org/
-Date:		2026-11-02
+Date:		2026-11-23
 Mailing List:	expat-discuss@libexpat.org
 Responsible:	mrg
 License:	MIT
@@ -572,12 +572,12 @@ Only double-precision addressed at this time.
 
 
 Package:	heimdal
-Version:	7.8.0
+Version:	7.9.0
 Current Vers:	7.8.0
 Maintainer:	Heimdal <heimdal@h5l.org>
 Archive Site:	https://github.com/heimdal/heimdal/releases/
 Home Page:	http://www.h5l.org/
-Date:		2023-06-19
+Date:		2026-12-18
 Mailing List:	heimdal-discuss@sics.se
 Responsible:	joda, lha
 License:	BSD
@@ -691,11 +691,11 @@ among KAME/*BSD, *BSD-current and recent *BSD releases.
 
 Package:	kyua-atf-compat
 Version:	0.1
-Current Vers:	0.14.1
+Current Vers:	0.16.0
 Maintainer:	The FreeBSD Foundation
 Archive site:	https://github.com/freebsd/kyua/releases
 Home page:	https://github.com/freebsd/kyua
-Date:		2025-03-29
+Date:		2026-12-18
 Responsible:	-
 License:	BSD 3-clause
 Location:	external/bsd/kyua-atf-compat/dist
@@ -706,11 +706,11 @@ directory.
 
 Package:	kyua-cli
 Version:	0.7
-Current Vers:	0.14.1
+Current Vers:	0.16.0
 Maintainer:	The FreeBSD Foundation
 Archive site:	https://github.com/freebsd/kyua/releases
 Home page:	https://github.com/freebsd/kyua
-Date:		2025-03-29
+Date:		2026-12-18
 Responsible:	-
 License:	BSD 3-clause
 Location:	external/bsd/kyua-cli/dist
@@ -720,11 +720,11 @@ Use external/bsd/kyua-cli/prepare-import.sh to regenerate the dist/ directory.
 
 Package:	kyua-testers
 Version:	0.1
-Current Vers:	0.14.1
+Current Vers:	0.16.0
 Maintainer:	The FreeBSD Foundation
 Archive site:	https://github.com/freebsd/kyua/releases
 Home page:	https://github.com/freebsd/kyua
-Date:		2025-03-29
+Date:		2026-12-18
 Responsible:	-
 License:	BSD 3-clause
 Location:	external/bsd/kyua-testers/dist
@@ -869,11 +869,11 @@ under src/usr.sbin). We don't use tcpd; that functionality is built
 into inetd. The provided libwrap2netbsd script handles just libwrap.
 
 Package:	Lua
-Version:	Lua 5.4.6
-Current Vers:	Lua 5.4.8/5.5.1
+Version:	Lua 5.4.9
+Current Vers:	Lua 5.4.9/5.5.1
 Maintainer:	PUC Rio
 Home Page:	https://www.lua.org/
-Date:		2026-09-27
+Date:		2026-11-28
 Mailing List:
 Responsible:	mbalmer, lneto, salazar, alnsn
 License:	MIT
@@ -881,16 +881,16 @@ Location:	external/mit/lua/dist
 Notes:
 The default module paths have been changed to not include the current
 working directory '.' to avoid potential security problems.
-All 11 bugfixes listed on http://www.lua.org/bugs.html#5.4.4 as of 2023-04-18
+All bugfixes listed on http://www.lua.org/bugs.html#5.4.9 as of 2026-11-28
 have been applied.
 
 Package:	Lutok
 Version:	0.3
-Current Vers:	0.6.2
+Current Vers:	0.7.1
 Maintainer:	The FreeBSD Foundation
 Archive site:	https://github.com/freebsd/lutok/releases
 Home page:	https://github.com/freebsd/lutok
-Date:		2026-09-27
+Date:		2026-12-13
 Responsible:	-
 License:	BSD 3-clause
 Location:	external/bsd/lutok/dist
@@ -1167,12 +1167,12 @@ markus is very cooperative about it):
 - LIBWRAP support is maintained (now in sshd-session.c)
 
 Package:	OpenSSL
-Version:	1.0.2o/1.1.1t/3.0.17/3.5.7
-Current Vers:	1.0.2zm (zs)/1.1.1zd (zj)/3.0.22/3.5.9/3.6.5/4.0.3
+Version:	1.0.2o/1.1.1t/3.0.17/3.5.10
+Current Vers:	1.0.2zm (zs)/1.1.1zd (zj)/3.0.22/3.5.10/4.0.4/4.1.1
 Maintainer:	The OpenSSL Project
 Archive Site:	https://github.com/openssl/openssl/releases
 Home Page:	http://www.openssl.org/
-Date:		2026-09-30
+Date:		2026-12-17
 Mailing List:	openssl-announce@openssl.org
 Responsible:	christos, mjf, tls, riastradh, spz
 License:	Apache2
@@ -1294,11 +1294,11 @@ now to do a new import.
 
 Package:	Postfix
 Version:	3.11.2
-Current Vers:	3.11.7
+Current Vers:	3.11.8
 Maintainer:	Wietse Venema <wietse@porcupine.org>
 Archive Site:
 Home Page:	https://www.postfix.org/
-Date: 		2026-09-27
+Date: 		2026-11-23
 Mailing List:	postfix-users@postfix.org
 Responsible:	christos
 License:	IBM Public License. See also src/external/ibm-public/postfix/dist.
@@ -1520,12 +1520,12 @@ For the data files, do use external/public-domain/tz/tzdata2netbsd
 Usage is: "cd .../src/external/public-domain/tz && sh tzdata2netbsd ="
 
 Package:	wpa_supplicant/hostapd
-Version:	2.11
-Current Vers:	2.12
+Version:	2.12.2
+Current Vers:	2.12.2
 Maintainer:	Jouni Malinen <jkmaline@cc.hut.fi>
 Archive Site:	http://w1.fi/releases/
 Home Page:	http://w1.fi/wpa_supplicant/
-Date:		2026-09-27
+Date:		2026-12-11
 Mailing List:
 Responsible:	scw, dyoung, christos
 License:	BSD or GPLv2
@@ -1550,11 +1550,11 @@ Remember to run cleantags, and update /usr/src/lib/libz/zlib.pc
 
 Package:	zstd
 Version:	1.5.7
-Current Vers:	1.5.7
+Current Vers:	1.6.0
 Maintainer:	Meta
 Archive Site:	https://github.com/facebook/zstd
 Home Page:	https://github.com/facebook/zstd
-Date: 		2026-09-27
+Date: 		2026-11-24
 Mailing List:
 Responsible:	christos
 License:	BSD (3-clause)/GPLv2
@@ -1606,12 +1606,12 @@ Location:	external/zlib/pigz/dist
 Notes:
 
 Package:	xz
-Version:	5.8.3
-Current Vers:	5.8.4
+Version:	5.8.5
+Current Vers:	5.8.5
 Maintainer:	Lasse Collin <lasse.collin@tukanni.org>
 Archive Site:	http://tukaani.org/xz/
 Home Page:	http://tukaani.org/xz/
-Date: 		2026-09-27
+Date: 		2026-12-05
 Responsible:	joerg
 License:	public-domain
 Location:	external/public-domain/xz/dist

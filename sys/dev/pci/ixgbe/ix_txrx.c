@@ -1,4 +1,4 @@
-/* $NetBSD: ix_txrx.c,v 1.117 2024/06/29 12:11:12 riastradh Exp $ */
+/* $NetBSD: ix_txrx.c,v 1.120 2026/12/18 01:37:39 tls Exp $ */
 
 /******************************************************************************
 
@@ -64,7 +64,7 @@
  */
 
 #include <sys/cdefs.h>
-__KERNEL_RCSID(0, "$NetBSD: ix_txrx.c,v 1.117 2024/06/29 12:11:12 riastradh Exp $");
+__KERNEL_RCSID(0, "$NetBSD: ix_txrx.c,v 1.120 2026/12/18 01:37:39 tls Exp $");
 
 #include "opt_inet.h"
 #include "opt_inet6.h"
@@ -111,7 +111,7 @@ static void          ixgbe_setup_transmit_ring(struct tx_ring *);
 static void          ixgbe_free_transmit_buffers(struct tx_ring *);
 static int           ixgbe_setup_receive_ring(struct rx_ring *);
 static void          ixgbe_free_receive_buffers(struct rx_ring *);
-static void          ixgbe_rx_checksum(u32, struct mbuf *, u32,
+static void          ixgbe_rx_checksum(struct ifnet *, u32, struct mbuf *, u32,
                                        struct ixgbe_hw_stats *);
 static void          ixgbe_refresh_mbufs(struct rx_ring *, int);
 static void          ixgbe_drain(struct ifnet *, struct tx_ring *);
@@ -497,6 +497,7 @@ retry:
 	 */
 	error = ixgbe_tx_ctx_setup(txr, m_head, &cmd_type_len, &olinfo_status);
 	if (__predict_false(error)) {
+		ixgbe_dmamap_unload(txr->txtag, txbuf->map);
 		return (error);
 	}
 
@@ -512,7 +513,6 @@ retry:
 	}
 #endif
 
-	olinfo_status |= IXGBE_ADVTXD_CC;
 	i = txr->next_avail_desc;
 	for (j = 0; j < map->dm_nsegs; j++) {
 		bus_size_t seglen;
@@ -526,6 +526,16 @@ retry:
 		txd->read.buffer_addr = segaddr;
 		txd->read.cmd_type_len = htole32(cmd_type_len | seglen);
 		txd->read.olinfo_status = htole32(olinfo_status);
+
+		/*
+		 * Per 82599 datasheet section 7.2.3.2.4, TSE, VLE, IFCS,
+		 * IDX, CC, POPTS, and PAYLEN are valid only on the first
+		 * descriptor of a multi-descriptor packet; subsequent
+		 * descriptors carry only DTYP_DATA | DCMD_DEXT and length
+		 * (plus EOP | RS on the last descriptor).
+		 */
+		cmd_type_len = IXGBE_ADVTXD_DTYP_DATA | IXGBE_ADVTXD_DCMD_DEXT;
+		olinfo_status = 0;
 
 		if (++i == txr->num_desc)
 			i = 0;
@@ -819,6 +829,38 @@ ixgbe_free_transmit_buffers(struct tx_ring *txr)
 	}
 } /* ixgbe_free_transmit_buffers */
 
+static __inline void
+ixgbe_tx_ehdr(struct mbuf *mp, int *ehdrlenp, u16 *etypep)
+{
+	u16 etype;
+
+	if (__predict_true(mp->m_len >= (int)sizeof(struct ether_vlan_header))) {
+		const struct ether_vlan_header *eh =
+		    mtod(mp, const struct ether_vlan_header *);
+		if (eh->evl_encap_proto == htons(ETHERTYPE_VLAN)) {
+			*ehdrlenp = ETHER_HDR_LEN + ETHER_VLAN_ENCAP_LEN;
+			*etypep = ntohs(eh->evl_proto);
+		} else {
+			*ehdrlenp = ETHER_HDR_LEN;
+			*etypep = ntohs(eh->evl_encap_proto);
+		}
+		return;
+	}
+
+	KASSERT(mp->m_pkthdr.len >= (int)sizeof(struct ether_header));
+	m_copydata(mp, offsetof(struct ether_header, ether_type),
+	    sizeof(etype), &etype);
+	if (etype == htons(ETHERTYPE_VLAN) &&
+	    mp->m_pkthdr.len >= (int)sizeof(struct ether_vlan_header)) {
+		*ehdrlenp = ETHER_HDR_LEN + ETHER_VLAN_ENCAP_LEN;
+		m_copydata(mp, offsetof(struct ether_vlan_header, evl_proto),
+		    sizeof(etype), &etype);
+	} else {
+		*ehdrlenp = ETHER_HDR_LEN;
+	}
+	*etypep = ntohs(etype);
+}
+
 /************************************************************************
  * ixgbe_tx_ctx_setup
  *
@@ -830,25 +872,16 @@ ixgbe_tx_ctx_setup(struct tx_ring *txr, struct mbuf *mp,
 {
 	struct ixgbe_softc               *sc = txr->sc;
 	struct ixgbe_adv_tx_context_desc *TXD;
-	struct ether_vlan_header         *eh;
-#ifdef INET
-	struct ip                        *ip;
-#endif
-#ifdef INET6
-	struct ip6_hdr                   *ip6;
-#endif
+	int                              csum_flags = mp->m_pkthdr.csum_flags;
 	int                              ehdrlen, ip_hlen = 0;
-	int                              offload = TRUE;
 	int                              ctxd = txr->next_avail_desc;
 	u32                              vlan_macip_lens = 0;
 	u32                              type_tucmd_mlhl = 0;
-	u16                              vtag = 0;
 	u16                              etype;
-	u8                               ipproto = 0;
-	char                             *l3d;
+	bool                             offload;
 
 	/* First check if TSO is to be used */
-	if (mp->m_pkthdr.csum_flags & (M_CSUM_TSOv4 | M_CSUM_TSOv6)) {
+	if ((csum_flags & (M_CSUM_TSOv4 | M_CSUM_TSOv6)) != 0) {
 		int rv = ixgbe_tso_setup(txr, mp, cmd_type_len, olinfo_status);
 
 		if (rv != 0)
@@ -856,8 +889,7 @@ ixgbe_tx_ctx_setup(struct tx_ring *txr, struct mbuf *mp,
 		return rv;
 	}
 
-	if ((mp->m_pkthdr.csum_flags & M_CSUM_OFFLOAD) == 0)
-		offload = FALSE;
+	offload = (csum_flags & M_CSUM_OFFLOAD) != 0;
 
 	/* Indicate the whole packet as payload when not doing TSO */
 	*olinfo_status |= mp->m_pkthdr.len << IXGBE_ADVTXD_PAYLEN_SHIFT;
@@ -868,10 +900,9 @@ ixgbe_tx_ctx_setup(struct tx_ring *txr, struct mbuf *mp,
 	 * we need to make one even if not doing offloads.
 	 */
 	if (vlan_has_tag(mp)) {
-		vtag = htole16(vlan_get_tag(mp));
-		vlan_macip_lens |= (vtag << IXGBE_ADVTXD_VLAN_SHIFT);
-	} else if (!(txr->sc->feat_en & IXGBE_FEATURE_NEEDS_CTXD) &&
-	           (offload == FALSE))
+		vlan_macip_lens |=
+		    ((u32)vlan_get_tag(mp) << IXGBE_ADVTXD_VLAN_SHIFT);
+	} else if (!(sc->feat_en & IXGBE_FEATURE_NEEDS_CTXD) && !offload)
 		return (0);
 
 	/*
@@ -879,87 +910,49 @@ ixgbe_tx_ctx_setup(struct tx_ring *txr, struct mbuf *mp,
 	 * Jump over vlan headers if already present,
 	 * helpful for QinQ too.
 	 */
-	KASSERT(mp->m_len >= offsetof(struct ether_vlan_header, evl_tag));
-	eh = mtod(mp, struct ether_vlan_header *);
-	if (eh->evl_encap_proto == htons(ETHERTYPE_VLAN)) {
-		KASSERT(mp->m_len >= sizeof(struct ether_vlan_header));
-		etype = ntohs(eh->evl_proto);
-		ehdrlen = ETHER_HDR_LEN + ETHER_VLAN_ENCAP_LEN;
-	} else {
-		etype = ntohs(eh->evl_encap_proto);
-		ehdrlen = ETHER_HDR_LEN;
+	ixgbe_tx_ehdr(mp, &ehdrlen, &etype);
+	if (etype != ETHERTYPE_IP && etype != ETHERTYPE_IPV6) {
+		offload = false;
+		if (!vlan_has_tag(mp) &&
+		    !(sc->feat_en & IXGBE_FEATURE_NEEDS_CTXD))
+			return (0);
 	}
 
 	/* Set the ether header length */
 	vlan_macip_lens |= ehdrlen << IXGBE_ADVTXD_MACLEN_SHIFT;
 
-	if (offload == FALSE)
+	if (!offload)
 		goto no_offloads;
 
-	/*
-	 * If the first mbuf only includes the ethernet header,
-	 * jump to the next one
-	 * XXX: This assumes the stack splits mbufs containing headers
-	 *      on header boundaries
-	 * XXX: And assumes the entire IP header is contained in one mbuf
-	 */
-	if (mp->m_len == ehdrlen && mp->m_next)
-		l3d = mtod(mp->m_next, char *);
-	else
-		l3d = mtod(mp, char *) + ehdrlen;
-
-	switch (etype) {
-#ifdef INET
-	case ETHERTYPE_IP:
-		ip = (struct ip *)(l3d);
-		ip_hlen = ip->ip_hl << 2;
-		ipproto = ip->ip_p;
+	if ((csum_flags & (M_CSUM_IPv4 | M_CSUM_TCPv4 | M_CSUM_UDPv4)) != 0) {
+		ip_hlen = M_CSUM_DATA_IPv4_IPHL(mp->m_pkthdr.csum_data);
 		type_tucmd_mlhl |= IXGBE_ADVTXD_TUCMD_IPV4;
-		KASSERT((mp->m_pkthdr.csum_flags & M_CSUM_IPv4) == 0 ||
-		    ip->ip_sum == 0);
-		break;
-#endif
-#ifdef INET6
-	case ETHERTYPE_IPV6:
-		ip6 = (struct ip6_hdr *)(l3d);
-		ip_hlen = sizeof(struct ip6_hdr);
-		ipproto = ip6->ip6_nxt;
+		if ((csum_flags & M_CSUM_IPv4) != 0)
+			*olinfo_status |= IXGBE_ADVTXD_POPTS_IXSM;
+		if ((csum_flags & M_CSUM_TCPv4) != 0) {
+			type_tucmd_mlhl |= IXGBE_ADVTXD_TUCMD_L4T_TCP;
+			*olinfo_status |= IXGBE_ADVTXD_POPTS_TXSM;
+		} else if ((csum_flags & M_CSUM_UDPv4) != 0) {
+			type_tucmd_mlhl |= IXGBE_ADVTXD_TUCMD_L4T_UDP;
+			*olinfo_status |= IXGBE_ADVTXD_POPTS_TXSM;
+		}
+	} else if ((csum_flags & (M_CSUM_TCPv6 | M_CSUM_UDPv6)) != 0) {
+		ip_hlen = M_CSUM_DATA_IPv6_IPHL(mp->m_pkthdr.csum_data);
 		type_tucmd_mlhl |= IXGBE_ADVTXD_TUCMD_IPV6;
-		break;
-#endif
-	default:
-		offload = false;
-		break;
+		if ((csum_flags & M_CSUM_TCPv6) != 0) {
+			type_tucmd_mlhl |= IXGBE_ADVTXD_TUCMD_L4T_TCP;
+			*olinfo_status |= IXGBE_ADVTXD_POPTS_TXSM;
+		} else {
+			type_tucmd_mlhl |= IXGBE_ADVTXD_TUCMD_L4T_UDP;
+			*olinfo_status |= IXGBE_ADVTXD_POPTS_TXSM;
+		}
 	}
 
-	if ((mp->m_pkthdr.csum_flags & M_CSUM_IPv4) != 0)
-		*olinfo_status |= IXGBE_TXD_POPTS_IXSM << 8;
+	if (__predict_false(ip_hlen < 0 || ip_hlen > 511 ||
+	    ehdrlen + ip_hlen > mp->m_pkthdr.len))
+		return (EINVAL);
 
 	vlan_macip_lens |= ip_hlen;
-
-	/* No support for offloads for non-L4 next headers */
-	switch (ipproto) {
-	case IPPROTO_TCP:
-		if (mp->m_pkthdr.csum_flags &
-		    (M_CSUM_TCPv4 | M_CSUM_TCPv6))
-			type_tucmd_mlhl |= IXGBE_ADVTXD_TUCMD_L4T_TCP;
-		else
-			offload = false;
-		break;
-	case IPPROTO_UDP:
-		if (mp->m_pkthdr.csum_flags &
-		    (M_CSUM_UDPv4 | M_CSUM_UDPv6))
-			type_tucmd_mlhl |= IXGBE_ADVTXD_TUCMD_L4T_UDP;
-		else
-			offload = false;
-		break;
-	default:
-		offload = false;
-		break;
-	}
-
-	if (offload) /* Insert L4 checksum into data descriptors */
-		*olinfo_status |= IXGBE_TXD_POPTS_TXSM << 8;
 
 no_offloads:
 	type_tucmd_mlhl |= IXGBE_ADVTXD_DCMD_DEXT | IXGBE_ADVTXD_DTYP_CTXT;
@@ -978,6 +971,9 @@ no_offloads:
 		ctxd = 0;
 	txr->next_avail_desc = ctxd;
 	--txr->tx_avail;
+	/* 82598 has a 4-bit IDX field (MSB reserved 0) and no CC bit */
+	if (sc->hw.mac.type != ixgbe_mac_82598EB)
+		*olinfo_status |= IXGBE_ADVTXD_CC;
 
 	return (0);
 } /* ixgbe_tx_ctx_setup */
@@ -992,82 +988,132 @@ static int
 ixgbe_tso_setup(struct tx_ring *txr, struct mbuf *mp, u32 *cmd_type_len,
     u32 *olinfo_status)
 {
+	struct ixgbe_softc               *sc = txr->sc;
 	struct ixgbe_adv_tx_context_desc *TXD;
-	struct ether_vlan_header         *eh;
-#ifdef INET6
-	struct ip6_hdr                   *ip6;
-#endif
-#ifdef INET
-	struct ip                        *ip;
-#endif
 	struct tcphdr                    *th;
-	int                              ctxd, ehdrlen, ip_hlen, tcp_hlen;
+	int                              ctxd, ehdrlen, hlen, ip_hlen, tcp_hlen;
+	int                              max_hlen, wire_hlen;
 	u32                              vlan_macip_lens = 0;
 	u32                              type_tucmd_mlhl = 0;
 	u32                              mss_l4len_idx = 0, paylen;
-	u16                              vtag = 0, eh_type;
+	u16                              etype;
 
 	/*
 	 * Determine where frame payload starts.
-	 * Jump over vlan headers if already present
+	 * Jump over vlan headers if already present.
 	 */
-	eh = mtod(mp, struct ether_vlan_header *);
-	if (eh->evl_encap_proto == htons(ETHERTYPE_VLAN)) {
-		ehdrlen = ETHER_HDR_LEN + ETHER_VLAN_ENCAP_LEN;
-		eh_type = eh->evl_proto;
-	} else {
-		ehdrlen = ETHER_HDR_LEN;
-		eh_type = eh->evl_encap_proto;
-	}
+	ixgbe_tx_ehdr(mp, &ehdrlen, &etype);
 
-	switch (ntohs(eh_type)) {
+	if ((mp->m_pkthdr.csum_flags & M_CSUM_TSOv4) != 0) {
 #ifdef INET
-	case ETHERTYPE_IP:
-		ip = (struct ip *)(mp->m_data + ehdrlen);
-		if (ip->ip_p != IPPROTO_TCP)
-			return (ENXIO);
-		ip->ip_sum = 0;
-		ip_hlen = ip->ip_hl << 2;
-		th = (struct tcphdr *)((char *)ip + ip_hlen);
-		th->th_sum = in_cksum_phdr(ip->ip_src.s_addr,
-		    ip->ip_dst.s_addr, htons(IPPROTO_TCP));
+		if (__predict_false(etype != ETHERTYPE_IP))
+			return (EINVAL);
+		ip_hlen = M_CSUM_DATA_IPv4_IPHL(mp->m_pkthdr.csum_data);
+		hlen = ehdrlen + ip_hlen;
+		if (__predict_false(mp->m_pkthdr.len <
+		    hlen + (int)sizeof(struct tcphdr)))
+			return (EINVAL);
+
+		if (__predict_false(mp->m_len <
+		    hlen + (int)sizeof(struct tcphdr))) {
+			struct ip iphdr;
+			struct tcphdr thdr;
+
+			m_copydata(mp, ehdrlen, sizeof(iphdr), &iphdr);
+			m_copydata(mp, hlen, sizeof(thdr), &thdr);
+			iphdr.ip_len = 0;
+			iphdr.ip_sum = 0;
+			m_copyback(mp, ehdrlen + offsetof(struct ip, ip_len),
+			    sizeof(iphdr.ip_len), &iphdr.ip_len);
+			m_copyback(mp, ehdrlen + offsetof(struct ip, ip_sum),
+			    sizeof(iphdr.ip_sum), &iphdr.ip_sum);
+			thdr.th_sum = in_cksum_phdr(iphdr.ip_src.s_addr,
+			    iphdr.ip_dst.s_addr, htons(IPPROTO_TCP));
+			m_copyback(mp, hlen + offsetof(struct tcphdr, th_sum),
+			    sizeof(thdr.th_sum), &thdr.th_sum);
+			tcp_hlen = thdr.th_off << 2;
+		} else {
+			struct ip *ip = (struct ip *)(mtod(mp, char *) +
+			    ehdrlen);
+			th = (struct tcphdr *)(mtod(mp, char *) + hlen);
+			ip->ip_len = 0;
+			ip->ip_sum = 0;
+			th->th_sum = in_cksum_phdr(ip->ip_src.s_addr,
+			    ip->ip_dst.s_addr, htons(IPPROTO_TCP));
+			tcp_hlen = th->th_off << 2;
+		}
 		type_tucmd_mlhl |= IXGBE_ADVTXD_TUCMD_IPV4;
 		/* Tell transmit desc to also do IPv4 checksum. */
-		*olinfo_status |= IXGBE_TXD_POPTS_IXSM << 8;
-		break;
+		*olinfo_status |= IXGBE_ADVTXD_POPTS_IXSM;
+#else
+		return (EINVAL);
 #endif
+	} else if ((mp->m_pkthdr.csum_flags & M_CSUM_TSOv6) != 0) {
 #ifdef INET6
-	case ETHERTYPE_IPV6:
-		ip6 = (struct ip6_hdr *)(mp->m_data + ehdrlen);
-		/* XXX-BZ For now we do not pretend to support ext. hdrs. */
-		if (ip6->ip6_nxt != IPPROTO_TCP)
-			return (ENXIO);
-		ip_hlen = sizeof(struct ip6_hdr);
-		ip6 = (struct ip6_hdr *)(mp->m_data + ehdrlen);
-		th = (struct tcphdr *)((char *)ip6 + ip_hlen);
-		th->th_sum = in6_cksum_phdr(&ip6->ip6_src,
-		    &ip6->ip6_dst, 0, htonl(IPPROTO_TCP));
+		if (__predict_false(etype != ETHERTYPE_IPV6))
+			return (EINVAL);
+		ip_hlen = M_CSUM_DATA_IPv6_IPHL(mp->m_pkthdr.csum_data);
+		hlen = ehdrlen + ip_hlen;
+		if (__predict_false(mp->m_pkthdr.len <
+		    hlen + (int)sizeof(struct tcphdr)))
+			return (EINVAL);
+
+		if (__predict_false(mp->m_len <
+		    hlen + (int)sizeof(struct tcphdr))) {
+			struct ip6_hdr ip6hdr;
+			struct tcphdr thdr;
+
+			m_copydata(mp, ehdrlen, sizeof(ip6hdr), &ip6hdr);
+			m_copydata(mp, hlen, sizeof(thdr), &thdr);
+			ip6hdr.ip6_plen = 0;
+			m_copyback(mp,
+			    ehdrlen + offsetof(struct ip6_hdr, ip6_plen),
+			    sizeof(ip6hdr.ip6_plen), &ip6hdr.ip6_plen);
+			thdr.th_sum = in6_cksum_phdr(&ip6hdr.ip6_src,
+			    &ip6hdr.ip6_dst, 0, htonl(IPPROTO_TCP));
+			m_copyback(mp, hlen + offsetof(struct tcphdr, th_sum),
+			    sizeof(thdr.th_sum), &thdr.th_sum);
+			tcp_hlen = thdr.th_off << 2;
+		} else {
+			struct ip6_hdr *ip6 =
+			    (struct ip6_hdr *)(mtod(mp, char *) + ehdrlen);
+			th = (struct tcphdr *)(mtod(mp, char *) + hlen);
+			ip6->ip6_plen = 0;
+			th->th_sum = in6_cksum_phdr(&ip6->ip6_src,
+			    &ip6->ip6_dst, 0, htonl(IPPROTO_TCP));
+			tcp_hlen = th->th_off << 2;
+		}
 		type_tucmd_mlhl |= IXGBE_ADVTXD_TUCMD_IPV6;
-		break;
+#else
+		return (EINVAL);
 #endif
-	default:
-		panic("%s: CSUM_TSO but no supported IP version (0x%04x)",
-		    __func__, ntohs(eh_type));
-		break;
+	} else {
+		return (EINVAL);
 	}
+
+	/*
+	 * 82598 fetches TSO prototype headers into a 240-byte on-chip buffer;
+	 * 82599 and later allow up to 512 bytes (including hardware VLAN tag).
+	 */
+	max_hlen = (sc->hw.mac.type == ixgbe_mac_82598EB) ? 240 : 512;
+	wire_hlen = hlen + tcp_hlen +
+	    (vlan_has_tag(mp) ? ETHER_VLAN_ENCAP_LEN : 0);
+	if (__predict_false(ip_hlen < 0 ||
+	    tcp_hlen < (int)sizeof(struct tcphdr) ||
+	    wire_hlen > max_hlen ||
+	    mp->m_pkthdr.len < hlen + tcp_hlen))
+		return (EINVAL);
 
 	ctxd = txr->next_avail_desc;
 	TXD = (struct ixgbe_adv_tx_context_desc *)&txr->tx_base[ctxd];
 
-	tcp_hlen = th->th_off << 2;
-
 	/* This is used in the transmit desc in encap */
-	paylen = mp->m_pkthdr.len - ehdrlen - ip_hlen - tcp_hlen;
+	paylen = mp->m_pkthdr.len - hlen - tcp_hlen;
 
 	/* VLAN MACLEN IPLEN */
 	if (vlan_has_tag(mp)) {
-		vtag = htole16(vlan_get_tag(mp));
-		vlan_macip_lens |= (vtag << IXGBE_ADVTXD_VLAN_SHIFT);
+		vlan_macip_lens |=
+		    ((u32)vlan_get_tag(mp) << IXGBE_ADVTXD_VLAN_SHIFT);
 	}
 
 	vlan_macip_lens |= ehdrlen << IXGBE_ADVTXD_MACLEN_SHIFT;
@@ -1092,7 +1138,9 @@ ixgbe_tso_setup(struct tx_ring *txr, struct mbuf *mp, u32 *cmd_type_len,
 	txr->tx_avail--;
 	txr->next_avail_desc = ctxd;
 	*cmd_type_len |= IXGBE_ADVTXD_DCMD_TSE;
-	*olinfo_status |= IXGBE_TXD_POPTS_TXSM << 8;
+	if (sc->hw.mac.type != ixgbe_mac_82598EB)
+		*olinfo_status |= IXGBE_ADVTXD_CC;
+	*olinfo_status |= IXGBE_ADVTXD_POPTS_TXSM;
 	*olinfo_status |= paylen << IXGBE_ADVTXD_PAYLEN_SHIFT;
 	IXGBE_EVC_ADD(&txr->tso_tx, 1);
 
@@ -1924,7 +1972,8 @@ ixgbe_rxeof(struct ix_queue *que)
 
 		len = le16toh(cur->wb.upper.length);
 		ptype = le32toh(cur->wb.lower.lo_dword.data) &
-		    IXGBE_RXDADV_PKTTYPE_MASK;
+		    ((sc->hw.mac.type >= ixgbe_mac_X550) ?
+		     IXGBE_RXDADV_PKTTYPE_MASK_EX : IXGBE_RXDADV_PKTTYPE_MASK);
 		eop = ((staterr & IXGBE_RXD_STAT_EOP) != 0);
 
 		/* Make sure bad packets are discarded */
@@ -2102,8 +2151,8 @@ ixgbe_rxeof(struct ix_queue *que)
 			if (vtag) {
 				vlan_set_tag(sendmp, vtag);
 			}
-			if ((ifp->if_capenable & IFCAP_RXCSUM) != 0) {
-				ixgbe_rx_checksum(staterr, sendmp, ptype,
+			if (ifp->if_csum_flags_rx != 0) {
+				ixgbe_rx_checksum(ifp, staterr, sendmp, ptype,
 				   &sc->stats.pf);
 			}
 
@@ -2221,39 +2270,114 @@ next_desc:
  *   doesn't spend time verifying the checksum.
  ************************************************************************/
 static void
-ixgbe_rx_checksum(u32 staterr, struct mbuf * mp, u32 ptype,
+ixgbe_rx_checksum(struct ifnet *ifp, u32 staterr, struct mbuf *mp, u32 ptype,
     struct ixgbe_hw_stats *stats)
 {
+	int  csum_flags_rx = ifp->if_csum_flags_rx;
 	u16  status = (u16)staterr;
 	u8   errors = (u8)(staterr >> 24);
-#if 0
-	bool sctp = false;
+	bool ptype_known = ((ptype & IXGBE_RXDADV_PKTTYPE_ETQF) == 0);
+	bool sctp = ptype_known &&
+	    ((ptype & IXGBE_RXDADV_PKTTYPE_SCTP) != 0);
 
-	if ((ptype & IXGBE_RXDADV_PKTTYPE_ETQF) == 0 &&
-	    (ptype & IXGBE_RXDADV_PKTTYPE_SCTP) != 0)
-		sctp = true;
-#endif
+	if (__predict_false(ptype_known &&
+	    (ptype & IXGBE_RXDADV_PKTTYPE_TUNNEL) != 0)) {
+		/*
+		 * On X550, PKTTYPE, IPCS/IPE, and L4CS/TCPE describe the
+		 * inner headers of NVGRE/VXLAN frames; only OUTERIPCS /
+		 * OUTERIPER applies to the outer IPv4 header seen by ip_input.
+		 */
+		if ((status & IXGBE_RXD_STAT_OUTERIPCS) != 0 &&
+		    (csum_flags_rx & M_CSUM_IPv4) != 0) {
+			IXGBE_EVC_ADD(&stats->ipcs, 1);
+			if (__predict_true((staterr &
+			    IXGBE_RXDADV_ERR_OUTERIPER) == 0)) {
+				mp->m_pkthdr.csum_flags |= M_CSUM_IPv4;
+			} else {
+				IXGBE_EVC_ADD(&stats->ipcs_bad, 1);
+				mp->m_pkthdr.csum_flags |=
+				    M_CSUM_IPv4 | M_CSUM_IPv4_BAD;
+			}
+		}
+		return;
+	}
 
-	/* IPv4 checksum */
-	if (status & IXGBE_RXD_STAT_IPCS) {
-		IXGBE_EVC_ADD(&stats->ipcs, 1);
-		if (!(errors & IXGBE_RXD_ERR_IPE)) {
+	/* IPv4 header checksum */
+	if ((status & IXGBE_RXD_STAT_IPCS) != 0 &&
+	    (csum_flags_rx & M_CSUM_IPv4) != 0) {
+		if (__predict_true((errors & IXGBE_RXD_ERR_IPE) == 0)) {
 			/* IP Checksum Good */
-			mp->m_pkthdr.csum_flags = M_CSUM_IPv4;
-		} else {
+			IXGBE_EVC_ADD(&stats->ipcs, 1);
+			mp->m_pkthdr.csum_flags |= M_CSUM_IPv4;
+		} else if ((status & IXGBE_RXD_STAT_L4CS) != 0) {
+			/*
+			 * 82599 Erratum #66: IPE might be falsely reported on
+			 * fragmented IPv4 packets (where L4CS is clear). Only
+			 * flag M_CSUM_IPv4_BAD directly when L4CS is set;
+			 * otherwise leave M_CSUM_IPv4 unset so the stack
+			 * re-verifies the header checksum in software.
+			 */
+			IXGBE_EVC_ADD(&stats->ipcs, 1);
 			IXGBE_EVC_ADD(&stats->ipcs_bad, 1);
-			mp->m_pkthdr.csum_flags = M_CSUM_IPv4|M_CSUM_IPv4_BAD;
+			mp->m_pkthdr.csum_flags |=
+			    M_CSUM_IPv4 | M_CSUM_IPv4_BAD;
 		}
 	}
-	/* TCP/UDP/SCTP checksum */
-	if (status & IXGBE_RXD_STAT_L4CS) {
-		IXGBE_EVC_ADD(&stats->l4cs, 1);
-		int type = M_CSUM_TCPv4|M_CSUM_TCPv6|M_CSUM_UDPv4|M_CSUM_UDPv6;
-		if (!(errors & IXGBE_RXD_ERR_TCPE)) {
+
+	/* TCP/UDP checksum */
+	if ((status & IXGBE_RXD_STAT_L4CS) != 0 && !sctp) {
+		int l4_mask = M_CSUM_TCPv4 | M_CSUM_TCPv6 |
+		    M_CSUM_UDPv4 | M_CSUM_UDPv6;
+
+		if (ptype_known) {
+			if ((ptype & IXGBE_RXDADV_PKTTYPE_TCP) != 0)
+				l4_mask &= M_CSUM_TCPv4 | M_CSUM_TCPv6;
+			else if ((ptype & IXGBE_RXDADV_PKTTYPE_UDP) != 0)
+				l4_mask &= M_CSUM_UDPv4 | M_CSUM_UDPv6;
+
+			if ((ptype & (IXGBE_RXDADV_PKTTYPE_IPV6 |
+			    IXGBE_RXDADV_PKTTYPE_IPV6_EX)) == 0 &&
+			    (ptype & (IXGBE_RXDADV_PKTTYPE_IPV4 |
+			    IXGBE_RXDADV_PKTTYPE_IPV4_EX)) != 0)
+				l4_mask &= M_CSUM_TCPv4 | M_CSUM_UDPv4;
+			else if ((ptype & (IXGBE_RXDADV_PKTTYPE_IPV4 |
+			    IXGBE_RXDADV_PKTTYPE_IPV4_EX)) == 0 &&
+			    (ptype & (IXGBE_RXDADV_PKTTYPE_IPV6 |
+			    IXGBE_RXDADV_PKTTYPE_IPV6_EX)) != 0)
+				l4_mask &= M_CSUM_TCPv6 | M_CSUM_UDPv6;
+		} else if ((status & IXGBE_RXD_STAT_UDPCS) != 0) {
+			l4_mask &= M_CSUM_UDPv4 | M_CSUM_UDPv6;
+		}
+
+		int type = csum_flags_rx & l4_mask;
+		if (type == 0)
+			return;
+
+		if (__predict_true((errors & IXGBE_RXD_ERR_TCPE) == 0)) {
+			IXGBE_EVC_ADD(&stats->l4cs, 1);
 			mp->m_pkthdr.csum_flags |= type;
 		} else {
-			IXGBE_EVC_ADD(&stats->l4cs_bad, 1);
-			mp->m_pkthdr.csum_flags |= type | M_CSUM_TCP_UDP_BAD;
+			/*
+			 * 82599 Erratum #43: L4E (TCPE) is reported on
+			 * received IPv4/UDP packets with a zero UDP checksum.
+			 * Leave M_CSUM_UDPv4 unset on IPv4/UDP L4E frames so
+			 * the stack/packet-filter checks uh_sum == 0 or
+			 * verifies the checksum in software.
+			 */
+			bool ipv4_udp =
+			    ((status & IXGBE_RXD_STAT_UDPCS) != 0 ||
+			     (ptype_known &&
+			      (ptype & IXGBE_RXDADV_PKTTYPE_UDP) != 0)) &&
+			    ((status & IXGBE_RXD_STAT_IPCS) != 0 ||
+			     (ptype_known &&
+			      (ptype & (IXGBE_RXDADV_PKTTYPE_IPV4 |
+			       IXGBE_RXDADV_PKTTYPE_IPV4_EX)) != 0));
+			if (!ipv4_udp) {
+				IXGBE_EVC_ADD(&stats->l4cs, 1);
+				IXGBE_EVC_ADD(&stats->l4cs_bad, 1);
+				mp->m_pkthdr.csum_flags |=
+				    type | M_CSUM_TCP_UDP_BAD;
+			}
 		}
 	}
 } /* ixgbe_rx_checksum */

@@ -1,4 +1,4 @@
-/* $NetBSD: bwfm.c,v 1.37 2026/02/20 12:05:51 jmcneill Exp $ */
+/* $NetBSD: bwfm.c,v 1.52 2026/12/21 22:49:45 jmcneill Exp $ */
 /* $OpenBSD: bwfm.c,v 1.5 2017/10/16 22:27:16 patrick Exp $ */
 /*
  * Copyright (c) 2010-2016 Broadcom Corporation
@@ -17,6 +17,9 @@
  * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 
+#include "opt_efi.h"
+#include "efi.h"
+
 #include <sys/param.h>
 #include <sys/types.h>
 
@@ -29,6 +32,7 @@
 #include <sys/socket.h>
 #include <sys/systm.h>
 #include <sys/workqueue.h>
+#include <sys/cpu.h>
 
 #include <net/bpf.h>
 #include <net/if.h>
@@ -44,6 +48,16 @@
 
 #include <dev/ic/bwfmreg.h>
 #include <dev/ic/bwfmvar.h>
+
+#if defined(EFI_RUNTIME) && NEFI > 0
+#define EFI_NVRAM
+#endif
+
+#ifdef EFI_NVRAM
+#include <dev/efivar.h>
+#define EFI_NVRAM_GUID	{ 0x74b00bd9, 0x805a, 0x4d61, 0xb5, 0x1f, { 0x43, 0x26, 0x81, 0x23, 0xd1, 0x13 } }
+#define EFI_NVRAM_VAR	u"nvram"
+#endif
 
 /* #define BWFM_DEBUG */
 #ifdef BWFM_DEBUG
@@ -243,6 +257,47 @@ bwfm_firmware_context_init(struct bwfm_firmware_context * const ctx,
 	ctx->ctx_req = req | BWFM_FWREQ(BWFM_FILETYPE_UCODE);
 }
 
+#ifdef EFI_NVRAM
+static void
+bwfm_firmware_read_nvram_efi(struct bwfm_softc * const sc,
+    struct bwfm_firmware_context *ctx)
+{
+	const unsigned ftype = BWFM_FILETYPE_NVRAM;
+	struct uuid vendor = EFI_NVRAM_GUID;
+	u_long size;
+	int error;
+	void *buf;
+	u_long bufsize;
+
+	KASSERT(ctx->ctx_file[ftype].ctx_f_data == NULL);
+
+	size = 0;
+	error = efi_get_variable(EFI_NVRAM_VAR, &vendor, NULL, &size, NULL);
+	if (error != ERANGE || size == 0) {
+		aprint_verbose_dev(sc->sc_dev,
+		    "No %s in EFI variable store (error %d, size %lu)\n",
+		    bwfm_firmware_filetypes[ftype].description, error, size);
+		return;
+	}
+
+	aprint_verbose_dev(sc->sc_dev, "Found %s in EFI variable store\n",
+	    bwfm_firmware_filetypes[ftype].description);
+
+	bufsize = size;
+	buf = kmem_alloc(bufsize, KM_SLEEP);
+	error = efi_get_variable(EFI_NVRAM_VAR, &vendor, NULL, &size, buf);
+	if (error != 0) {
+		device_printf(sc->sc_dev, "Failed to get nvram from EFI: %d\n",
+		    error);
+		kmem_free(buf, bufsize);
+		return;
+	}
+
+	ctx->ctx_file[ftype].ctx_f_data = buf;
+	ctx->ctx_file[ftype].ctx_f_size = size;
+}
+#endif
+
 bool
 bwfm_firmware_open(struct bwfm_softc * const sc,
     const struct bwfm_firmware_selector * const fwtab,
@@ -275,8 +330,16 @@ bwfm_firmware_open(struct bwfm_softc * const sc,
 	 * either required or optional.
 	 */
 	for (i = 0; i < BWFM_NFILETYPES; i++) {
-		if (ctx->ctx_req & (BWFM_FWREQ(i) | BWFM_FWOPT(i)))
+		if (ctx->ctx_req & (BWFM_FWREQ(i) | BWFM_FWOPT(i))) {
 			bwfm_firmware_read_file(sc, fwp, ctx, i);
+		}
+#ifdef EFI_NVRAM
+		if ((ctx->ctx_req & BWFM_FWREQ(i)) &&
+		    ctx->ctx_file[i].ctx_f_data == NULL &&
+		    i == BWFM_FILETYPE_NVRAM) {
+			bwfm_firmware_read_nvram_efi(sc, ctx);
+		}
+#endif
 		if ((ctx->ctx_req & BWFM_FWREQ(i)) &&
 		    ctx->ctx_file[i].ctx_f_data == NULL) {
 			aprint_error_dev(sc->sc_dev,
@@ -321,6 +384,74 @@ bwfm_firmware_description(unsigned int const which)
 	KASSERT(which < BWFM_NFILETYPES);
 
 	return bwfm_firmware_filetypes[which].description;
+}
+
+static int
+bwfm_sysctl_txrate(SYSCTLFN_ARGS)
+{
+	struct sysctlnode node = *rnode;
+	struct bwfm_softc *sc = (struct bwfm_softc *)node.sysctl_data;
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ieee80211_node *ni = ic->ic_bss;
+	struct bwfm_sta_info sta;
+	uint32_t txrate;
+
+	memset(&sta, 0, sizeof(sta));
+	memcpy(&sta, ni->ni_macaddr, sizeof(ni->ni_macaddr));
+
+	if (bwfm_fwvar_var_get_data(sc, "sta_info", &sta, sizeof(sta)) ||
+	    !IEEE80211_ADDR_EQ(ni->ni_macaddr, sta.ea) ||
+	    le16toh(sta.ver) < 3 ||
+	    (le32toh(sta.flags) & BWFM_STA_SCBSTATS) == 0 ||
+	    le32toh(sta.tx_rate) == 0xffffffff) {
+		txrate = 0;
+	} else {
+		txrate = le32toh(sta.tx_rate) / 500;
+	}
+
+	node.sysctl_data = &txrate;
+	return sysctl_lookup(SYSCTLFN_CALL(&node));
+}
+
+static void
+bwfm_sysctl_attach(struct bwfm_softc *sc)
+{
+	const struct sysctlnode *rnode;
+	int error;
+
+	/* hw.bwfm# */
+	error = sysctl_createv(&sc->sc_sysctllog, 0, NULL, &rnode,
+	    0, CTLTYPE_NODE, DEVNAME(sc),
+	    SYSCTL_DESCR("bwfm device info"),
+	    NULL, 0, NULL, 0, CTL_HW, CTL_CREATE, CTL_EOL);
+	if (error) {
+		goto fail;
+	}
+
+	/* hw.bwfm#.cap */
+	error = sysctl_createv(&sc->sc_sysctllog, 0, &rnode, NULL,
+	    CTLFLAG_READONLY, CTLTYPE_STRING, "cap",
+	    SYSCTL_DESCR("firmware capabilities"),
+	    NULL, 0, sc->sc_fwcaps, BWFM_DCMD_MEDLEN,
+	    CTL_CREATE, CTL_EOL);
+	if (error) {
+		goto fail;
+	}
+
+	/* hw.bwfm#.txrate */
+	error = sysctl_createv(&sc->sc_sysctllog, 0, &rnode, NULL,
+	    CTLFLAG_READONLY, CTLTYPE_INT, "txrate",
+	    SYSCTL_DESCR("current TX rate"),
+	    bwfm_sysctl_txrate, 0, (void *)sc, 0,
+	    CTL_CREATE, CTL_EOL);
+	if (error) {
+		goto fail;
+	}
+
+	return;
+
+fail:
+	printf("%s: sysctl setup failed (%d)\n", DEVNAME(sc), error);
 }
 
 void
@@ -368,6 +499,12 @@ bwfm_attach(struct bwfm_softc *sc)
 	memset(fw_version, 0, sizeof(fw_version));
 	if (bwfm_fwvar_var_get_data(sc, "ver", fw_version, sizeof(fw_version)) == 0)
 		printf("%s: %s", DEVNAME(sc), fw_version);
+
+	sc->sc_fwcaps = kmem_zalloc(BWFM_DCMD_MEDLEN, KM_SLEEP);
+	if (bwfm_fwvar_var_get_data(sc, "cap", sc->sc_fwcaps, BWFM_DCMD_MEDLEN)) {
+		printf("%s: couldn't get firmware capabilities\n", DEVNAME(sc));
+	}
+	bwfm_sysctl_attach(sc);
 
 	ic->ic_ifp = ifp;
 	ic->ic_phytype = IEEE80211_T_OFDM;
@@ -493,6 +630,13 @@ bwfm_detach(struct bwfm_softc *sc, int flags)
 	if (sc->sc_freetask)
 		pool_cache_destroy(sc->sc_freetask);
 
+	if (sc->sc_sysctllog != NULL) {
+		sysctl_teardown(&sc->sc_sysctllog);
+	}
+	if (sc->sc_fwcaps != NULL) {
+		kmem_free(sc->sc_fwcaps, BWFM_DCMD_MEDLEN);
+	}
+
 	return 0;
 }
 
@@ -508,12 +652,6 @@ bwfm_start(struct ifnet *ifp)
 		return;
 
 	/* TODO: return if no link? */
-
-	if (sc->sc_setpm) {
-		sc->sc_setpm = false;
-		if (bwfm_fwvar_cmd_set_int(sc, BWFM_C_SET_PM, sc->sc_pm))
-			printf("%s: could not set power\n", DEVNAME(sc));
-	}
 
 	for (;;) {
 		/* Discard management packets (fw handles this for us) */
@@ -555,10 +693,20 @@ bwfm_init(struct ifnet *ifp)
 	struct ieee80211com *ic = &sc->sc_ic;
 	uint8_t evmask[BWFM_EVENT_MASK_LEN];
 	struct bwfm_join_pref_params join_pref[2];
+	uint32_t roam_trigger[2];
+	uint32_t roam_delta[2];
+	int pm;
 
 	if (bwfm_fwvar_var_set_int(sc, "mpc", 1)) {
 		printf("%s: could not set mpc\n", DEVNAME(sc));
 		return EIO;
+	}
+
+	if (bwfm_fwvar_cmd_set_int(sc, BWFM_C_SET_ASSOC_PREFER,
+	    BWFM_BAND_AUTO)) {
+		printf("%s: could not set assocation preference\n",
+		    DEVNAME(sc));
+		/* Non-fatal */
 	}
 
 	/* Select target by RSSI (boost on 5GHz) */
@@ -599,7 +747,6 @@ bwfm_init(struct ifnet *ifp)
 		ENABLE_EVENT(BWFM_E_DEAUTH_IND);
 		ENABLE_EVENT(BWFM_E_DISASSOC_IND);
 		ENABLE_EVENT(BWFM_E_ESCAN_RESULT);
-		ENABLE_EVENT(BWFM_E_ESCAN_RESULT);
 		break;
 #endif
 	default:
@@ -614,6 +761,23 @@ bwfm_init(struct ifnet *ifp)
 	if (bwfm_fwvar_var_set_data(sc, "event_msgs", evmask, sizeof(evmask))) {
 		printf("%s: could not set event mask\n", DEVNAME(sc));
 		return EIO;
+	}
+
+	if (sc->sc_is_sdio) {
+		struct bwfm_core *core;
+
+	        core = bwfm_chip_get_core(sc, BWFM_AGENT_CORE_SDIO_DEV);
+        	if (core->co_rev < 12) {
+			bwfm_fwvar_var_set_int(sc, "bus:txglom", 0);
+		} else {
+			/*
+			 * TODO: take sdio host controller alignment
+			 * constraints into consideration.
+			 */
+			const uint32_t align = sizeof(uintptr_t);
+
+			bwfm_fwvar_var_set_int(sc, "bus:txglomalign", align);
+		}
 	}
 
 	if (bwfm_fwvar_cmd_set_int(sc, BWFM_C_SET_SCAN_CHANNEL_TIME,
@@ -637,20 +801,46 @@ bwfm_init(struct ifnet *ifp)
 	 * otherwise use fast power saving.
 	 */
 	if (ic->ic_flags & IEEE80211_F_PMGTON) {
-		sc->sc_pm = BWFM_PM_FAST_PS;
+		pm = BWFM_PM_FAST_PS;
 #ifndef IEEE80211_STA_ONLY
 		if (ic->ic_opmode == IEEE80211_M_HOSTAP)
-			sc->sc_pm = BWFM_PM_CAM;
+			pm = BWFM_PM_CAM;
 #endif
 	} else {
-		sc->sc_pm = BWFM_PM_CAM;
+		pm = BWFM_PM_CAM;
 	}
-	sc->sc_setpm = true;
+	if (bwfm_fwvar_cmd_set_int(sc, BWFM_C_SET_PM, pm)) {
+		printf("%s: could not set power\n", DEVNAME(sc));
+		return EIO;
+	}
 
 	bwfm_fwvar_var_set_int(sc, "txbf", 1);
 	bwfm_fwvar_cmd_set_int(sc, BWFM_C_UP, 0);
 	bwfm_fwvar_cmd_set_int(sc, BWFM_C_SET_INFRA, 1);
 	bwfm_fwvar_cmd_set_int(sc, BWFM_C_SET_AP, 0);
+
+	/*
+	 * Disable internal roaming engine.
+	 *
+	 * For firmware roaming to work properly, wpa_supplicant needs
+	 * to be made aware of the device capabilities. net80211 doesn't
+	 * have a way to advertise this capability yet.
+	 */
+#ifdef BWFM_FIRMWARE_ROAM
+	bwfm_fwvar_var_set_int(sc, "bcn_timeout", 2);
+	bwfm_fwvar_var_set_int(sc, "roam_off", 0);
+#else
+	bwfm_fwvar_var_set_int(sc, "bcn_timeout", 4);
+	bwfm_fwvar_var_set_int(sc, "roam_off", 1);
+#endif
+	roam_trigger[0] = htole32(-75);	/* RSSI threshold in dBm */
+	roam_trigger[1] = htole32(BWFM_BAND_ALL);
+	bwfm_fwvar_cmd_set_data(sc, BWFM_C_SET_ROAM_TRIGGER,
+	    roam_trigger, sizeof(roam_trigger));
+	roam_delta[0] = htole32(20); /* delta required before roaming */
+	roam_delta[1] = htole32(BWFM_BAND_ALL);
+	bwfm_fwvar_cmd_set_data(sc, BWFM_C_SET_ROAM_DELTA,
+	    roam_delta, sizeof(roam_delta));
 
 	/* Disable all offloading (ARP, NDP, TCP/UDP cksum). */
 	bwfm_fwvar_var_set_int(sc, "arp_ol", 0);
@@ -709,8 +899,6 @@ bwfm_stop(struct ifnet *ifp, int disable)
 
 	if (sc->sc_bus_ops->bs_stop)
 		sc->sc_bus_ops->bs_stop(sc);
-
-	sc->sc_setpm = true;
 }
 
 void
@@ -778,6 +966,9 @@ bwfm_ioctl(struct ifnet *ifp, u_long cmd, void *data)
 
 	default:
 		error = ieee80211_ioctl(ic, cmd, data);
+		if (error == 0 && cmd == SIOCS80211POWER) {
+			error = ENETRESET;
+		}
 	}
 
 	if (error == ENETRESET) {
@@ -2104,6 +2295,7 @@ bwfm_get_sta_info(struct bwfm_softc *sc, struct ifmediareq *ifmr)
 	struct ieee80211_node *ni = ic->ic_bss;
 	struct bwfm_sta_info sta;
 	uint32_t flags, txrate;
+	int8_t rssi;
 
 	memset(&sta, 0, sizeof(sta));
 	memcpy(&sta, ni->ni_macaddr, sizeof(ni->ni_macaddr));
@@ -2120,6 +2312,21 @@ bwfm_get_sta_info(struct bwfm_softc *sc, struct ifmediareq *ifmr)
 	flags = le32toh(sta.flags);
 	if ((flags & BWFM_STA_SCBSTATS) == 0)
 		return;
+
+	if (le16toh(sta.ver) >= 4) {
+		rssi = 0;
+		for (int i = 0; i < BWFM_ANT_MAX; i++) {
+			if (sta.rssi[i] >= 0) {
+				continue;
+			}
+			if (rssi == 0 || sta.rssi[i] > rssi) {
+				rssi = sta.rssi[i];
+			}
+		}
+		if (rssi) {
+			ni->ni_rssi = rssi;
+		}
+	}
 
 	txrate = le32toh(sta.tx_rate);
 	if (txrate == 0xffffffff)
@@ -2205,8 +2412,12 @@ bwfm_rx_event_cb(struct bwfm_softc *sc, struct mbuf *m)
 		if (ntohl(e->msg.status) != BWFM_E_STATUS_PARTIAL) {
 			/* Scan complete */
 			s = splnet();
-			if (ic->ic_opmode != IEEE80211_M_MONITOR)
+			if (ic->ic_opmode != IEEE80211_M_MONITOR) {
 				ieee80211_end_scan(ic);
+				if (sc->sc_link_up) {
+					ic->ic_state = IEEE80211_S_RUN;
+				}
+			}
 			splx(s);
 			break;
 		}
@@ -2242,8 +2453,10 @@ bwfm_rx_event_cb(struct bwfm_softc *sc, struct mbuf *m)
 
 	case BWFM_E_SET_SSID:
 		if (ntohl(e->msg.status) == BWFM_E_STATUS_SUCCESS) {
+			sc->sc_link_up = true;
 			ieee80211_new_state(ic, IEEE80211_S_RUN, -1);
 		} else {
+			sc->sc_link_up = false;
 			ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
 		}
 		break;
@@ -2252,6 +2465,7 @@ bwfm_rx_event_cb(struct bwfm_softc *sc, struct mbuf *m)
 		if (ntohl(e->msg.status) == BWFM_E_STATUS_SUCCESS) {
 			ieee80211_new_state(ic, IEEE80211_S_ASSOC, -1);
 		} else {
+			sc->sc_link_up = false;
 			ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
 		}
 		break;
@@ -2262,7 +2476,16 @@ bwfm_rx_event_cb(struct bwfm_softc *sc, struct mbuf *m)
 			break;
 
 		/* Link status has changed */
+		sc->sc_link_up = false;
 		ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
+		break;
+
+	case BWFM_E_AUTH:
+		if (ntohl(e->msg.status) != BWFM_E_STATUS_SUCCESS &&
+		    ic->ic_state >= IEEE80211_S_AUTH) {
+			sc->sc_link_up = false;
+			ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
+		}
 		break;
 
 	default:
@@ -2271,6 +2494,85 @@ bwfm_rx_event_cb(struct bwfm_softc *sc, struct mbuf *m)
 
 	m_freem(m);
 }
+
+static uint32_t
+bwfm_spec2chan_d11n(struct bwfm_softc *sc, uint32_t chanspec)
+{
+	uint32_t chanidx;
+
+	chanidx = chanspec & BWFM_CHANSPEC_CHAN_MASK;
+
+	switch (chanspec & BWFM_CHANSPEC_D11N_BW_MASK) {
+	case BWFM_CHANSPEC_D11N_BW_40:
+		switch (chanspec & BWFM_CHANSPEC_D11N_SB_MASK) {
+		case BWFM_CHANSPEC_D11N_SB_L:
+			chanidx -= 2;
+			break;
+		case BWFM_CHANSPEC_D11N_SB_U:
+			chanidx += 2;
+			break;
+		}
+		break;
+	}
+
+	return chanidx;
+}
+
+static uint32_t
+bwfm_spec2chan_d11ac(struct bwfm_softc *sc, uint32_t chanspec)
+{
+	uint32_t chanidx;
+
+	chanidx = chanspec & BWFM_CHANSPEC_CHAN_MASK;
+
+	switch (chanspec & BWFM_CHANSPEC_D11AC_BW_MASK) {
+	case BWFM_CHANSPEC_D11AC_BW_40:
+		switch (chanspec & BWFM_CHANSPEC_D11AC_SB_MASK) {
+		case BWFM_CHANSPEC_D11AC_SB_LLL:
+			chanidx -= 2;
+			break;
+		case BWFM_CHANSPEC_D11AC_SB_LLU:
+			chanidx += 2;
+			break;
+		default:
+			break;
+		}
+		break;
+	case BWFM_CHANSPEC_D11AC_BW_80:
+		switch (chanspec & BWFM_CHANSPEC_D11AC_SB_MASK) {
+		case BWFM_CHANSPEC_D11AC_SB_LLL:
+			chanidx -= 6;
+			break;
+		case BWFM_CHANSPEC_D11AC_SB_LLU:
+			chanidx -= 2;
+			break;
+		case BWFM_CHANSPEC_D11AC_SB_LUL:
+			chanidx += 2;
+			break;
+		case BWFM_CHANSPEC_D11AC_SB_LUU:
+			chanidx += 6;
+			break;
+		default:
+			break;
+		}
+		break;
+	default:
+		break;
+	}
+
+	return chanidx;
+}
+
+static uint32_t
+bwfm_spec2chan(struct bwfm_softc *sc, uint32_t chanspec)
+{
+	if (sc->sc_io_type == BWFM_IO_TYPE_D11N) {
+		return bwfm_spec2chan_d11n(sc, chanspec);
+	} else {
+		return bwfm_spec2chan_d11ac(sc, chanspec);
+	}
+}
+
 
 void
 bwfm_scan_node(struct bwfm_softc *sc, struct bwfm_bss_info *bss, size_t len)
@@ -2310,13 +2612,19 @@ bwfm_scan_node(struct bwfm_softc *sc, struct bwfm_bss_info *bss, size_t len)
 	scan.sp_tstamp  = (uint8_t *)&tsf;
 	scan.sp_bintval = le16toh(bss->beacon_period);
 	scan.sp_capinfo = le16toh(bss->capability);
-	scan.sp_bchan   = ieee80211_chan2ieee(ic, ic->ic_curchan);
+	scan.sp_bchan   = bwfm_spec2chan(sc, le16toh(bss->chanspec));
 	scan.sp_chan    = scan.sp_bchan;
 	scan.sp_rates   = rates;
 	scan.sp_ssid    = ssid;
 
 	for (frm = sfrm; frm < efrm; frm += frm[1] + 2) {
 		switch (frm[0]) {
+		case IEEE80211_ELEMID_SSID:
+			scan.sp_ssid = frm;
+			break;
+		case IEEE80211_ELEMID_RATES:
+			scan.sp_rates = frm;
+			break;
 		case IEEE80211_ELEMID_COUNTRY:
 			scan.sp_country = frm;
 			break;
@@ -2370,5 +2678,5 @@ bwfm_scan_node(struct bwfm_softc *sc, struct bwfm_bss_info *bss, size_t len)
 
 	if (ic->ic_flags & IEEE80211_F_SCAN)
 		ieee80211_add_scan(ic, &scan, &wh, IEEE80211_FC0_SUBTYPE_BEACON,
-		    le32toh(bss->rssi), 0);
+		    le16toh(bss->rssi), 0);
 }

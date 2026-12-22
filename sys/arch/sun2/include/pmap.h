@@ -1,4 +1,4 @@
-/*	$NetBSD: pmap.h,v 1.33 2026/11/13 01:07:14 thorpej Exp $	*/
+/*	$NetBSD: pmap.h,v 1.35 2026/12/21 14:53:29 thorpej Exp $	*/
 
 /*-
  * Copyright (c) 1998 The NetBSD Foundation, Inc.
@@ -50,7 +50,7 @@ struct pmap {
  * This function does that, and calls vm_fault if it
  * could not resolve the fault by reloading the MMU.
  */
-int pmap_fault(struct vm_map *, vaddr_t, vm_prot_t);
+int pmap_fault(struct vm_map *, vaddr_t, vm_prot_t, int);
 
 /* This lets us have some say in choosing VA locations. */
 extern void pmap_prefer(vaddr_t, vaddr_t *, int);
@@ -106,12 +106,6 @@ bool	pmap_write_text_enter(vaddr_t, struct pmap_write_text_context *);
 void	pmap_write_text_exit(struct pmap_write_text_context *);
 
 #endif /* _MODULE */
-
-/*
- * Some pmap(9) API macros should be defined here for module(7).
- * Luckily, all m68k pmap implementations behave this way. (see PR/54869)
- */
-#define	pmap_update(pmap)	__nothing	/* nothing (yet) */
 
 #endif	/* _KERNEL */
 

@@ -1,4 +1,4 @@
-#	$NetBSD: files.amiga,v 1.198 2026/07/06 16:21:47 thorpej Exp $
+#	$NetBSD: files.amiga,v 1.200 2026/12/19 16:58:03 thorpej Exp $
 
 # maxpartitions must be first item in files.${ARCH}.newconf
 maxpartitions 16			# NOTE THAT AMIGA IS SPECIAL!
@@ -33,7 +33,6 @@ defflag	opt_retina.h		RETINA_SPEED_HACK
 defflag				BB060STUPIDROM
 defflag				P5PPC68KBOARD
 defflag				LEV6_DEFER
-defflag				DEVRELOAD
 
 defflag	opt_p5pb.h		P5PB_DEBUG P5PB_CONSOLE
 
@@ -257,6 +256,15 @@ file	arch/amiga/dev/if_le.c		le_zbus needs-flag
 # device defined in sys/conf/files
 attach	ne at zbus with ne_zbus: rtl80x9
 file	arch/amiga/dev/if_ne_zbus.c	ne_zbus needs-flag
+
+# TerribleFire accelerator boards
+define	tfirebus { }
+device	tfire: tfirebus
+attach	tfire at zbus
+file	arch/amiga/dev/tfire.c		tfire
+
+attach	wdc at tfirebus with wdc_tfire
+file	arch/amiga/dev/wdc_tfire.c	wdc_tfire
 
 # X-Surf
 define	xsurfbus {}

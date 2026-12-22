@@ -1,4 +1,4 @@
-/*	$NetBSD: types.h,v 1.24 2021/04/01 04:42:59 simonb Exp $	*/
+/*	$NetBSD: types.h,v 1.26 2026/12/21 04:37:30 thorpej Exp $	*/
 
 #ifndef _MACHINE_TYPES_H_
 #define	_MACHINE_TYPES_H_

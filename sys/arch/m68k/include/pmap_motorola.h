@@ -1,4 +1,4 @@
-/*	$NetBSD: pmap_motorola.h,v 1.65 2026/11/13 01:07:14 thorpej Exp $	*/
+/*	$NetBSD: pmap_motorola.h,v 1.68 2026/12/21 14:53:28 thorpej Exp $	*/
 
 /*
  * Copyright (c) 1991, 1993
@@ -243,7 +243,6 @@ extern vaddr_t		virtual_avail, virtual_end;
 extern u_int		protostfree;
 #endif
 
-extern char		*vmmap;		/* map for mem, dumps, etc. */
 extern void		*CADDR1, *CADDR2;
 extern void		*msgbufaddr;
 
@@ -264,7 +263,7 @@ void	pmap_prefer(vaddr_t, vaddr_t *);
  * pmap hook for trap()'s page fault handler.  We don't need to
  * do anything special, so it just goes to uvm_fault().
  */
-#define	pmap_fault(m, v, t)	uvm_fault((m), (v), (t))
+#define	pmap_fault(m, v, t, s)	uvm_fault((m), (v), (t))
 
 void	_pmap_set_page_cacheable(struct pmap *, vaddr_t);
 void	_pmap_set_page_cacheinhibit(struct pmap *, vaddr_t);
@@ -354,12 +353,6 @@ void	pmap_write_text_exit(struct pmap_write_text_context *);
 #endif
 
 #endif /* ! _MODULE */
-
-/*
- * Some pmap(9) API macros should be defined here for module(7).
- * Luckily, all m68k pmap implementations behave this way. (see PR/54869)
- */
-#define	pmap_update(pmap)		__nothing	/* nothing (yet) */
 
 #endif /* _KERNEL */
 

@@ -1,4 +1,4 @@
-/*	$NetBSD: pmap_pgmmu.h,v 1.2 2026/11/13 01:07:14 thorpej Exp $	*/
+/*	$NetBSD: pmap_pgmmu.h,v 1.5 2026/12/21 14:53:28 thorpej Exp $	*/
 
 /*-     
  * Copyright (c) 2025, 2026 The NetBSD Foundation, Inc.
@@ -179,7 +179,7 @@ bool	pmap_extract_info(pmap_t, vaddr_t, paddr_t *, int *);
  * pmap hook for trap()'s page fault handler.  We don't need to
  * do anything special, so it just goes to uvm_fault().
  */
-#define	pmap_fault(m, v, t)	uvm_fault((m), (v), (t))
+#define	pmap_fault(m, v, t, s)	uvm_fault((m), (v), (t))
 
 /* 
  * Functions to determine if a VA/PA range is a static mapping created
@@ -206,7 +206,6 @@ void	pmap_write_text_exit(struct pmap_write_text_context *);
 
 paddr_t		vtophys(vaddr_t);
 
-extern char *	vmmap;
 extern void *	msgbufaddr;
 
 /* Kernel crash dump support. */
@@ -230,12 +229,6 @@ phys_ram_seg_t *	pmap_init_kcore_hdr(cpu_kcore_hdr_t *);
 #define	PMAP_BOOTSTRAP_PA_TO_VA(pa)	(pa)
 
 #endif /* _MODULE */
-
-/*
- * Some pmap(9) API macros should be defined here for module(7).
- * Luckily, all m68k pmap implementations behave this way. (see PR/54869)
- */
-#define	pmap_update(pmap)		__nothing
 
 #endif /* _KERNEL */
 

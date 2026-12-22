@@ -1,4 +1,4 @@
-/*	$NetBSD: db_disasm.c,v 1.28 2021/05/23 08:59:08 riastradh Exp $	*/
+/*	$NetBSD: db_disasm.c,v 1.34 2026/12/20 21:44:32 alnsn Exp $	*/
 
 /* 
  * Mach Operating System
@@ -33,7 +33,7 @@
  */
 
 #include <sys/cdefs.h>
-__KERNEL_RCSID(0, "$NetBSD: db_disasm.c,v 1.28 2021/05/23 08:59:08 riastradh Exp $");
+__KERNEL_RCSID(0, "$NetBSD: db_disasm.c,v 1.34 2026/12/20 21:44:32 alnsn Exp $");
 
 #ifndef _KERNEL
 #include <sys/types.h>
@@ -116,6 +116,8 @@ __KERNEL_RCSID(0, "$NetBSD: db_disasm.c,v 1.28 2021/05/23 08:59:08 riastradh Exp
 #define	Ed	35			/* address, double size */
 #define	Iq	36			/* word immediate, maybe 64bits */
 #define	Rv	40			/* register in 'r/m' field */
+
+#define	TBUFSZ	25			/* sign, leading zero, up to 22 octal digits, NUL */
 
 struct inst {
 	const char *i_name;		/* name */
@@ -430,7 +432,7 @@ const char * const db_Esc97[] = {
 	"fprem","fyl2xp1","fsqrt","fsincos","frndint","fscale","fsin","fcos"
 };
 
-const char * const db_Esca4[] = {
+const char * const db_Esca5[] = {
 	"",	"fucompp","",	"",	"",	"",	"",	""
 };
 
@@ -469,24 +471,24 @@ const struct finst db_Esc9[] = {
 };
 
 const struct finst db_Esca[] = {
-/*0*/	{ "fiadd",  WORD,  0,		0 },
-/*1*/	{ "fimul",  WORD,  0,		0 },
-/*2*/	{ "ficom",  WORD,  0,		0 },
-/*3*/	{ "ficomp", WORD,  0,		0 },
-/*4*/	{ "fisub",  WORD,  op1(X),	db_Esca4 },
-/*5*/	{ "fisubr", WORD,  0,		0 },
+/*0*/	{ "fiadd",  WORD,  op2(STI,ST),	"fcmovb" },
+/*1*/	{ "fimul",  WORD,  op2(STI,ST),	"fcmove" },
+/*2*/	{ "ficom",  WORD,  op2(STI,ST),	"fcmovbe" },
+/*3*/	{ "ficomp", WORD,  op2(STI,ST),	"fcmovu" },
+/*4*/	{ "fisub",  WORD,  0,		0 },
+/*5*/	{ "fisubr", WORD,  op1(X),	db_Esca5 },
 /*6*/	{ "fidiv",  WORD,  0,		0 },
 /*7*/	{ "fidivr", WORD,  0,		0 }
 };
 
 const struct finst db_Escb[] = {
-/*0*/	{ "fild",   WORD,  0,		0 },
-/*1*/	{ "",       NONE,  0,		0 },
-/*2*/	{ "fist",   WORD,  0,		0 },
-/*3*/	{ "fistp",  WORD,  0,		0 },
+/*0*/	{ "fild",   WORD,  op2(STI,ST),	"fcmovnb" },
+/*1*/	{ "fisttp", LONG,  op2(STI,ST),	"fcmovne" },
+/*2*/	{ "fist",   WORD,  op2(STI,ST),	"fcmovnbe" },
+/*3*/	{ "fistp",  WORD,  op2(STI,ST),	"fcmovnu" },
 /*4*/	{ "",       WORD,  op1(X),	db_Escb4 },
-/*5*/	{ "fld",    EXTR,  0,		0 },
-/*6*/	{ "",       WORD,  0,		0 },
+/*5*/	{ "fld",    EXTR,  op2(STI,ST),	"fucomi" },
+/*6*/	{ "",       WORD,  op2(STI,ST),	"fcomi" },
 /*7*/	{ "fstp",   EXTR,  0,		0 },
 };
 
@@ -503,7 +505,7 @@ const struct finst db_Escc[] = {
 
 const struct finst db_Escd[] = {
 /*0*/	{ "fld",    DBLR,  op1(STI),	"ffree" },
-/*1*/	{ "",       NONE,  0,		0 },
+/*1*/	{ "fisttp", QUAD,  0,		0 },
 /*2*/	{ "fst",    DBLR,  op1(STI),	0 },
 /*3*/	{ "fstp",   DBLR,  op1(STI),	0 },
 /*4*/	{ "frstor", NONE,  op1(STI),	"fucom" },
@@ -524,13 +526,13 @@ const struct finst db_Esce[] = {
 };
 
 const struct finst db_Escf[] = {
-/*0*/	{ "fild",   LONG,  0,		0 },
-/*1*/	{ "",       LONG,  0,		0 },
+/*0*/	{ "fild",   LONG,  op1(STI),	"ffreep" },
+/*1*/	{ "fisttp", WORD,  0,		0 },
 /*2*/	{ "fist",   LONG,  0,		0 },
 /*3*/	{ "fistp",  LONG,  0,		0 },
 /*4*/	{ "fbld",   NONE,  op1(XA),	db_Escf4 },
-/*5*/	{ "fld",    QUAD,  0,		0 },
-/*6*/	{ "fbstp",  NONE,  0,		0 },
+/*5*/	{ "fld",    QUAD,  op2(STI,ST),	"fucomip" },
+/*6*/	{ "fbstp",  NONE,  op2(STI,ST),	"fcomip" },
 /*7*/	{ "fstp",   QUAD,  0,		0 },
 };
 
@@ -1090,6 +1092,9 @@ db_disasm_esc(db_addr_t loc, int inst, u_int rex, int short_addr, int size,
 	struct i_addr	address;
 	const char *	name;
 
+	/* REX.R is ignored by x87 instructions. */
+	rex &= ~REX_R;
+
 	get_value_inc(regmodrm, loc, 1, false);
 	fp = &db_Esc_inst[inst - 0xd8][f_reg(rex, regmodrm)];
 	mod = f_mod(rex, regmodrm);
@@ -1128,6 +1133,9 @@ db_disasm_esc(db_addr_t loc, int inst, u_int rex, int short_addr, int size,
 		db_printf("\t");
 		db_print_address(seg, rex, BYTE, &address);
 	} else {
+		/* The register forms ignore REX.B. */
+		rex &= ~REX_B;
+
 		/*
 		 * 'reg-reg' - special formats
 		 */
@@ -1348,7 +1356,7 @@ db_disasm(db_addr_t loc, bool altfmt)
 	}
 	db_printf("\t");
 	for (first = true; i_mode != 0; i_mode >>= 8, first = false) {
-		char tbuf[24];
+		char tbuf[TBUFSZ];
 
 		if (!first)
 			db_printf(",");
@@ -1437,7 +1445,7 @@ db_disasm(db_addr_t loc, bool altfmt)
 		case Iq:
 			if (size == QUAD) {
 				get_value_inc(imm64, loc, 8, false);
-				db_format_radix(tbuf, 24, imm64, true);
+				db_format_radix(tbuf, TBUFSZ, imm64, true);
 				db_printf("$%s", tbuf);
 				break;
 			}
@@ -1445,33 +1453,33 @@ db_disasm(db_addr_t loc, bool altfmt)
 		case I:
 			len = db_lengths[size];
 			get_value_inc(imm, loc, len, false);/* unsigned */
-			db_format_radix(tbuf, 24, (unsigned int)imm, true);
+			db_format_radix(tbuf, TBUFSZ, (unsigned int)imm, true);
 			db_printf("$%s", tbuf);
 			break;
 		case Is:
 			len = db_lengths[size];
 			get_value_inc(imm, loc, len, true);	/* signed */
-			db_format_radix(tbuf, 24, imm, true);
+			db_format_radix(tbuf, TBUFSZ, imm, true);
 			db_printf("$%s", tbuf);
 			break;
 		case Ib:
 			get_value_inc(imm, loc, 1, false);	/* unsigned */
-			db_format_radix(tbuf, 24, (unsigned int)imm, true);
+			db_format_radix(tbuf, TBUFSZ, (unsigned int)imm, true);
 			db_printf("$%s", tbuf);
 			break;
 		case Ibs:
 			get_value_inc(imm, loc, 1, true);	/* signed */
-			db_format_radix(tbuf, 24, imm, true);
+			db_format_radix(tbuf, TBUFSZ, imm, true);
 			db_printf("$%s", tbuf);
 			break;
 		case Iw:
 			get_value_inc(imm, loc, 2, false);	/* unsigned */
-			db_format_radix(tbuf, 24, (unsigned int)imm, true);
+			db_format_radix(tbuf, TBUFSZ, (unsigned int)imm, true);
 			db_printf("$%s", tbuf);
 			break;
 		case Il:
 			get_value_inc(imm, loc, 4, false);
-			db_format_radix(tbuf, 24, (unsigned int)imm, true);
+			db_format_radix(tbuf, TBUFSZ, (unsigned int)imm, true);
 			db_printf("$%s", tbuf);
 			break;
 		case O:   /* Only move %eax to/from absolute address */
@@ -1480,7 +1488,7 @@ db_disasm(db_addr_t loc, bool altfmt)
 			else
 				get_value_inc(imm64, loc, 8, true);
 			if (seg) {
-				db_format_radix(tbuf, 24, imm64, true);
+				db_format_radix(tbuf, TBUFSZ, imm64, true);
 				db_printf("%s:%s", seg, tbuf);
 			} else
 				db_printsym((db_addr_t)imm64, DB_STGY_ANY,
@@ -1504,10 +1512,10 @@ db_disasm(db_addr_t loc, bool altfmt)
 			break;
 		case OS:
 			get_value_inc(imm, loc, 4, false);	/* offset */
-			db_format_radix(tbuf, 24, (unsigned int)imm, true);
+			db_format_radix(tbuf, TBUFSZ, (unsigned int)imm, true);
 			db_printf("$%s", tbuf);
 			get_value_inc(imm2, loc, 2, false);	/* segment */
-			db_format_radix(tbuf, 24, (unsigned int)imm2, true);
+			db_format_radix(tbuf, TBUFSZ, (unsigned int)imm2, true);
 			db_printf(",%s", tbuf);
 			break;
 		}

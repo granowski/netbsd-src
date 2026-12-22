@@ -1,4 +1,4 @@
-# $NetBSD: Makefile,v 1.81 2026/09/24 22:10:22 riastradh Exp $
+# $NetBSD: Makefile,v 1.83 2026/12/18 21:20:43 christos Exp $
 
 MKMAN=	no
 

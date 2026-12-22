@@ -1,4 +1,4 @@
-/*	$NetBSD: regcomp.c,v 1.49 2025/01/01 18:19:50 christos Exp $	*/
+/*	$NetBSD: regcomp.c,v 1.52 2026/12/17 01:39:49 riastradh Exp $	*/
 
 /*-
  * SPDX-License-Identifier: BSD-3-Clause
@@ -51,7 +51,7 @@
 static char sccsid[] = "@(#)regcomp.c	8.5 (Berkeley) 3/20/94";
 __FBSDID("$FreeBSD: head/lib/libc/regex/regcomp.c 368359 2020-12-05 03:18:48Z kevans $");
 #endif
-__RCSID("$NetBSD: regcomp.c,v 1.49 2025/01/01 18:19:50 christos Exp $");
+__RCSID("$NetBSD: regcomp.c,v 1.52 2026/12/17 01:39:49 riastradh Exp $");
 
 #ifndef LIBHACK
 #define REGEX_GNU_EXTENSIONS
@@ -309,7 +309,7 @@ regcomp_internal(regex_t * __restrict preg,
 	 * generically (who are we to stop people from using ~715MB+
 	 * patterns?).
 	 */
-	maxlen = ((size_t)-1 >> 1) / sizeof(*p->strip) * 2 / 3;
+	maxlen = (SOPNO_MAX/sizeof(*p->strip) - 1) / 3 * 2;
 	if (len >= maxlen) {
 		free(g);
 		return(REG_ESPACE);
@@ -390,7 +390,7 @@ regcomp_internal(regex_t * __restrict preg,
 		computejumps(p, g);
 		computematchjumps(p, g);
 		if(g->matchjump == NULL && g->charjump != NULL) {
-			free(g->charjump);
+			free(&g->charjump[CHAR_MIN]);
 			g->charjump = NULL;
 		}
 	}
@@ -1619,7 +1619,7 @@ repeat(struct parse *p,
 		AHEAD(THERE());			/* ...so fix it */
 		ASTERN(O_CH, THERETHERE());
 		copy = dupl(p, start+1, finish+1);
-		assert(copy == finish+4);
+		assert(copy == finish+4 || p->error != 0);
 		repeat(p, copy, 1, to-1);
 		break;
 	case REP(1, INF):		/* as x+ */

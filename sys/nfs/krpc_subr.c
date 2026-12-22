@@ -1,4 +1,4 @@
-/*	$NetBSD: krpc_subr.c,v 1.44 2024/10/20 14:01:52 mlelstv Exp $	*/
+/*	$NetBSD: krpc_subr.c,v 1.46 2026/12/10 16:55:46 tsutsui Exp $	*/
 
 /*
  * Copyright (c) 1995 Gordon Ross, Adam Glass
@@ -43,7 +43,7 @@
  */
 
 #include <sys/cdefs.h>
-__KERNEL_RCSID(0, "$NetBSD: krpc_subr.c,v 1.44 2024/10/20 14:01:52 mlelstv Exp $");
+__KERNEL_RCSID(0, "$NetBSD: krpc_subr.c,v 1.46 2026/12/10 16:55:46 tsutsui Exp $");
 
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -210,39 +210,48 @@ static int krpccheck(struct mbuf **mp, void *context)
 
 /*
  * Do a remote procedure call (RPC) and wait for its reply.
+ * The request mbuf chain is freed on both success and failure.
+ * Any reply mbuf chan is also freed on failure.
  * If from_p is non-null, then we are doing broadcast, and
  * the address from whence the response came is saved there.
  */
 int
 krpc_call(struct sockaddr_in *sa, u_int prog, u_int vers, u_int func, struct mbuf **data, struct mbuf **from_p, struct lwp *l)
-	/* data:	 input/output */
-	/* from_p:	 output */
+	/* data:	 request in, reply out on success */
+	/* from_p:	 output on success */
 {
 	struct socket *so;
 	struct sockaddr_in sin;
-	struct mbuf *m, *mhead, *from;
+	struct mbuf *m, *mreq, *mrep, *from;
 	struct rpc_call *call;
 	struct rpc_reply *reply;
 	int error, len;
 	static u_int32_t xid = ~0xFF;
 	u_int16_t tport;
 
+	/* Keep the request chain available for cleanup on early errors. */
+	mreq = *data;
+
 	/*
 	 * Validate address family.
 	 * Sorry, this is INET specific...
 	 */
-	if (sa->sin_family != AF_INET)
+	if (sa->sin_family != AF_INET) {
+		m_freem(mreq);
 		return (EAFNOSUPPORT);
+	}
 
-	/* Free at end if not null. */
-	mhead = NULL;
+	/* Free reply and source address mbufs unless returned to caller. */
+	mrep = NULL;
 	from = NULL;
 
 	/*
 	 * Create socket and set its receive timeout.
 	 */
-	if ((error = socreate(AF_INET, &so, SOCK_DGRAM, 0, l, NULL)))
+	if ((error = socreate(AF_INET, &so, SOCK_DGRAM, 0, l, NULL))) {
+		m_freem(mreq);
 		return error;
+	}
 
 	if ((error = nfs_boot_setrecvtimo(so)))
 		goto out;
@@ -279,11 +288,12 @@ krpc_call(struct sockaddr_in *sa, u_int prog, u_int vers, u_int func, struct mbu
 	/*
 	 * Prepend RPC message header.
 	 */
-	mhead = m_gethdr(M_WAIT, MT_DATA);
-	MCLAIM(mhead, &nfs_mowner);
-	mhead->m_next = *data;
-	call = mtod(mhead, struct rpc_call *);
-	mhead->m_len = sizeof(*call);
+	m = m_gethdr(M_WAIT, MT_DATA);
+	MCLAIM(m, &nfs_mowner);
+	m->m_next = mreq;
+	mreq = m;
+	call = mtod(mreq, struct rpc_call *);
+	mreq->m_len = sizeof(*call);
 	memset((void *)call, 0, sizeof(*call));
 	/* rpc_call part */
 	xid++;
@@ -304,21 +314,21 @@ krpc_call(struct sockaddr_in *sa, u_int prog, u_int vers, u_int func, struct mbu
 	 * Setup packet header
 	 */
 	len = 0;
-	m = mhead;
+	m = mreq;
 	while (m) {
 		len += m->m_len;
 		m = m->m_next;
 	}
-	mhead->m_pkthdr.len = len;
-	m_reset_rcvif(mhead);
+	mreq->m_pkthdr.len = len;
+	m_reset_rcvif(mreq);
 
-	error = nfs_boot_sendrecv(so, &sin, NULL, mhead, krpccheck, &m, &from,
-	    &xid, l);
+	error = nfs_boot_sendrecv(so, &sin, NULL, mreq, krpccheck, &mrep,
+	    &from, &xid, l);
 	if (error)
 		goto out;
 
 	/* m_pullup() was done in krpccheck() */
-	reply = mtod(m, struct rpc_reply *);
+	reply = mtod(mrep, struct rpc_reply *);
 
 	/* Was RPC accepted? (authorization OK) */
 	if (reply->rp_astatus != 0) {
@@ -371,17 +381,19 @@ krpc_call(struct sockaddr_in *sa, u_int prog, u_int vers, u_int func, struct mbu
 		len += fxdr_unsigned(u_int32_t, reply->rp_auth.authlen);
 		len = (len + 3) & ~3; /* XXX? */
 	}
-	m_adj(m, len);
+	m_adj(mrep, len);
 
-	/* result */
-	*data = m;
+	/* Return the reply and source address. */
+	*data = mrep;
+	mrep = NULL;
 	if (from_p && error == 0) {
 		*from_p = from;
 		from = NULL;
 	}
 
  out:
-	m_freem(mhead);
+	m_freem(mreq);
+	m_freem(mrep);
 	m_freem(from);
 	soclose(so);
 	return error;
