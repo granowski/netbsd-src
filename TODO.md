@@ -202,5 +202,40 @@ Checked here: the host build of the formatter on images from 265 blocks to 20 GB
 - [ ] Unverified guesses: `apfs_fs_alloc_count` and `total_blocks_alloced` are set to 6 (the volume's own blocks); `nx_newest_mounted_version` is left 0; the container is formatted at XID 1 where macOS ends its format at XID 2; `apfs_next_doc_id` is 3 and `write_generation_counter` is 1. Compare them with a fresh macOS format and with `fsck_apfs` output.
 - [ ] Ring and pool sizes are an approximation of macOS's (data ring blocks/256 clamped to 32..16384, pool 3 x (chunks + CIBs)). macOS's own rule for the data ring is unknown; it gave 1892 blocks on a 2 GB disk and 9488 on a 14.5 GB one.
 - [ ] No EFI system partition is created. I believe macOS mounts an external APFS partition without one, but I have not tested it; a disk formatted by Disk Utility has one.
-- [ ] Case-sensitive volumes (there is no option for them) and containers larger than about 3 TiB (they need a chunk-info address block tier) are not supported.
+- [ ] Containers larger than about 3 TiB (they need a chunk-info address block tier) are not supported. Case-sensitive volumes are now made with `newfs_apfs -s` (see the case-sensitive section below).
 - [ ] Unit test in C for the formatter's layout (`compute_layout`) and node builder: free-space fields add up, key and value areas do not overlap, and every checksum is valid.
+
+
+## Case-sensitive volumes: what macOS writes (2026-12-22, `/dev/sdc`, read-only decode)
+
+A 2 GB disk formatted case-sensitive by macOS (volume `2GIG`, XID 200, GPT APFS partition from LBA 40, no files on it) was decoded before the case-sensitive work started. Findings:
+
+- Volume incompatible features are `0x8` (`APFS_INCOMPAT_NORMALIZATION_INSENSITIVE` in `apfs.h`). The case-insensitive reference image (`~/Downloads/apfs-disk.img`) has `0x1`. Features `0x2`, read-only compatible `0`, `fs_flags` 1, role 0, the same wrapped crypto state, and `cloneinfo_epoch` 16 are the same on both. The only volume-superblock difference found is the incompatible flag.
+- Directory keys use the hashed layout on both volume kinds: `obj_id_and_type`, then `name_len_and_hash`, then the name at offset 12. No unhashed key (`j_drec_key_t` with a 16-bit length) was found, so none is implemented.
+- The stored hash is CRC-32C of the unfolded UTF-32 name, low 22 bits. Vectors from this disk:
+  - `.Spotlight-V100`: key word `0xb2b7e010`, hash `0x2cadf8`, name length 16. Folding the name would give `0x8b785`, so no folding is applied.
+  - `.fseventsd`: key word `0x9cbe140b`, hash `0x272f85`.
+  - `root`: key word `0xb671e405`. `private-dir`: key word `0xaca68c0c`. Both are the same on the case-insensitive volume because the names are lower case.
+- Volume `apfs_modified_by` names `apfs_kext (1934.141.2.701.1)`.
+
+Open items (not verifiable here):
+
+- [ ] Sort order of names that differ only in case on a case-sensitive volume. The reference disk has no files, so the order macOS uses between equal-hash names that differ in case is not known. The driver sorts equal hashes by the name after the mode's transform (so `Foo` and `foo` sort by bytes on a case-sensitive volume). Ask for a macOS-written disk holding `Foo` and `foo` (and, for case-insensitive, names that collide after folding) and compare the B-tree order.
+- [ ] Non-ASCII hashing against macOS. The decoded disk holds only ASCII names, so NFD handling of the hash input, and the fold table on case-insensitive volumes, are checked against the Apple reference only. Ask for a macOS-written disk with non-ASCII names (for example `e` + combining acute, precomposed `é`, `ß`, Turkish `İ`) and compare the stored hashes.
+- [ ] Incompatible-flag semantics. The case-sensitive disk has `0x8` and the case-insensitive one has `0x1` without `0x8`. The driver keys folding on `0x1` only and hashes the NFD form everywhere. Check which combinations macOS writes (`0x1|0x8`, `0x0`, `0x8`) and what `0x8` means for hashing and compare.
+- [ ] Kernel build and boot with the name-mode changes, then mount a macOS-formatted case-sensitive disk read-write, create `Foo` and `foo`, list both, unmount, run `apfs_audit.py`, and mount it on the Mac.
+- [ ] Mount a `newfs_apfs -s` disk on the Mac and run `fsck_apfs -n` on it.
+- [ ] Kernel run of the new existence checks, which only compile here: `apfs_create_file`, `apfs_create_dir` and `apfs_create_symlink` return `EEXIST` when a matching name exists (before this, an equal key was replaced by the insert), and `apfs_rename_file` treats a destination that is the same file as a case-only rename (the record is replaced, not unlinked) and returns `EEXIST` for another file the VFS did not find. Check `foo` then `Foo` on a case-insensitive volume, `mv foo Foo`, `mv foo foo` and `mv a b` with `b` present.
+- [ ] `apfs_key_compare` falls back to a byte compare for a stored name that is not valid UTF-8 (it cannot be transformed). Decide whether macOS volumes can hold such names and what order it uses.
+- [ ] Hard links: `apfs_rename_file` returns success without change when the destination is another name of the same inode. Hard links are out of scope, but a macOS-written disk can hold them; test it.
+- [ ] Kernel-level tests for the name modes (mount, create, lookup, readdir, rename on both volume kinds). Only host-side helper tests are planned here, because the kernel cannot be run in this environment.
+
+Audit results on the macOS-written volumes (2026-12-22):
+
+- The new directory-record hash check is clean on both: 92 hashes on the case-sensitive `/dev/sdc` (XID 200) and 105 on `~/Downloads/apfs-disk.img` (XID 61), with no mismatch.
+- On `/dev/sdc` the accounting part of `apfs_audit.py` reports 3 LEAK blocks (2005, 2021-2022), 2 DANGLING (3288, 3290) and 1 DOUBLE-FREE (3247) at XID 200. The 3 LEAK blocks are the same in every checkpoint tried (XIDs 190, 198, 199, 200), including ones macOS alone wrote, so this is not NetBSD's work and not the hash check. Block 2021 holds a stale spaceman chunk-info block (xid 98) and block 2022 is filled with `0xff`; the disk held an earlier container before macOS reformatted it. The DANGLING and DOUBLE-FREE blocks change from checkpoint to checkpoint.
+- [ ] Decide whether this is something the audit does not model (blocks macOS keeps reserved, or stale bits macOS leaves in a bitmap after a reformat) or a real macOS quirk. Compare with `fsck_apfs -n` on the same disk on the Mac. Until then the audit cannot give a clean result on this particular disk, so the "no spurious errors" check was made on the hash check and on freshly formatted images, which are clean.
+- [ ] `apfs_audit.py` treats a hash mismatch on a non-ASCII name as a note, because Python's `unicodedata` and `casefold` tables may differ from the ones macOS used. Once a macOS-written disk with non-ASCII names exists, compare and make it a problem.
+- [ ] `newfs_apfs -s` output has not been mounted on a Mac or checked with `fsck_apfs -n`. Host checks only: `apfs_audit.py` reports every block accounted for at sizes from 1 MB to 20 GB, and the volume differs from the default image only in the incompatible flag, checksums, UUIDs and timestamps.
+- [ ] `t_names.c` is a host program, not an ATF test. Turn it into an ATF test or a rump test when the tree can build it, and add the kernel-level tests listed above.
+- [ ] `tests/sbin/newfs_apfs/t_newfs_apfs.sh` (20 cases, 5 of them for `-s`) was run through a stand-in for `atf-sh` on a Linux host, not under real ATF.

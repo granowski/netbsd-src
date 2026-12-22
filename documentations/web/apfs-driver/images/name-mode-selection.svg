@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 640" width="1000" height="640" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrowBlue" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#3f5fb0"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1000" height="640" fill="#ffffff"/>
+  <text x="500" y="36" text-anchor="middle" font-size="22" font-weight="bold" fill="#22386e">Name mode: decided once at mount, used by every name operation</text>
+
+  <rect x="260" y="60" width="480" height="64" rx="8" fill="#e6f1fb" stroke="#3f5fb0" stroke-width="2"/>
+  <text x="500" y="86" text-anchor="middle" font-size="14" font-weight="bold" fill="#22386e">apfs_mount, after the volume superblock is copied</text>
+  <text x="500" y="108" text-anchor="middle" font-size="13" fill="#1c2a4a">apfs_name_mode_init reads apfs_incompatible_features</text>
+
+  <line x1="500" y1="124" x2="500" y2="148" stroke="#3f5fb0" stroke-width="2" marker-end="url(#arrowBlue)"/>
+
+  <rect x="260" y="148" width="480" height="60" rx="8" fill="#ffffff" stroke="#3f5fb0" stroke-width="2"/>
+  <text x="500" y="174" text-anchor="middle" font-size="14" font-weight="bold" fill="#22386e">Is APFS_INCOMPAT_CASE_INSENSITIVE (0x1) set?</text>
+  <text x="500" y="194" text-anchor="middle" font-size="12" fill="#1c2a4a">the 0x8 flag does not change the choice</text>
+
+  <line x1="360" y1="208" x2="250" y2="244" stroke="#3f5fb0" stroke-width="2" marker-end="url(#arrowBlue)"/>
+  <line x1="640" y1="208" x2="750" y2="244" stroke="#3f5fb0" stroke-width="2" marker-end="url(#arrowBlue)"/>
+  <text x="270" y="228" font-size="13" font-weight="bold" fill="#22386e">no</text>
+  <text x="716" y="228" font-size="13" font-weight="bold" fill="#22386e">yes</text>
+
+  <rect x="40" y="244" width="420" height="80" rx="8" fill="#a9c9ea" stroke="#3f5fb0" stroke-width="2"/>
+  <text x="250" y="270" text-anchor="middle" font-size="14" font-weight="bold" fill="#22386e">Case-sensitive volume</text>
+  <text x="250" y="292" text-anchor="middle" font-size="13" fill="#1c2a4a">am_name_casefold = false, am_name_nfd = true</text>
+  <text x="250" y="312" text-anchor="middle" font-size="12" fill="#1c2a4a">flags passed to the transform: NFD</text>
+
+  <rect x="540" y="244" width="420" height="80" rx="8" fill="#e6f1fb" stroke="#3f5fb0" stroke-width="2"/>
+  <text x="750" y="270" text-anchor="middle" font-size="14" font-weight="bold" fill="#22386e">Case-insensitive volume</text>
+  <text x="750" y="292" text-anchor="middle" font-size="13" fill="#1c2a4a">am_name_casefold = true, am_name_nfd = true</text>
+  <text x="750" y="312" text-anchor="middle" font-size="12" fill="#1c2a4a">flags passed to the transform: NFD and CASEFOLD</text>
+
+  <line x1="250" y1="324" x2="400" y2="372" stroke="#3f5fb0" stroke-width="2" marker-end="url(#arrowBlue)"/>
+  <line x1="750" y1="324" x2="600" y2="372" stroke="#3f5fb0" stroke-width="2" marker-end="url(#arrowBlue)"/>
+
+  <rect x="200" y="372" width="600" height="60" rx="8" fill="#22386e"/>
+  <text x="500" y="398" text-anchor="middle" font-size="14" font-weight="bold" fill="#e6f1fb">apfs_unicode_transform (apfs_unicode.c)</text>
+  <text x="500" y="418" text-anchor="middle" font-size="12" fill="#ffffff">UTF-8 check (EILSEQ), NFD, optional full case fold, UTF-32 result</text>
+
+  <line x1="330" y1="432" x2="250" y2="472" stroke="#3f5fb0" stroke-width="2" marker-end="url(#arrowBlue)"/>
+  <line x1="670" y1="432" x2="750" y2="472" stroke="#3f5fb0" stroke-width="2" marker-end="url(#arrowBlue)"/>
+
+  <rect x="40" y="472" width="420" height="70" rx="8" fill="#e6f1fb" stroke="#3f5fb0" stroke-width="2"/>
+  <text x="250" y="498" text-anchor="middle" font-size="14" font-weight="bold" fill="#22386e">apfs_name_hash</text>
+  <text x="250" y="518" text-anchor="middle" font-size="12" fill="#1c2a4a">CRC-32C of the result: the 22-bit hash in the key</text>
+  <text x="250" y="534" text-anchor="middle" font-size="12" fill="#1c2a4a">used by apfs_drec_key_build</text>
+
+  <rect x="540" y="472" width="420" height="70" rx="8" fill="#e6f1fb" stroke="#3f5fb0" stroke-width="2"/>
+  <text x="750" y="498" text-anchor="middle" font-size="14" font-weight="bold" fill="#22386e">apfs_name_order, apfs_name_equal</text>
+  <text x="750" y="518" text-anchor="middle" font-size="12" fill="#1c2a4a">compare the results; used by apfs_key_compare</text>
+  <text x="750" y="534" text-anchor="middle" font-size="12" fill="#1c2a4a">when two keys have the same hash</text>
+
+  <rect x="40" y="568" width="920" height="52" rx="8" fill="none" stroke="#2f58a8" stroke-width="2" stroke-dasharray="6 4"/>
+  <text x="500" y="590" text-anchor="middle" font-size="13" fill="#22386e">Foo and foo: two keys on a case-sensitive volume, one key on a case-insensitive volume (create returns EEXIST).</text>
+  <text x="500" y="609" text-anchor="middle" font-size="13" fill="#22386e">NFC and NFD spellings of a name are one key on both.</text>
+</svg>
