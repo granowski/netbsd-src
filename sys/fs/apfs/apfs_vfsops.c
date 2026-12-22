@@ -462,6 +462,7 @@ apfs_mount(struct mount *mp, const char *path, void *data, size_t *data_len)
 
 		memcpy(&amp->am_sb, vsb, sizeof(*vsb));
 		brelse(bp, 0);
+		apfs_name_mode_init(amp);
 
 		if ((le64toh(amp->am_sb.apfs_fs_flags) &
 		    APFS_FS_UNENCRYPTED) == 0) {

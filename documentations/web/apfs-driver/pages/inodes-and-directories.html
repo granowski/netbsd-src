@@ -81,14 +81,12 @@
 
   <h3>DREC hashing</h3>
   <p>
-    The hash is computed by <code>apfs_name_hash</code> in <code>sys/fs/apfs/apfs_vnops.c</code> (lines 149 to 206). It runs over
-    the UTF-8 name, decodes each code point, rejects malformed sequences with <code>EILSEQ</code>, and folds each code point
-    into a CRC-32C (polynomial <code>0x82f63b78</code>, initial value <code>0xffffffff</code>), feeding the four bytes of each
-    code point low byte first. The result is masked to 22 bits (line 204). The two volume flags are read by the callers:
-    <code>APFS_INCOMPAT_CASE_INSENSITIVE</code> folds ASCII upper-case letters before hashing (lines 191 and 192), and
-    <code>APFS_INCOMPAT_NORMALIZATION_INSENSITIVE</code> has no effect on ASCII input. For any code point above 0x7f, the function
-    returns <code>EOPNOTSUPP</code> when either flag is set (lines 188 to 190), so such names cannot be created or looked up on
-    those volumes. The name hashing page has the details.
+    The hash is computed by <code>apfs_name_hash</code> in <code>sys/fs/apfs/apfs_vnops.c</code>. It passes the UTF-8 name to
+    <code>apfs_unicode_transform</code>, which rejects malformed sequences with <code>EILSEQ</code>, puts the name in NFD and, on a
+    case-insensitive volume, folds case. A CRC-32C (polynomial <code>0x82f63b78</code>, initial value <code>0xffffffff</code>) runs
+    over the resulting code points, four bytes each, low byte first, and the result is masked to 22 bits. The volume's name mode is decided once
+    at mount from <code>APFS_INCOMPAT_CASE_INSENSITIVE</code>; a case-sensitive volume never folds. Non-ASCII names work on both
+    kinds. The key itself is built by <code>apfs_drec_key_build</code>. See the name hashing page and the volume kinds page for the details.
   </p>
 </section>
 
@@ -161,7 +159,7 @@
   <ul>
     <li><strong>Only regular files are created by <code>apfs_create_file</code>.</strong> The mode is passed in, but the inode is always written with <code>S_IFREG</code> (line 4805) and the drec is always written with <code>DT_REG</code> (line 4832). This page does not cover directory creation.</li>
     <li><strong>Name length limits differ.</strong> Creation is limited to 255 bytes by <code>name_buf</code> (lines 311 and 317). Lookup passes names up to 1022 bytes. This page did not trace whether another path can create longer names.</li>
-    <li><strong>Non-ASCII names fail on normalization or case-insensitive volumes.</strong> <code>apfs_name_hash</code> returns <code>EOPNOTSUPP</code> for any code point above 0x7f when either flag is set (lines 188 to 190). The driver has no Unicode fold or normalization table.</li>
+    <li><strong>Non-ASCII names follow the Apple reference only.</strong> They no longer fail (<code>apfs_name_hash</code> uses the NFD and case-fold module), but no macOS-written disk with such names has been decoded, so their hashes are not checked against macOS.</li>
     <li><strong>The inode is written before the drec.</strong> <code>apfs_create_file</code> inserts the inode record at lines 4811 and 4812 and the drec at lines 4834 and 4835. Both run inside the same transaction, so a failure aborts the transaction (lines 4813 to 4815 and 4837 to 4839).</li>
     <li><strong>Lookup and readdir print on every call.</strong> The debug messages in <code>apfs_vop_lookup</code> (lines 221 to 223) and <code>apfs_vop_readdir</code> (lines 968 to 970) are unconditional.</li>
   </ul>

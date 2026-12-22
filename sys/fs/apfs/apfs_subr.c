@@ -1803,8 +1803,99 @@ apfs_omap_lookup(struct apfsmount *amp, oid_t omap_oid, oid_t oid, xid_t xid,
 	return apfs_omap_lookup_internal(amp, NULL, omap_oid, oid, xid, paddrp);
 }
 
+/* APFS_NAME_HELPERS_BEGIN: extracted verbatim by tests/fs/apfs/t_names.c */
+/*
+ * Derive the name handling of a volume from its incompatible features.
+ * A case-sensitive volume (no APFS_INCOMPAT_CASE_INSENSITIVE) never folds
+ * case. Names are hashed in NFD form on every volume.
+ */
+void
+apfs_name_mode_init(struct apfsmount *amp)
+{
+	uint64_t incompat = le64toh(amp->am_sb.apfs_incompatible_features);
+
+	amp->am_name_casefold =
+	    (incompat & APFS_INCOMPAT_CASE_INSENSITIVE) != 0;
+	amp->am_name_nfd = true;
+}
+
+/*
+ * Build the key of a directory record: the object id and type word, the
+ * length (with its NUL) and hash word, then the NUL-terminated name. The
+ * layout is the same on case-sensitive and case-insensitive volumes. On
+ * success the caller owns *keyp and frees it with kmem_free(*keyp, *keylenp).
+ */
+int
+apfs_drec_key_build(const struct apfsmount *amp, oid_t parent,
+    const char *name, size_t namelen, void **keyp, size_t *keylenp)
+{
+	j_drec_key_t *key;
+	size_t keylen;
+	uint32_t hash;
+	int error;
+
+	if (amp == NULL || name == NULL || keyp == NULL || keylenp == NULL ||
+	    namelen == 0)
+		return EINVAL;
+	if (namelen >= DREC_NLEN_MASK)
+		return ENAMETOOLONG;
+
+	error = apfs_name_hash(amp, name, namelen, &hash);
+	if (error != 0)
+		return error;
+
+	keylen = sizeof(*key) + namelen + 1;
+	key = kmem_zalloc(keylen, KM_SLEEP);
+	key->obj_id_and_type = htole64(APFS_KEY(parent, APFS_TYPE_DIR_REC));
+	key->name_len_and_hash = htole32((hash << DREC_HASH_SHIFT) |
+	    ((uint32_t)(namelen + 1) & DREC_NLEN_MASK));
+	memcpy(key->name, name, namelen);
+	key->name[namelen] = '\0';
+
+	*keyp = key;
+	*keylenp = keylen;
+	return 0;
+}
+
+/*
+ * Check that a name is valid for this volume (UTF-8, hashable). Used to
+ * reject a bad name before a transaction starts.
+ */
+int
+apfs_name_check(const struct apfsmount *amp, const char *name, size_t len)
+{
+	uint32_t hash;
+
+	return apfs_name_hash(amp, name, len, &hash);
+}
+
+/*
+ * Locate the name inside a directory record key. *namep points into the
+ * key, and *namelenp excludes the terminating NUL.
+ */
+int
+apfs_drec_key_name(const void *k, size_t klen, const char **namep,
+    size_t *namelenp)
+{
+	const j_drec_key_t *key = k;
+	uint32_t nlen;
+
+	if (k == NULL || namep == NULL || namelenp == NULL ||
+	    klen < sizeof(*key))
+		return EINVAL;
+	nlen = le32toh(key->name_len_and_hash) & DREC_NLEN_MASK;
+	if (nlen == 0 || nlen > klen - sizeof(*key))
+		return EINVAL;
+	if (key->name[nlen - 1] != '\0')
+		return EINVAL;
+	*namep = (const char *)key->name;
+	*namelenp = nlen - 1;
+	return 0;
+}
+
 static int
-apfs_key_compare(uint32_t type, const void *k1, size_t k1_len, const void *k2, size_t k2_len)
+apfs_key_compare(const struct apfsmount *amp, uint32_t type, const void *k1,
+    size_t k1_len, const void *k2, size_t k2_len)
 {
     if ((type & OBJECT_TYPE_MASK) == OBJ_OMAP) {
         const omap_key_t *ok1 = k1;
@@ -1852,6 +1943,23 @@ apfs_key_compare(uint32_t type, const void *k1, size_t k1_len, const void *k2, s
         if (h1 < h2) return -1;
         if (h1 > h2) return 1;
 
+        const char *name1, *name2;
+        size_t namelen1, namelen2;
+        int order;
+
+        /*
+         * Equal hashes: order by the names as the volume sees them, so
+         * that Foo and foo are the same key on a case-insensitive
+         * volume. A stored name that is not valid UTF-8, or a scan
+         * start key without a name, cannot be transformed; those are
+         * ordered by their bytes, which keeps the order deterministic.
+         */
+        if (apfs_drec_key_name(k1, k1_len, &name1, &namelen1) == 0 &&
+            apfs_drec_key_name(k2, k2_len, &name2, &namelen2) == 0 &&
+            apfs_name_order(amp, name1, namelen1, name2, namelen2,
+            &order) == 0)
+            return order;
+
         uint32_t len1 = nh1 & DREC_NLEN_MASK;
         uint32_t len2 = nh2 & DREC_NLEN_MASK;
         int len = MIN(len1, len2);
@@ -1870,6 +1978,7 @@ apfs_key_compare(uint32_t type, const void *k1, size_t k1_len, const void *k2, s
 
     return 0;
 }
+/* APFS_NAME_HELPERS_END */
 
 static int
 apfs_btree_entry(struct apfsmount *amp, btree_node_phys_t *node,
@@ -2159,7 +2268,7 @@ apfs_btree_search(struct apfsmount *amp, oid_t omap_oid, oid_t tree_oid,
                 brelse(bp, 0);
                 return error;
             }
-            cmp = apfs_key_compare(tree_subtype,
+            cmp = apfs_key_compare(amp, tree_subtype,
                 key, key_len, k_ptr, k_len);
             if (cmp == 0) {
                 last_match = mid;
@@ -2196,12 +2305,12 @@ apfs_btree_search(struct apfsmount *amp, oid_t omap_oid, oid_t tree_oid,
             } else if (((le64toh(*(uint64_t *)key) & OBJ_TYPE_MASK) >>
                 OBJ_TYPE_SHIFT) ==
                 APFS_TYPE_EXTENT) {
-                if (apfs_key_compare(
+                if (apfs_key_compare(amp,
                     tree_subtype, key, key_len, k_ptr,
                     k_len) < 0)
                     match_error = ENOENT;
             } else {
-                if (apfs_key_compare(
+                if (apfs_key_compare(amp,
                     tree_subtype, key, key_len, k_ptr,
                     k_len) != 0)
                     match_error = ENOENT;
@@ -2426,7 +2535,7 @@ apfs_btree_iterate(struct apfsmount *amp, oid_t omap_oid, oid_t tree_oid, void *
 				    &k_ptr, &k_len, &v_ptr, &v_len);
 				if (error)
 					break;
-				if (apfs_key_compare(tree_subtype, k_ptr, k_len,
+				if (apfs_key_compare(amp, tree_subtype, k_ptr, k_len,
 				    start_key, key_len) < 0)
 					continue;
 				error = cb(arg, k_ptr, k_len, v_ptr, v_len);
@@ -2455,7 +2564,7 @@ apfs_btree_iterate(struct apfsmount *amp, oid_t omap_oid, oid_t tree_oid, void *
 					brelse(bp, 0);
 					goto out;
 				}
-				if (apfs_key_compare(tree_subtype, start_key,
+				if (apfs_key_compare(amp, tree_subtype, start_key,
 				    key_len, index_key, index_key_len) < 0)
 					high = mid - 1;
 				else
@@ -2788,7 +2897,7 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 				}
 				uint32_t subtype = (tree_flags & BTREE_HASHED) ? APFS_TYPE_ANY :
 				    ((flags & BTNODE_FIXED_KV_SIZE) ? OBJ_OMAP : OBJ_FSTREE);
-				int cmp = apfs_key_compare(subtype, key, key_len, k_ptr, k_len);
+				int cmp = apfs_key_compare(amp, subtype, key, key_len, k_ptr, k_len);
 				if (cmp == 0) {
 					ins_idx = i;
 					is_replace = true;
@@ -2816,7 +2925,7 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 				return error;
 			}
 			uint32_t subtype = (flags & BTNODE_FIXED_KV_SIZE) ? OBJ_OMAP : OBJ_FSTREE;
-			if (apfs_key_compare(subtype, key, key_len, k_ptr, k_len) >= 0)
+			if (apfs_key_compare(amp, subtype, key, key_len, k_ptr, k_len) >= 0)
 				child_idx = i;
 			else
 				break;
@@ -3568,7 +3677,7 @@ apfs_btree_remove_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 					brelse(bp, 0);
 					return error;
 				}
-				if (apfs_key_compare(subtype, key, key_len, k_ptr, k_len) == 0) {
+				if (apfs_key_compare(amp, subtype, key, key_len, k_ptr, k_len) == 0) {
 					del_idx = i;
 					break;
 				}
@@ -3594,7 +3703,7 @@ apfs_btree_remove_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 				return error;
 			}
 			uint32_t subtype = (flags & BTNODE_FIXED_KV_SIZE) ? OBJ_OMAP : OBJ_FSTREE;
-			if (apfs_key_compare(subtype, key, key_len, k_ptr, k_len) >= 0)
+			if (apfs_key_compare(amp, subtype, key, key_len, k_ptr, k_len) >= 0)
 				child_idx = i;
 			else
 				break;
@@ -6404,6 +6513,50 @@ apfs_flush_superblock(struct apfsmount *amp)
 	return error;
 }
 
+/*
+ * Look up the directory record for name in parent, as the volume matches
+ * names (so Foo finds foo on a case-insensitive volume). Returns 0 and the
+ * file id when the record exists, ENOENT when it does not.
+ */
+static int
+apfs_drec_find(struct apfsmount *amp, oid_t parent, const char *name,
+    size_t namelen, oid_t *file_idp)
+{
+	j_drec_val_t val;
+	void *key;
+	size_t keylen;
+	int error;
+
+	error = apfs_drec_key_build(amp, parent, name, namelen, &key, &keylen);
+	if (error != 0)
+		return error;
+	error = apfs_btree_search(amp, le64toh(amp->am_sb.apfs_omap_oid),
+	    le64toh(amp->am_sb.apfs_root_tree_oid), key, keylen, &val,
+	    APFS_DREC_VAL_BASE_SIZE, NULL, 0, NULL);
+	kmem_free(key, keylen);
+	if (error == 0 && file_idp != NULL)
+		*file_idp = le64toh(val.file_id);
+	return error;
+}
+
+/*
+ * A new name must not match an existing one. Without this check the insert
+ * would replace the existing record, because equal keys are updated.
+ */
+static int
+apfs_drec_must_not_exist(struct apfsmount *amp, oid_t parent,
+    const char *name, size_t namelen)
+{
+	int error;
+
+	error = apfs_drec_find(amp, parent, name, namelen, NULL);
+	if (error == 0)
+		return EEXIST;
+	if (error == ENOENT)
+		return 0;
+	return error;
+}
+
 int
 apfs_create_file(struct apfsmount *amp, oid_t parent_oid, const char *name,
     mode_t mode, uid_t uid, gid_t gid, oid_t *new_oidp)
@@ -6411,8 +6564,6 @@ apfs_create_file(struct apfsmount *amp, oid_t parent_oid, const char *name,
 	apfs_tx_t tx;
 	oid_t new_ino_oid;
 	uint32_t name_len = strlen(name);
-	uint64_t incompat_features = le64toh(amp->am_sb.apfs_incompatible_features);
-	uint32_t name_hash = 0;
 	struct timespec ts;
 	uint64_t now_ns;
 	int error;
@@ -6420,10 +6571,7 @@ apfs_create_file(struct apfsmount *amp, oid_t parent_oid, const char *name,
 	if (uid == (uid_t)VNOVAL || gid == (gid_t)VNOVAL)
 		return EINVAL;
 
-	error = apfs_name_hash(name, name_len,
-	    (incompat_features & APFS_INCOMPAT_CASE_INSENSITIVE) != 0,
-	    (incompat_features & APFS_INCOMPAT_NORMALIZATION_INSENSITIVE) != 0,
-	    &name_hash);
+	error = apfs_name_check(amp, name, name_len);
 	if (error != 0)
 		return error;
 
@@ -6433,6 +6581,12 @@ apfs_create_file(struct apfsmount *amp, oid_t parent_oid, const char *name,
 	error = apfs_tx_begin(amp, &tx);
 	if (error != 0)
 		return error;
+
+	error = apfs_drec_must_not_exist(amp, parent_oid, name, name_len);
+	if (error != 0) {
+		apfs_tx_abort(&tx);
+		return error;
+	}
 	APFS_TRACE("create_file xid=0x%llx parent=0x%llx name=%s begin\n",
 	    (unsigned long long)tx.tx_xid, (unsigned long long)parent_oid,
 	    name);
@@ -6494,14 +6648,15 @@ apfs_create_file(struct apfsmount *amp, oid_t parent_oid, const char *name,
 	}
 
 	/* 2. Directory Entry Record */
-	size_t drec_key_size = sizeof(j_drec_key_t) + name_len + 1;
-	j_drec_key_t *drec_key = kmem_zalloc(drec_key_size, KM_SLEEP);
-	drec_key->obj_id_and_type = htole64((parent_oid & OBJ_ID_MASK) |
-	    ((uint64_t)APFS_TYPE_DIR_REC << OBJ_TYPE_SHIFT));
-	drec_key->name_len_and_hash = htole32((name_hash << DREC_HASH_SHIFT) |
-	    ((name_len + 1) & DREC_NLEN_MASK));
-	memcpy(drec_key->name, name, name_len);
-	drec_key->name[name_len] = '\0';
+	size_t drec_key_size;
+	void *drec_key;
+
+	error = apfs_drec_key_build(amp, parent_oid, name, name_len,
+	    &drec_key, &drec_key_size);
+	if (error != 0) {
+		apfs_tx_abort(&tx);
+		return error;
+	}
 
 	j_drec_val_t drec_val;
 	memset(&drec_val, 0, sizeof(drec_val));
@@ -6990,16 +7145,11 @@ apfs_create_dir(struct apfsmount *amp, oid_t parent_oid, const char *name,
 	apfs_tx_t tx;
 	oid_t new_ino_oid;
 	uint32_t name_len = strlen(name);
-	uint64_t incompat_features = le64toh(amp->am_sb.apfs_incompatible_features);
-	uint32_t name_hash = 0;
 	struct timespec ts;
 	uint64_t now_ns;
 	int error;
 
-	error = apfs_name_hash(name, name_len,
-	    (incompat_features & APFS_INCOMPAT_CASE_INSENSITIVE) != 0,
-	    (incompat_features & APFS_INCOMPAT_NORMALIZATION_INSENSITIVE) != 0,
-	    &name_hash);
+	error = apfs_name_check(amp, name, name_len);
 	if (error != 0)
 		return error;
 
@@ -7009,6 +7159,12 @@ apfs_create_dir(struct apfsmount *amp, oid_t parent_oid, const char *name,
 	error = apfs_tx_begin(amp, &tx);
 	if (error != 0)
 		return error;
+
+	error = apfs_drec_must_not_exist(amp, parent_oid, name, name_len);
+	if (error != 0) {
+		apfs_tx_abort(&tx);
+		return error;
+	}
 
 	new_ino_oid = le64toh(amp->am_sb.apfs_next_obj_id);
 	amp->am_sb.apfs_next_obj_id = htole64(new_ino_oid + 1);
@@ -7055,14 +7211,15 @@ apfs_create_dir(struct apfsmount *amp, oid_t parent_oid, const char *name,
 	}
 
 	/* 2. Directory Entry Record */
-	size_t drec_key_size = sizeof(j_drec_key_t) + name_len + 1;
-	j_drec_key_t *drec_key = kmem_zalloc(drec_key_size, KM_SLEEP);
-	drec_key->obj_id_and_type = htole64((parent_oid & OBJ_ID_MASK) |
-	    ((uint64_t)APFS_TYPE_DIR_REC << OBJ_TYPE_SHIFT));
-	drec_key->name_len_and_hash = htole32((name_hash << DREC_HASH_SHIFT) |
-	    ((name_len + 1) & DREC_NLEN_MASK));
-	memcpy(drec_key->name, name, name_len);
-	drec_key->name[name_len] = '\0';
+	size_t drec_key_size;
+	void *drec_key;
+
+	error = apfs_drec_key_build(amp, parent_oid, name, name_len,
+	    &drec_key, &drec_key_size);
+	if (error != 0) {
+		apfs_tx_abort(&tx);
+		return error;
+	}
 
 	j_drec_val_t drec_val;
 	memset(&drec_val, 0, sizeof(drec_val));
@@ -7127,19 +7284,14 @@ apfs_unlink_entry_tx(apfs_tx_t *tx, oid_t *root_tree_oid, oid_t parent_oid,
 	struct apfsmount *amp = tx->tx_amp;
 	oid_t omap_oid = le64toh(amp->am_sb.apfs_omap_oid);
 	uint32_t name_len = strlen(name);
-	uint64_t incompat_features = le64toh(amp->am_sb.apfs_incompatible_features);
-	uint32_t name_hash = 0;
 	size_t drec_key_size;
-	j_drec_key_t *drec_key;
+	void *drec_key;
 	j_key_t ino_key;
 	uint8_t *ino_buf;
 	size_t ino_len = 0;
 	int error;
 
-	error = apfs_name_hash(name, name_len,
-	    (incompat_features & APFS_INCOMPAT_CASE_INSENSITIVE) != 0,
-	    (incompat_features & APFS_INCOMPAT_NORMALIZATION_INSENSITIVE) != 0,
-	    &name_hash);
+	error = apfs_name_check(amp, name, name_len);
 	if (error != 0)
 		return error;
 
@@ -7165,14 +7317,10 @@ apfs_unlink_entry_tx(apfs_tx_t *tx, oid_t *root_tree_oid, oid_t parent_oid,
 	}
 
 	/* 1. Remove parent directory entry */
-	drec_key_size = sizeof(j_drec_key_t) + name_len + 1;
-	drec_key = kmem_zalloc(drec_key_size, KM_SLEEP);
-	drec_key->obj_id_and_type = htole64((parent_oid & OBJ_ID_MASK) |
-	    ((uint64_t)APFS_TYPE_DIR_REC << OBJ_TYPE_SHIFT));
-	drec_key->name_len_and_hash = htole32((name_hash << DREC_HASH_SHIFT) |
-	    ((name_len + 1) & DREC_NLEN_MASK));
-	memcpy(drec_key->name, name, name_len);
-	drec_key->name[name_len] = '\0';
+	error = apfs_drec_key_build(amp, parent_oid, name, name_len,
+	    &drec_key, &drec_key_size);
+	if (error != 0)
+		return error;
 
 	error = apfs_btree_remove_record(tx, omap_oid, root_tree_oid,
 	    drec_key, drec_key_size);
@@ -7339,18 +7487,13 @@ apfs_create_symlink(struct apfsmount *amp, oid_t parent_oid, const char *name,
 	oid_t new_ino_oid;
 	uint32_t name_len = strlen(name);
 	uint32_t target_len = strlen(target);
-	uint64_t incompat_features = le64toh(amp->am_sb.apfs_incompatible_features);
-	uint32_t name_hash = 0;
 	struct timespec ts;
 	uint64_t now_ns;
 	apfs_paddr_t target_paddr;
 	struct buf *bp;
 	int error;
 
-	error = apfs_name_hash(name, name_len,
-	    (incompat_features & APFS_INCOMPAT_CASE_INSENSITIVE) != 0,
-	    (incompat_features & APFS_INCOMPAT_NORMALIZATION_INSENSITIVE) != 0,
-	    &name_hash);
+	error = apfs_name_check(amp, name, name_len);
 	if (error != 0)
 		return error;
 
@@ -7360,6 +7503,12 @@ apfs_create_symlink(struct apfsmount *amp, oid_t parent_oid, const char *name,
 	error = apfs_tx_begin(amp, &tx);
 	if (error != 0)
 		return error;
+
+	error = apfs_drec_must_not_exist(amp, parent_oid, name, name_len);
+	if (error != 0) {
+		apfs_tx_abort(&tx);
+		return error;
+	}
 
 	new_ino_oid = le64toh(amp->am_sb.apfs_next_obj_id);
 	amp->am_sb.apfs_next_obj_id = htole64(new_ino_oid + 1);
@@ -7445,14 +7594,15 @@ apfs_create_symlink(struct apfsmount *amp, oid_t parent_oid, const char *name,
 	}
 
 	/* 4. Directory Entry Record */
-	size_t drec_key_size = sizeof(j_drec_key_t) + name_len + 1;
-	j_drec_key_t *drec_key = kmem_zalloc(drec_key_size, KM_SLEEP);
-	drec_key->obj_id_and_type = htole64((parent_oid & OBJ_ID_MASK) |
-	    ((uint64_t)APFS_TYPE_DIR_REC << OBJ_TYPE_SHIFT));
-	drec_key->name_len_and_hash = htole32((name_hash << DREC_HASH_SHIFT) |
-	    ((name_len + 1) & DREC_NLEN_MASK));
-	memcpy(drec_key->name, name, name_len);
-	drec_key->name[name_len] = '\0';
+	size_t drec_key_size;
+	void *drec_key;
+
+	error = apfs_drec_key_build(amp, parent_oid, name, name_len,
+	    &drec_key, &drec_key_size);
+	if (error != 0) {
+		apfs_tx_abort(&tx);
+		return error;
+	}
 
 	j_drec_val_t drec_val;
 	memset(&drec_val, 0, sizeof(drec_val));
@@ -7491,22 +7641,23 @@ apfs_rename_file(struct apfsmount *amp, oid_t from_parent_oid, const char *from_
 	oid_t root_tree_oid, omap_oid;
 	uint32_t from_len = strlen(from_name);
 	uint32_t to_len = strlen(to_name);
-	uint64_t incompat_features = le64toh(amp->am_sb.apfs_incompatible_features);
-	bool ci = (incompat_features & APFS_INCOMPAT_CASE_INSENSITIVE) != 0;
-	bool ni = (incompat_features & APFS_INCOMPAT_NORMALIZATION_INSENSITIVE) != 0;
-	uint32_t from_hash = 0, to_hash = 0;
 	uint64_t old_parent, old_change_time;
 	struct timespec ts;
 	uint64_t now_ns;
+	oid_t dest_oid = 0;
+	bool same_file = false;
+	bool same_name = false;
 	int error;
 
 	if (amp == NULL || fnode == NULL)
 		return EINVAL;
 
-	error = apfs_name_hash(from_name, from_len, ci, ni, &from_hash);
-	if (error != 0) return error;
-	error = apfs_name_hash(to_name, to_len, ci, ni, &to_hash);
-	if (error != 0) return error;
+	error = apfs_name_check(amp, from_name, from_len);
+	if (error != 0)
+		return error;
+	error = apfs_name_check(amp, to_name, to_len);
+	if (error != 0)
+		return error;
 
 	nanotime(&ts);
 	now_ns = (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
@@ -7517,8 +7668,43 @@ apfs_rename_file(struct apfsmount *amp, oid_t from_parent_oid, const char *from_
 	root_tree_oid = le64toh(amp->am_sb.apfs_root_tree_oid);
 	omap_oid = le64toh(amp->am_sb.apfs_omap_oid);
 
+	/*
+	 * Find out what the destination name matches before anything is
+	 * changed. On a case-insensitive volume it can match the file being
+	 * renamed (a case-only rename); that record is replaced, not
+	 * unlinked, or the file would be deleted. A match with another file
+	 * must be the one the caller found, which is then unlinked.
+	 */
+	error = apfs_drec_find(amp, to_parent_oid, to_name, to_len, &dest_oid);
+	if (error == 0) {
+		if (dest_oid == fnode->a_oid) {
+			same_file = true;
+		} else if (tnode == NULL || tnode->a_oid != dest_oid) {
+			error = EEXIST;
+		}
+	} else if (error == ENOENT) {
+		error = 0;
+	}
+	if (error != 0) {
+		apfs_tx_abort(&tx);
+		return error;
+	}
+	if (same_file) {
+		error = apfs_name_equal(amp, from_name, from_len, to_name,
+		    to_len, &same_name);
+		if (error != 0) {
+			apfs_tx_abort(&tx);
+			return error;
+		}
+		if (from_parent_oid != to_parent_oid || !same_name) {
+			/* Two names of one file: nothing to do. */
+			apfs_tx_abort(&tx);
+			return 0;
+		}
+	}
+
 	/* An existing destination is unlinked in this same transaction */
-	if (tnode != NULL) {
+	if (tnode != NULL && !same_file) {
 		error = apfs_unlink_entry_tx(&tx, &root_tree_oid, to_parent_oid,
 		    to_name, tnode->a_oid,
 		    tnode->a_vnode && tnode->a_vnode->v_type == VDIR);
@@ -7529,14 +7715,15 @@ apfs_rename_file(struct apfsmount *amp, oid_t from_parent_oid, const char *from_
 	}
 
 	/* 1. Remove source DREC */
-	size_t from_drec_key_size = sizeof(j_drec_key_t) + from_len + 1;
-	j_drec_key_t *from_drec_key = kmem_zalloc(from_drec_key_size, KM_SLEEP);
-	from_drec_key->obj_id_and_type = htole64((from_parent_oid & OBJ_ID_MASK) |
-	    ((uint64_t)APFS_TYPE_DIR_REC << OBJ_TYPE_SHIFT));
-	from_drec_key->name_len_and_hash = htole32((from_hash << DREC_HASH_SHIFT) |
-	    ((from_len + 1) & DREC_NLEN_MASK));
-	memcpy(from_drec_key->name, from_name, from_len);
-	from_drec_key->name[from_len] = '\0';
+	size_t from_drec_key_size;
+	void *from_drec_key;
+
+	error = apfs_drec_key_build(amp, from_parent_oid, from_name, from_len,
+	    &from_drec_key, &from_drec_key_size);
+	if (error != 0) {
+		apfs_tx_abort(&tx);
+		return error;
+	}
 
 	error = apfs_btree_remove_record(&tx, omap_oid, &root_tree_oid,
 	    from_drec_key, from_drec_key_size);
@@ -7547,14 +7734,15 @@ apfs_rename_file(struct apfsmount *amp, oid_t from_parent_oid, const char *from_
 	}
 
 	/* 2. Insert destination DREC */
-	size_t to_drec_key_size = sizeof(j_drec_key_t) + to_len + 1;
-	j_drec_key_t *to_drec_key = kmem_zalloc(to_drec_key_size, KM_SLEEP);
-	to_drec_key->obj_id_and_type = htole64((to_parent_oid & OBJ_ID_MASK) |
-	    ((uint64_t)APFS_TYPE_DIR_REC << OBJ_TYPE_SHIFT));
-	to_drec_key->name_len_and_hash = htole32((to_hash << DREC_HASH_SHIFT) |
-	    ((to_len + 1) & DREC_NLEN_MASK));
-	memcpy(to_drec_key->name, to_name, to_len);
-	to_drec_key->name[to_len] = '\0';
+	size_t to_drec_key_size;
+	void *to_drec_key;
+
+	error = apfs_drec_key_build(amp, to_parent_oid, to_name, to_len,
+	    &to_drec_key, &to_drec_key_size);
+	if (error != 0) {
+		apfs_tx_abort(&tx);
+		return error;
+	}
 
 	uint16_t drec_flags = (fnode->a_vnode && fnode->a_vnode->v_type == VDIR) ? DT_DIR :
 	    ((fnode->a_vnode && fnode->a_vnode->v_type == VLNK) ? DT_LNK : DT_REG);

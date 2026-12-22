@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 520" width="1000" height="520" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrowBlue" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#3f5fb0"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1000" height="520" fill="#ffffff"/>
+  <text x="500" y="36" text-anchor="middle" font-size="22" font-weight="bold" fill="#22386e">Directory record key: the same layout on both volume kinds</text>
+  <text x="500" y="60" text-anchor="middle" font-size="14" fill="#22386e">decoded from a macOS case-sensitive volume (incompatible 0x8) and a case-insensitive one (0x1)</text>
+
+  <!-- byte ruler -->
+  <text x="60" y="104" font-size="12" fill="#1c2a4a">byte 0</text>
+  <text x="330" y="104" font-size="12" fill="#1c2a4a">byte 8</text>
+  <text x="520" y="104" font-size="12" fill="#1c2a4a">byte 12</text>
+
+  <rect x="60" y="112" width="260" height="70" fill="#a9c9ea" stroke="#3f5fb0" stroke-width="2"/>
+  <text x="190" y="140" text-anchor="middle" font-size="14" font-weight="bold" fill="#22386e">obj_id_and_type</text>
+  <text x="190" y="162" text-anchor="middle" font-size="12" fill="#1c2a4a">type 9 (dir rec) in the top 4 bits</text>
+  <text x="190" y="176" text-anchor="middle" font-size="12" fill="#1c2a4a">parent directory id in the low 60</text>
+
+  <rect x="320" y="112" width="190" height="70" fill="#e6f1fb" stroke="#3f5fb0" stroke-width="2"/>
+  <text x="415" y="140" text-anchor="middle" font-size="14" font-weight="bold" fill="#22386e">name_len_and_hash</text>
+  <text x="415" y="162" text-anchor="middle" font-size="12" fill="#1c2a4a">hash &lt;&lt; 10 | (length + 1)</text>
+  <text x="415" y="176" text-anchor="middle" font-size="12" fill="#1c2a4a">22-bit hash, 10-bit length</text>
+
+  <rect x="510" y="112" width="430" height="70" fill="#ffffff" stroke="#3f5fb0" stroke-width="2"/>
+  <text x="725" y="140" text-anchor="middle" font-size="14" font-weight="bold" fill="#22386e">name (UTF-8) and a NUL</text>
+  <text x="725" y="162" text-anchor="middle" font-size="12" fill="#1c2a4a">stored as typed: never folded, never normalized</text>
+  <text x="725" y="176" text-anchor="middle" font-size="12" fill="#1c2a4a">the length counts the NUL</text>
+
+  <!-- example -->
+  <text x="60" y="226" font-size="15" font-weight="bold" fill="#22386e">Example from the case-sensitive disk: ".Spotlight-V100" under parent 2</text>
+  <rect x="60" y="238" width="880" height="84" rx="8" fill="#e6f1fb" stroke="#a9c9ea" stroke-width="2"/>
+  <text x="80" y="264" font-size="13" fill="#1c2a4a">name_len_and_hash = 0xb2b7e010</text>
+  <text x="80" y="284" font-size="13" fill="#1c2a4a">length = 0xb2b7e010 &amp; 0x3ff = 16  (15 characters and the NUL)</text>
+  <text x="80" y="304" font-size="13" fill="#1c2a4a">hash   = 0xb2b7e010 &gt;&gt; 10 = 0x2cadf8, the CRC-32C of the unfolded name (folded it would be 0x8b785)</text>
+
+  <!-- hash input -->
+  <text x="60" y="366" font-size="15" font-weight="bold" fill="#22386e">What the hash is computed over</text>
+  <rect x="60" y="378" width="200" height="60" rx="8" fill="#a9c9ea" stroke="#3f5fb0" stroke-width="2"/>
+  <text x="160" y="404" text-anchor="middle" font-size="13" font-weight="bold" fill="#22386e">name as typed</text>
+  <text x="160" y="424" text-anchor="middle" font-size="12" fill="#1c2a4a">UTF-8, checked</text>
+  <line x1="260" y1="408" x2="300" y2="408" stroke="#3f5fb0" stroke-width="2" marker-end="url(#arrowBlue)"/>
+  <rect x="300" y="378" width="200" height="60" rx="8" fill="#e6f1fb" stroke="#3f5fb0" stroke-width="2"/>
+  <text x="400" y="404" text-anchor="middle" font-size="13" font-weight="bold" fill="#22386e">NFD</text>
+  <text x="400" y="424" text-anchor="middle" font-size="12" fill="#1c2a4a">every volume</text>
+  <line x1="500" y1="408" x2="540" y2="408" stroke="#3f5fb0" stroke-width="2" marker-end="url(#arrowBlue)"/>
+  <rect x="540" y="378" width="200" height="60" rx="8" fill="#ffffff" stroke="#2f58a8" stroke-width="2" stroke-dasharray="5 3"/>
+  <text x="640" y="404" text-anchor="middle" font-size="13" font-weight="bold" fill="#22386e">case fold</text>
+  <text x="640" y="424" text-anchor="middle" font-size="12" fill="#1c2a4a">only if incompat has 0x1</text>
+  <line x1="740" y1="408" x2="780" y2="408" stroke="#3f5fb0" stroke-width="2" marker-end="url(#arrowBlue)"/>
+  <rect x="780" y="378" width="160" height="60" rx="8" fill="#22386e"/>
+  <text x="860" y="404" text-anchor="middle" font-size="13" font-weight="bold" fill="#e6f1fb">CRC-32C</text>
+  <text x="860" y="424" text-anchor="middle" font-size="12" fill="#ffffff">UTF-32LE, low 22 bits</text>
+
+  <text x="60" y="478" font-size="13" fill="#1c2a4a">The CRC starts at 0xffffffff, is reflected (polynomial 0x82f63b78), has no final complement and no terminating NUL.</text>
+  <text x="60" y="498" font-size="13" fill="#1c2a4a">The ASCII results match every key decoded from the macOS disks. The non-ASCII rules follow the Apple reference only.</text>
+</svg>

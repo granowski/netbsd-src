@@ -58,6 +58,8 @@
 #define APFS_OMAP_MANUALLY_MANAGED 0x00000001
 #define APFS_FEATURE_HARDLINK_MAP_RECORDS 0x2ULL
 #define APFS_INCOMPAT_CASE_INSENSITIVE	0x1ULL
+/* What macOS writes for a case-sensitive volume (decoded from a disk). */
+#define APFS_INCOMPAT_CASE_SENSITIVE_VOLUME	0x8ULL
 #define APFS_CRYPTO_PERSISTENT_CLASS	6
 #define APFS_CRYPTO_KEY_OS_VERSION	0x15480528
 #define APFS_INODE_NO_RSRC_FORK	0x8000ULL
@@ -888,10 +890,15 @@ obj_init(void *block, uint64_t oid, uint32_t type, uint32_t subtype)
 	o->subtype = htole32(subtype);
 }
 
+/* Set by -s: the volume is case-sensitive and names are not case-folded. */
+static bool case_sensitive;
+
 /*
- * The name hash of a directory record on a case-insensitive volume: CRC-32C
- * over the lower-cased code points as 32-bit little-endian words, low 22
- * bits. Only ASCII names are needed here; the names are constants.
+ * The name hash of a directory record: CRC-32C over the code points as
+ * 32-bit little-endian words, low 22 bits. A case-insensitive volume
+ * lower-cases the name first; a case-sensitive one hashes it as it is (the
+ * stored hashes of a macOS case-sensitive volume match this). Only ASCII
+ * names are needed here; the names are constants.
  */
 static uint32_t
 drec_name_hash(const char *name)
@@ -901,7 +908,7 @@ drec_name_hash(const char *name)
 	for (; *name != '\0'; name++) {
 		uint32_t cp = (uint8_t)*name;
 
-		if (cp >= 'A' && cp <= 'Z')
+		if (!case_sensitive && cp >= 'A' && cp <= 'Z')
 			cp += 'a' - 'A';
 		for (size_t i = 0; i < sizeof(cp); i++) {
 			crc ^= (cp >> (i * 8)) & 0xff;
@@ -1349,7 +1356,8 @@ format_apfs(int fd, uint64_t block_count, const char *volname)
 	vsb->magic = htole32(APFS_MAGIC);
 	vsb->fs_index = htole32(0);
 	vsb->features = htole64(APFS_FEATURE_HARDLINK_MAP_RECORDS);
-	vsb->incompatible_features = htole64(APFS_INCOMPAT_CASE_INSENSITIVE);
+	vsb->incompatible_features = htole64(case_sensitive ?
+	    APFS_INCOMPAT_CASE_SENSITIVE_VOLUME : APFS_INCOMPAT_CASE_INSENSITIVE);
 	vsb->unmount_time = htole64(now);
 	vsb->fs_alloc_count = htole64(APFS_VOL_OWN_BLOCKS);
 	put16(block, offsetof(apfs_superblock_t, meta_crypto), 5);
@@ -1604,8 +1612,11 @@ main(int argc, char *argv[])
 	bool wedge = false;
 	int ch, fd, pfd = -1, rv;
 
-	while ((ch = getopt(argc, argv, "v:")) != -1) {
+	while ((ch = getopt(argc, argv, "sv:")) != -1) {
 		switch (ch) {
+		case 's':
+			case_sensitive = true;
+			break;
 		case 'v':
 			volname = optarg;
 			break;
@@ -1661,8 +1672,9 @@ main(int argc, char *argv[])
 	if (close(fd) == -1 && rv == 0)
 		err(EXIT_FAILURE, "cannot close %s", argv[0]);
 	if (rv == 0) {
-		printf("Created APFS container with volume \"%s\" on %s "
-		    "(%llu blocks, %u-byte blocks)\n", volname, argv[0],
+		printf("Created APFS container with %svolume \"%s\" on %s "
+		    "(%llu blocks, %u-byte blocks)\n",
+		    case_sensitive ? "case-sensitive " : "", volname, argv[0],
 		    (unsigned long long)block_count, APFS_BLOCK_SIZE);
 		if (tail_bytes != 0)
 			printf("ignoring %llu trailing bytes not used by the "
@@ -1674,6 +1686,7 @@ main(int argc, char *argv[])
 static void
 usage(void)
 {
-	fprintf(stderr, "usage: %s [-v volume_name] device\n", getprogname());
+	fprintf(stderr, "usage: %s [-s] [-v volume_name] device\n",
+	    getprogname());
 	exit(EXIT_FAILURE);
 }

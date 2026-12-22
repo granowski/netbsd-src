@@ -8,6 +8,7 @@
 .Nd construct a new Apple File System (APFS)
 .Sh SYNOPSIS
 .Nm
+.Op Fl s
 .Op Fl v Ar volume_name
 .Ar device
 .Sh DESCRIPTION
@@ -23,6 +24,17 @@ entire target.
 .Pp
 The following options are available:
 .Bl -tag -width indent
+.It Fl s
+Create a case-sensitive volume, so that names such as
+.Pa Foo
+and
+.Pa foo
+are different files.
+The volume's incompatible feature flags are set to 0x8, the value macOS
+writes for a case-sensitive volume, instead of 0x1 (case-insensitive), and
+directory record name hashes are computed without case folding.
+The rest of the volume is the same.
+Without this option the volume is case-insensitive.
 .It Fl v Ar volume_name
 Specify the name of the initial APFS volume.
 If not specified, "Untitled" is used.
@@ -30,11 +42,15 @@ If not specified, "Untitled" is used.
 .Pp
 This implementation creates a 4 KiB-block, single-volume APFS container.
 The volume is unencrypted, unsealed and case-insensitive, which is the
-default that macOS uses.
+default that macOS uses, unless
+.Fl s
+is given.
+The layout of a case-sensitive volume was decoded from a volume that macOS
+formatted; it has not yet been tested by mounting it on a Mac.
 The container uses the largest whole number of 4 KiB blocks that fits in the
 APFS partition. Any remainder smaller than 4 KiB is ignored.
-Multi-volume, encrypted, sealed, case-sensitive and other block-size
-configurations are not supported. The maximum size is limited by the Space
+Multi-volume, encrypted, sealed and other block-size configurations are not
+supported. The maximum size is limited by the Space
 Manager chunk-info block address table, which is about 3 TiB.
 The volume name is checked before anything is written to the target.
 .Pp

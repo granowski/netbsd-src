@@ -673,6 +673,15 @@ struct apfsmount {
     uint32_t         am_hash_size;
     uint8_t          am_root_hash[BTREE_NODE_HASH_SIZE_MAX];
     bool             am_sealed;
+    /*
+     * Name handling of the volume, set once at mount from
+     * apfs_incompatible_features. Case folding applies only when the
+     * volume is case-insensitive (APFS_INCOMPAT_CASE_INSENSITIVE); a
+     * case-sensitive volume never folds. Names are hashed in NFD form on
+     * every volume.
+     */
+    bool             am_name_casefold;
+    bool             am_name_nfd;
     bool             am_spaceman_write_safe;
     xid_t            am_fq_oldest_xid;
     /*
@@ -713,7 +722,21 @@ int apfs_btree_remove(struct apfsmount *, oid_t *, void *);
 int apfs_btree_remove_record(apfs_tx_t *, oid_t, oid_t *, const void *, size_t);
 int apfs_extent_lookup(struct apfsmount *, oid_t, oid_t, uint64_t, apfs_paddr_t *);
 int apfs_extent_replace(apfs_tx_t *, oid_t, uint64_t, uint64_t, apfs_paddr_t);
-int apfs_name_hash(const char *, size_t, bool, bool, uint32_t *);
+int apfs_name_hash(const struct apfsmount *, const char *, size_t, uint32_t *);
+int apfs_name_check(const struct apfsmount *, const char *, size_t);
+int apfs_name_order(const struct apfsmount *, const char *, size_t,
+    const char *, size_t, int *);
+int apfs_name_equal(const struct apfsmount *, const char *, size_t,
+    const char *, size_t, bool *);
+void apfs_name_mode_init(struct apfsmount *);
+/*
+ * Directory record keys. apfs_drec_key_build allocates the key with
+ * kmem_zalloc; the caller frees it with kmem_free(*keyp, *keylenp).
+ * apfs_drec_key_name returns a pointer into the key, not a copy.
+ */
+int apfs_drec_key_build(const struct apfsmount *, oid_t, const char *,
+    size_t, void **, size_t *);
+int apfs_drec_key_name(const void *, size_t, const char **, size_t *);
 int apfs_bread(struct apfsmount *, apfs_paddr_t, struct buf **);
 int apfs_getblk(struct apfsmount *, apfs_paddr_t, struct buf **);
 int apfs_bwrite(struct apfsmount *, apfs_paddr_t, struct buf *);

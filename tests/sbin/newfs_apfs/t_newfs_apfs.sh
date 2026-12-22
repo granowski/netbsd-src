@@ -82,6 +82,31 @@ check_tail()
 	    atf_fail "$others bytes past offset $off were modified"
 }
 
+# find_vsb <image>
+#	Print the container block number of the volume superblock (magic APSB
+#	at offset 32), or fail the test if there is none in the first blocks.
+find_vsb()
+{
+	local img=$1 n=0
+
+	while [ $n -lt 256 ]; do
+		if [ "$(get_at "$img" $(( $(cblock $n) + 32 )) 4)" = "41505342" ]
+		then
+			echo $n
+			return 0
+		fi
+		n=$((n + 1))
+	done
+	atf_fail "no volume superblock found in $img"
+}
+
+# has_hex <image> <hex>
+#	Succeed if the hex byte string occurs in the image at a byte boundary.
+has_hex()
+{
+	od -An -v -tx1 "$1" | tr -d ' \n' | grep -q "$2"
+}
+
 atf_test_case gpt_layout
 gpt_layout_head()
 {
@@ -312,9 +337,117 @@ nonexistent_device_body()
 	atf_check -s exit:1 -e match:"cannot open" newfs_apfs no-such-device
 }
 
+atf_test_case default_case_insensitive
+default_case_insensitive_head()
+{
+	atf_set "descr" "Without -s the volume is case-insensitive (0x1)"
+}
+default_case_insensitive_body()
+{
+	local vsb
+
+	make_image img $((MIB + 65536))
+	atf_check -s exit:0 -o match:'with volume "Untitled"' newfs_apfs img
+	vsb=$(find_vsb img)
+	check_at img $(( $(cblock $vsb) + 56 )) "$(le_bytes 1 8)"
+	# The root and private-dir directory records: key word, then the name.
+	has_hex img "05e471b6726f6f7400" || atf_fail "root record not found"
+	has_hex img "0c8ca6ac707269766174652d64697200" ||
+	    atf_fail "private-dir record not found"
+}
+
+atf_test_case case_sensitive
+case_sensitive_head()
+{
+	atf_set "descr" "-s writes a case-sensitive volume (incompatible 0x8)"
+}
+case_sensitive_body()
+{
+	local vsb
+
+	make_image img $((MIB + 65536))
+	atf_check -s exit:0 -o match:"case-sensitive volume" newfs_apfs -s img
+	vsb=$(find_vsb img)
+	check_at img $(( $(cblock $vsb) + 56 )) "$(le_bytes 8 8)"
+	# Features (offset 40) and read-only compatible features (48) are
+	# the same as for a case-insensitive volume.
+	check_at img $(( $(cblock $vsb) + 40 )) "$(le_bytes 2 8)"
+	check_at img $(( $(cblock $vsb) + 48 )) "$(le_bytes 0 8)"
+	# The container superblock is unchanged by -s.
+	check_at img $(( $(cblock 2) + 32 )) "4e585342"
+	check_at img $(( $(cblock 2) + 64 )) "$(le_bytes 2 8)"
+	check_at img $(( $(cblock 2) + 24 )) "$(le_bytes $((0x80000001)) 4)"
+	# Lower-case names hash the same on both volume kinds.
+	has_hex img "05e471b6726f6f7400" || atf_fail "root record not found"
+	has_hex img "0c8ca6ac707269766174652d64697200" ||
+	    atf_fail "private-dir record not found"
+}
+
+atf_test_case case_sensitive_volname
+case_sensitive_volname_head()
+{
+	atf_set "descr" "-s and -v work together, in either order"
+}
+case_sensitive_volname_body()
+{
+	local vsb
+
+	make_image img $((MIB + 65536))
+	atf_check -s exit:0 -o match:'case-sensitive volume "Data"' \
+	    newfs_apfs -s -v Data img
+	vsb=$(find_vsb img)
+	check_at img $(( $(cblock $vsb) + 56 )) "$(le_bytes 8 8)"
+
+	make_image img2 $((MIB + 65536))
+	atf_check -s exit:0 -o match:'case-sensitive volume "Data"' \
+	    newfs_apfs -v Data -s img2
+	vsb=$(find_vsb img2)
+	check_at img2 $(( $(cblock $vsb) + 56 )) "$(le_bytes 8 8)"
+}
+
+atf_test_case reformat_switches_kind
+reformat_switches_kind_head()
+{
+	atf_set "descr" "Reformatting changes the volume kind"
+}
+reformat_switches_kind_body()
+{
+	local vsb
+
+	make_image img $((MIB + 65536))
+	atf_check -s exit:0 -o ignore newfs_apfs -s img
+	vsb=$(find_vsb img)
+	check_at img $(( $(cblock $vsb) + 56 )) "$(le_bytes 8 8)"
+
+	atf_check -s exit:0 -o ignore newfs_apfs img
+	vsb=$(find_vsb img)
+	check_at img $(( $(cblock $vsb) + 56 )) "$(le_bytes 1 8)"
+
+	atf_check -s exit:0 -o ignore newfs_apfs -s img
+	vsb=$(find_vsb img)
+	check_at img $(( $(cblock $vsb) + 56 )) "$(le_bytes 8 8)"
+}
+
+atf_test_case bad_option
+bad_option_head()
+{
+	atf_set "descr" "An unknown option prints the usage, including -s"
+}
+bad_option_body()
+{
+	make_image img $((MIB + 65536))
+	atf_check -s exit:1 -e match:"usage: newfs_apfs \\[-s\\]" \
+	    newfs_apfs -x img
+}
+
 atf_init_test_cases()
 {
 	atf_add_test_case gpt_layout
+	atf_add_test_case default_case_insensitive
+	atf_add_test_case case_sensitive
+	atf_add_test_case case_sensitive_volname
+	atf_add_test_case reformat_switches_kind
+	atf_add_test_case bad_option
 	atf_add_test_case container_fields
 	atf_add_test_case block0_matches_ring
 	atf_add_test_case minimum_size

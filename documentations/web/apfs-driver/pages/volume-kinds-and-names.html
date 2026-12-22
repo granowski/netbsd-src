@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>APFS Driver: Volume Kinds and Name Handling</title>
+  <link rel="stylesheet" href="../../style.css">
+</head>
+<body>
+<header>
+  <h1>Volume Kinds and Name Handling</h1>
+  <p>NetBSD APFS driver: case-sensitive and case-insensitive volumes, the directory record key they share, how the driver picks the name mode at mount, and how names are hashed, compared and created.</p>
+  <nav>
+    <a href="../index.html">Back to APFS driver index</a>
+  </nav>
+</header>
+
+<main>
+
+<section id="summary">
+  <h2>Summary</h2>
+  <ul>
+    <li>An APFS volume is case-insensitive or case-sensitive. The volume superblock says which, in <code>apfs_incompatible_features</code>.</li>
+    <li>Both kinds use the same <em>hashed</em> directory record key. Only the hash input and the name comparison differ.</li>
+    <li>The driver decides the mode once, at mount, and keeps it in <code>struct apfsmount</code> (<code>am_name_casefold</code>, <code>am_name_nfd</code>).</li>
+    <li><code>newfs_apfs -s</code> formats a case-sensitive volume. Without <code>-s</code> the volume is case-insensitive, as before.</li>
+    <li><code>apfs_audit.py</code> recomputes every stored directory hash for the volume's kind.</li>
+  </ul>
+  <p>
+    <strong>Status.</strong> The key layout, the incompatible flag values and the ASCII hashes were decoded from disks that macOS formatted.
+    The key and name helpers run in a host test (<code>tests/fs/apfs/run_t_names.sh</code>) against those vectors. The kernel was not built or
+    booted, a formatted volume was not mounted on a Mac, and the rules for non-ASCII names follow the Apple reference only.
+  </p>
+</section>
+
+<section id="volume-kinds">
+  <h2>The two volume kinds</h2>
+  <table>
+    <thead><tr><th></th><th>Case-insensitive</th><th>Case-sensitive</th></tr></thead>
+    <tbody>
+      <tr><td><code>apfs_incompatible_features</code> (macOS disks)</td><td><code>0x1</code></td><td><code>0x8</code></td></tr>
+      <tr><td>Directory key layout</td><td>hashed</td><td>hashed (same)</td></tr>
+      <tr><td>Hash input</td><td>name in NFD, case-folded, NFD again</td><td>name in NFD</td></tr>
+      <tr><td><code>Foo</code> and <code>foo</code></td><td>one name</td><td>two names</td></tr>
+      <tr><td>NFC and NFD spelling of one name</td><td>one name</td><td>one name</td></tr>
+    </tbody>
+  </table>
+  <p>
+    The values come from two decoded disks: <code>~/Downloads/apfs-disk.img</code> (<code>0x1</code>) and a 2 GB volume that macOS formatted
+    case-sensitive (<code>0x8</code>). All other volume superblock fields that were compared matched: features <code>0x2</code>,
+    read-only compatible features 0, the wrapped crypto state and the clone epoch.
+  </p>
+  <p>
+    The driver keys folding on the <code>0x1</code> bit alone (<code>APFS_INCOMPAT_CASE_INSENSITIVE</code> in <code>apfs.h</code>). The
+    <code>0x8</code> bit (<code>APFS_INCOMPAT_NORMALIZATION_INSENSITIVE</code>) does not change what the driver does, because NFD is applied on
+    every volume. Which combinations of the two bits macOS writes, and what <code>0x8</code> means for hashing, is open (see below).
+  </p>
+</section>
+
+<section id="key-layout">
+  <h2>The directory record key</h2>
+  <p>
+    Both kinds use the key the Apple reference calls <code>j_drec_hashed_key_t</code>, the driver's <code>j_drec_key_t</code>: an 8-byte
+    <code>obj_id_and_type</code> (type 9, parent directory id), a 32-bit <code>name_len_and_hash</code>, and the NUL-terminated name at offset
+    12. The length counts the NUL and occupies 10 bits. The hash occupies the upper 22 bits.
+  </p>
+  <p>
+    The Apple reference also defines an unhashed key (a 16-bit length and no hash). The reference does not say which volumes use it, and no disk
+    decoded for this work does, so the driver neither reads nor writes it.
+  </p>
+  <figure class="diagram">
+    <img src="../images/drec-key-layout.svg" alt="Directory record key: 8 bytes object id and type, 4 bytes name length and hash, then the NUL-terminated name; the hash input goes through NFD, optional case folding and CRC-32C">
+    <figcaption>The key layout and what the hash is computed over. The example is <code>.Spotlight-V100</code> from the macOS case-sensitive disk.</figcaption>
+  </figure>
+  <h3>Hash vectors decoded from macOS disks</h3>
+  <table>
+    <thead><tr><th>Name</th><th>Volume</th><th>Key word</th><th>Hash</th></tr></thead>
+    <tbody>
+      <tr><td><code>.Spotlight-V100</code></td><td>case-sensitive</td><td><code>0xb2b7e010</code></td><td><code>0x2cadf8</code> (folded it would be <code>0x8b785</code>)</td></tr>
+      <tr><td><code>.fseventsd</code></td><td>case-sensitive</td><td><code>0x9cbe140b</code></td><td><code>0x272f85</code></td></tr>
+      <tr><td><code>root</code></td><td>both</td><td><code>0xb671e405</code></td><td>same on both: the name is lower case</td></tr>
+      <tr><td><code>private-dir</code></td><td>both</td><td><code>0xaca68c0c</code></td><td>same on both</td></tr>
+    </tbody>
+  </table>
+  <p>The host test and the <code>apfs_audit.py --selftest</code> fixture both check these values.</p>
+</section>
+
+<section id="mode-selection">
+  <h2>Choosing the name mode</h2>
+  <p>
+    <code>apfs_mount</code> copies the volume superblock into <code>amp-&gt;am_sb</code> and then calls <code>apfs_name_mode_init</code>
+    (<code>apfs_subr.c</code>). It sets <code>am_name_casefold</code> from the <code>0x1</code> bit and <code>am_name_nfd</code> to true.
+    Which volumes are accepted at mount did not change. No call decodes the flags again: the hash, the compare and the key builder read the mount.
+  </p>
+  <figure class="diagram">
+    <img src="../images/name-mode-selection.svg" alt="At mount, the incompatible features decide casefold; the Unicode transform feeds the hash and the name order used by the key compare">
+    <figcaption>The mode is chosen once at mount and flows into the hash and the name comparison.</figcaption>
+  </figure>
+</section>
+
+<section id="algorithms">
+  <h2>Algorithms</h2>
+
+  <h3>One key builder and one key parser</h3>
+  <p>
+    Before this work six functions in <code>apfs_subr.c</code> built the directory key by hand, and lookup and readdir each had their own copy.
+    They now share two helpers.
+  </p>
+  <ul>
+    <li><code>apfs_drec_key_build(amp, parent, name, namelen, &amp;key, &amp;keylen)</code> rejects an empty name (<code>EINVAL</code>) and a name of 1023 bytes or more (<code>ENAMETOOLONG</code>), hashes the name with <code>apfs_name_hash</code>, and returns a zeroed, <code>kmem</code>-allocated key. The caller frees it with <code>kmem_free(key, keylen)</code>.</li>
+    <li><code>apfs_drec_key_name(key, keylen, &amp;name, &amp;namelen)</code> checks that the length fits the key and that the name ends in a NUL, and returns a pointer into the key. Readdir and the key compare use it.</li>
+    <li><code>apfs_name_check</code> does only the validity part. Create, mkdir, symlink, unlink and rename call it before a transaction starts, so a bad name never opens one.</li>
+  </ul>
+  <p>
+    Users of the builder: <code>apfs_vop_lookup</code>, <code>apfs_create_file</code>, <code>apfs_create_dir</code>,
+    <code>apfs_create_symlink</code>, <code>apfs_unlink_entry_tx</code> and <code>apfs_rename_file</code> (twice). The zeroed scan start key of
+    readdir and of the directory-empty check is not a name key and was left as it was.
+  </p>
+
+  <h3>The hash</h3>
+  <p>
+    <code>apfs_name_hash</code> (<code>apfs_vnops.c</code>) calls <code>apfs_unicode_transform</code> with NFD, and with case folding when the
+    mount asks for it. Invalid UTF-8 returns <code>EILSEQ</code>; there is no <code>EOPNOTSUPP</code> branch any more. It then runs CRC-32C
+    (reflected, seed <code>0xffffffff</code>, no final complement, no terminating NUL) over the code points, four bytes each, low byte first,
+    and keeps the low 22 bits. For ASCII names NFD changes nothing, so every hash already on disk is unchanged.
+  </p>
+
+  <h3>The compare</h3>
+  <p>
+    <code>apfs_key_compare</code> now takes the mount. For directory records it orders by parent id, then by the hash, then, when two keys
+    share a hash, by the names as the volume sees them: <code>apfs_name_order</code> transforms both names the same way as the hash and compares
+    the code points, then the lengths. That makes <code>Foo</code> and <code>foo</code> the same key on a case-insensitive volume and two
+    different keys on a case-sensitive one. Before, the compare was a byte compare, so on a case-insensitive volume <code>FOO</code> and
+    <code>foo</code> hashed equal but compared unequal and lookup missed.
+  </p>
+  <p>
+    The compare cannot return an error. A stored name that is not valid UTF-8, or a scan start key with no name, is ordered by its bytes, which
+    keeps the order deterministic.
+  </p>
+
+  <h3>Creating a name that already exists</h3>
+  <p>
+    <code>apfs_btree_insert_record</code> replaces a record whose key compares equal. With folding that would let <code>foo</code> overwrite
+    <code>Foo</code> silently. <code>apfs_create_file</code>, <code>apfs_create_dir</code> and <code>apfs_create_symlink</code> therefore look
+    the name up with <code>apfs_drec_find</code> right after the transaction begins, before anything is changed, and abort with
+    <code>EEXIST</code> if it is there.
+  </p>
+
+  <h3>Rename</h3>
+  <p>
+    <code>apfs_rename_file</code> looks up the destination first.
+  </p>
+  <ul>
+    <li>No match: the rename proceeds.</li>
+    <li>The match is the file being renamed and the names are the same under the volume's rules in the same directory (a case-only rename such as <code>foo</code> to <code>Foo</code> on a case-insensitive volume): the destination is <em>not</em> unlinked, because that would delete the file. The source record is removed and the new spelling inserted.</li>
+    <li>The match is the same inode under a different name or directory: nothing is done and success is returned.</li>
+    <li>The match is another file: it must be the one the VFS found (<code>tnode</code>), and it is unlinked in the same transaction. Otherwise the rename returns <code>EEXIST</code>.</li>
+  </ul>
+</section>
+
+<section id="tools">
+  <h2>Formatter and audit tools</h2>
+  <ul>
+    <li><strong><code>newfs_apfs -s</code></strong> writes incompatible features <code>0x8</code> in place of <code>0x1</code> and computes the hashes of the <code>root</code> and <code>private-dir</code> records without folding. Their key words are the same as in the default image. Everything else in the image is the same; only checksums, UUIDs and timestamps differ between runs. The man page documents the option.</li>
+    <li><strong><code>apfs_audit.py</code></strong> reads the volume's incompatible flags, reports the volume kind, and recomputes the hash of every directory record. A mismatch on an ASCII name is a problem (<code>HASH-MISMATCH</code>). A mismatch on a non-ASCII name is only a note, because Python's Unicode tables may differ from macOS's. <code>--selftest</code> has a case-sensitive fixture built from the vectors above.</li>
+    <li><strong><code>apfs_mac_test.sh -c</code></strong> prints the volume kind macOS reports and any top-level names that differ only in case and are all visible. It creates nothing.</li>
+  </ul>
+</section>
+
+<section id="verification">
+  <h2>What was checked and what was not</h2>
+  <table>
+    <thead><tr><th>Item</th><th>State</th></tr></thead>
+    <tbody>
+      <tr><td>Flag values, key layout, ASCII hashes</td><td>Decoded from macOS-written disks; reproduced by the host test and the audit self-test.</td></tr>
+      <tr><td>Hash check in the audit</td><td>Clean on a macOS case-sensitive disk (92 records) and a case-insensitive image (105 records).</td></tr>
+      <tr><td>Key build, parse, compare, hash, equality</td><td>Real driver code, run on the build host with stand-in kernel headers.</td></tr>
+      <tr><td><code>newfs_apfs -s</code></td><td>Built and run on the host at sizes from 1 MB to 20 GB; every block accounted for by the audit; ATF cases run through a stand-in runner, not under real ATF.</td></tr>
+      <tr><td>NFD and case folding of non-ASCII names</td><td>Follows the Apple reference only. No macOS disk with non-ASCII names was decoded.</td></tr>
+      <tr><td>Order of names that differ only in case</td><td>Unknown for macOS: the decoded case-sensitive disk has no files.</td></tr>
+      <tr><td>Create, rename and existence checks in a kernel</td><td>Compile checked only. The kernel was not built or booted.</td></tr>
+      <tr><td>A <code>-s</code> volume on a Mac</td><td>Not tried.</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section id="open-questions">
+  <h2>Open questions</h2>
+  <ul>
+    <li>Which combinations of the <code>0x1</code> and <code>0x8</code> bits macOS writes, and what <code>0x8</code> means for hashing and comparing.</li>
+    <li>The sort order macOS uses between equal-hash names that differ in case.</li>
+    <li>Hashes of non-ASCII names, and the case-fold table macOS uses.</li>
+    <li>Whether macOS stores a name that is not valid UTF-8.</li>
+  </ul>
+  <p>All are listed in <code>TODO.md</code>.</p>
+</section>
+
+<section id="related">
+  <h2>Related pages</h2>
+  <ul>
+    <li><a href="name-hashing-and-unicode.html">Name hashing and Unicode</a></li>
+    <li><a href="inodes-and-directories.html">Inodes and directories</a></li>
+    <li><a href="volume-superblock.html">Volume superblock</a></li>
+    <li><a href="mount-and-unmount.html">Mount and unmount</a></li>
+    <li><a href="testing.html">Testing</a></li>
+  </ul>
+</section>
+
+</main>
+
+<footer>
+  <p><a href="../index.html">APFS driver index</a></p>
+</footer>
+</body>
+</html>

@@ -16,6 +16,7 @@
 #include <miscfs/fifofs/fifo.h>
 #include <miscfs/specfs/specdev.h>
 #include <fs/apfs/apfs.h>
+#include <fs/apfs/apfs_unicode.h>
 
 int apfs_vop_print(void *);
 
@@ -146,50 +147,45 @@ apfs_vop_print(void *v)
 	return 0;
 }
 
-int
-apfs_name_hash(const char *name, size_t len, bool case_insensitive,
-    bool normalization_insensitive, uint32_t *hashp)
+/* APFS_NAME_HASH_BEGIN: extracted verbatim by tests/fs/apfs/t_names.c */
+/*
+ * The Unicode transforms a volume applies to a name before it hashes or
+ * compares it. Every volume uses the NFD form; only a case-insensitive
+ * volume also folds case.
+ */
+static unsigned int
+apfs_name_flags(const struct apfsmount *amp)
 {
-	const uint8_t *p = (const uint8_t *)name;
+	unsigned int flags = 0;
+
+	if (amp->am_name_nfd)
+		flags |= APFS_UNICODE_NFD;
+	if (amp->am_name_casefold)
+		flags |= APFS_UNICODE_CASEFOLD;
+	return flags;
+}
+
+/*
+ * The hash stored in a directory record key: CRC-32C (reflected, seed
+ * 0xffffffff, no final inversion) over the transformed name as 32-bit
+ * little-endian code points, low 22 bits. Invalid UTF-8 returns EILSEQ.
+ */
+int
+apfs_name_hash(const struct apfsmount *amp, const char *name, size_t len,
+    uint32_t *hashp)
+{
+	uint32_t *cps;
+	size_t ncps;
 	uint32_t crc = 0xffffffff;
+	int error;
 
-	while (len != 0) {
-		uint32_t cp;
-		size_t nbytes;
+	error = apfs_unicode_transform(name, len, apfs_name_flags(amp),
+	    &cps, &ncps);
+	if (error != 0)
+		return error;
 
-		if (p[0] < 0x80) {
-			cp = p[0];
-			nbytes = 1;
-		} else if ((p[0] & 0xe0) == 0xc0) {
-			cp = p[0] & 0x1f;
-			nbytes = 2;
-		} else if ((p[0] & 0xf0) == 0xe0) {
-			cp = p[0] & 0x0f;
-			nbytes = 3;
-		} else if ((p[0] & 0xf8) == 0xf0) {
-			cp = p[0] & 0x07;
-			nbytes = 4;
-		} else {
-			return EILSEQ;
-		}
-		if (nbytes > len)
-			return EILSEQ;
-		for (size_t i = 1; i < nbytes; i++) {
-			if ((p[i] & 0xc0) != 0x80)
-				return EILSEQ;
-			cp = (cp << 6) | (p[i] & 0x3f);
-		}
-		if ((nbytes == 2 && cp < 0x80) ||
-		    (nbytes == 3 && cp < 0x800) ||
-		    (nbytes == 4 && cp < 0x10000) ||
-		    cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff))
-			return EILSEQ;
-		/* Unicode folding and NFD require tables not available here. */
-		if (cp > 0x7f &&
-		    (case_insensitive || normalization_insensitive))
-			return EOPNOTSUPP;
-		if (case_insensitive && cp >= 'A' && cp <= 'Z')
-			cp += 'a' - 'A';
+	for (size_t n = 0; n < ncps; n++) {
+		uint32_t cp = cps[n];
 
 		for (size_t i = 0; i < sizeof(cp); i++) {
 			crc ^= (cp >> (i * 8)) & 0xff;
@@ -197,13 +193,71 @@ apfs_name_hash(const char *name, size_t len, bool case_insensitive,
 				crc = (crc >> 1) ^
 				    (0x82f63b78U & -(crc & 1));
 		}
-		p += nbytes;
-		len -= nbytes;
 	}
+	if (cps != NULL)
+		kmem_free(cps, ncps * sizeof(*cps));
 
 	*hashp = crc & 0x003fffff;
 	return 0;
 }
+
+/*
+ * Order two names as the volume sees them: by code point after the
+ * volume's transforms, then by length. Names that are the same under the
+ * transforms (for example Foo and foo on a case-insensitive volume, or an
+ * NFC and an NFD spelling) compare equal.
+ */
+int
+apfs_name_order(const struct apfsmount *amp, const char *a, size_t alen,
+    const char *b, size_t blen, int *cmpp)
+{
+	const unsigned int flags = apfs_name_flags(amp);
+	uint32_t *ca, *cb;
+	size_t na, nb, n;
+	int cmp = 0;
+	int error;
+
+	error = apfs_unicode_transform(a, alen, flags, &ca, &na);
+	if (error != 0)
+		return error;
+	error = apfs_unicode_transform(b, blen, flags, &cb, &nb);
+	if (error != 0) {
+		if (ca != NULL)
+			kmem_free(ca, na * sizeof(*ca));
+		return error;
+	}
+
+	n = MIN(na, nb);
+	for (size_t i = 0; i < n; i++) {
+		if (ca[i] != cb[i]) {
+			cmp = ca[i] < cb[i] ? -1 : 1;
+			break;
+		}
+	}
+	if (cmp == 0)
+		cmp = na < nb ? -1 : (na > nb ? 1 : 0);
+
+	if (ca != NULL)
+		kmem_free(ca, na * sizeof(*ca));
+	if (cb != NULL)
+		kmem_free(cb, nb * sizeof(*cb));
+	*cmpp = cmp;
+	return 0;
+}
+
+int
+apfs_name_equal(const struct apfsmount *amp, const char *a, size_t alen,
+    const char *b, size_t blen, bool *equalp)
+{
+	int cmp, error;
+
+	error = apfs_name_order(amp, a, alen, b, blen, &cmp);
+	if (error != 0)
+		return error;
+	*equalp = (cmp == 0);
+	return 0;
+}
+/* APFS_NAME_HASH_END */
 
 int
 apfs_vop_lookup(void *v)
@@ -212,10 +266,9 @@ apfs_vop_lookup(void *v)
 	struct vnode *dvp = ap->a_dvp;
 	struct componentname *cnp = ap->a_cnp;
 	struct apfsnode *dnode = VTOA(dvp);
-	j_drec_key_t *key;
+	void *key;
+	size_t key_len;
 	j_drec_val_t val;
-	uint64_t incompat_features;
-	uint32_t name_hash;
 	int error;
 
 	printf("apfs_lookup: dir 0x%llx name '%.*s' len %zu\n",
@@ -244,34 +297,20 @@ apfs_vop_lookup(void *v)
 
 	if (cnp->cn_namelen >= DREC_NLEN_MASK)
 		return ENAMETOOLONG;
-	incompat_features =
-	    le64toh(dnode->a_amp->am_sb.apfs_incompatible_features);
-	error = apfs_name_hash(cnp->cn_nameptr, cnp->cn_namelen,
-	    (incompat_features & APFS_INCOMPAT_CASE_INSENSITIVE) != 0,
-	    (incompat_features & APFS_INCOMPAT_NORMALIZATION_INSENSITIVE) != 0,
-	    &name_hash);
+	error = apfs_drec_key_build(dnode->a_amp, dnode->a_oid,
+	    cnp->cn_nameptr, cnp->cn_namelen, &key, &key_len);
 	if (error != 0) {
-		printf("apfs_lookup: cannot hash name '%.*s': error %d\n",
-		    (int)cnp->cn_namelen, cnp->cn_nameptr, error);
+		printf("apfs_lookup: cannot build key for name '%.*s': "
+		    "error %d\n", (int)cnp->cn_namelen, cnp->cn_nameptr,
+		    error);
 		return error;
 	}
-	printf("apfs_lookup: DREC hash 0x%x incompat features 0x%llx\n",
-	    name_hash, (unsigned long long)incompat_features);
-
-	key = kmem_alloc(sizeof(*key) + cnp->cn_namelen + 1, KM_SLEEP);
-	key->obj_id_and_type = htole64(APFS_KEY(dnode->a_oid,
-	    APFS_TYPE_DIR_REC));
-	key->name_len_and_hash = htole32((name_hash << DREC_HASH_SHIFT) |
-	    ((uint32_t)cnp->cn_namelen + 1));
-	memcpy(key->name, cnp->cn_nameptr, cnp->cn_namelen);
-	key->name[cnp->cn_namelen] = '\0';
 
 	error = apfs_btree_search(dnode->a_amp,
 	    le64toh(dnode->a_amp->am_sb.apfs_omap_oid),
 	    le64toh(dnode->a_amp->am_sb.apfs_root_tree_oid), key,
-	    sizeof(*key) + cnp->cn_namelen + 1, &val,
-	    APFS_DREC_VAL_BASE_SIZE, NULL, 0, NULL);
-	kmem_free(key, sizeof(*key) + cnp->cn_namelen + 1);
+	    key_len, &val, APFS_DREC_VAL_BASE_SIZE, NULL, 0, NULL);
+	kmem_free(key, key_len);
 
 	if (error == ENOENT && (cnp->cn_flags & ISLASTCN) != 0 &&
 	    cnp->cn_nameiop == CREATE)
@@ -898,6 +937,8 @@ apfs_readdir_cb(void *arg, const void *k, size_t klen, const void *v, size_t vle
 	const j_drec_val_t *val = v;
 	struct dirent de;
 	uint32_t name_len;
+	const char *name;
+	size_t namelen;
 	uint64_t key_word;
 	uint64_t key_oid;
 	uint32_t key_type;
@@ -934,19 +975,14 @@ apfs_readdir_cb(void *arg, const void *k, size_t klen, const void *v, size_t vle
 		return 0;
 	}
 
-	name_len = le32toh(key->name_len_and_hash) & DREC_NLEN_MASK;
-	if (name_len == 0 || name_len > klen - sizeof(*key) ||
-	    name_len >= sizeof(de.d_name)) {
-		printf("apfs_readdir_cb: invalid name length %u key len %zu "
-		    "raw name/hash 0x%x\n", name_len, klen,
+	error = apfs_drec_key_name(k, klen, &name, &namelen);
+	if (error != 0 || namelen + 1 >= sizeof(de.d_name)) {
+		printf("apfs_readdir_cb: invalid name key len %zu raw "
+		    "name/hash 0x%x\n", klen,
 		    le32toh(key->name_len_and_hash));
-		return EINVAL;
+		return error != 0 ? error : ENAMETOOLONG;
 	}
-	if (key->name[name_len - 1] != '\0') {
-		printf("apfs_readdir_cb: name is not NUL-terminated length %u\n",
-		    name_len);
-		return EINVAL;
-	}
+	name_len = (uint32_t)namelen + 1;
 	printf("apfs_readdir_cb: record parent 0x%llx type 0x%llx "
 	    "name length %u file id 0x%llx flags 0x%x\n",
 	    (unsigned long long)(le64toh(key->obj_id_and_type) & OBJ_ID_MASK),
@@ -960,7 +996,7 @@ apfs_readdir_cb(void *arg, const void *k, size_t klen, const void *v, size_t vle
 	de.d_type = DT_UNKNOWN; /* Could be derived from val->flags */
 	
 	size_t name_to_copy = de.d_namlen;
-	memcpy(de.d_name, key->name, name_to_copy);
+	memcpy(de.d_name, name, name_to_copy);
 	de.d_name[name_to_copy] = '\0';
 	de.d_reclen = _DIRENT_SIZE(&de);
 

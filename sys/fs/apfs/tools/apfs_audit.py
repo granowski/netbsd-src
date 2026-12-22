@@ -32,6 +32,7 @@ ever written.
 import argparse
 import struct
 import sys
+import unicodedata
 
 NX_MAGIC = 0x4253584E
 APSB_MAGIC = 0x42535041
@@ -55,6 +56,8 @@ F_RESV = 8      # fixed region (ring, internal pool): not bitmap space
 F_DATA = 16     # claimed by file data (may legitimately be shared)
 
 J_TYPE_FILE_EXTENT = 8
+J_TYPE_DIR_REC = 9
+APFS_INCOMPAT_CASE_INSENSITIVE = 0x1
 J_TYPE_EXTENT = 1
 
 
@@ -89,6 +92,55 @@ def checksum_ok(b):
 
 def ceil_div(a, b):
     return (a + b - 1) // b
+
+
+def drec_hash(name, case_insensitive):
+    """The 22-bit hash of a directory record name: CRC-32C (reflected, seed
+    0xffffffff, no final inversion) over the code points of the name as
+    32-bit little-endian words. The name is first put in NFD form; a
+    case-insensitive volume also folds case. A case-sensitive volume never
+    folds (this matches the keys macOS wrote on a case-sensitive volume)."""
+    text = unicodedata.normalize("NFD", name)
+    if case_insensitive:
+        text = unicodedata.normalize("NFD", text.casefold())
+    crc = 0xFFFFFFFF
+    for ch in text:
+        cp = ord(ch)
+        for i in range(4):
+            crc ^= (cp >> (8 * i)) & 0xFF
+            for _ in range(8):
+                crc = (crc >> 1) ^ (0x82F63B78 if crc & 1 else 0)
+    return crc & 0x3FFFFF
+
+
+def check_drec_key(key, case_insensitive):
+    """Check the length word and the hash of a directory record key (object
+    id and type, a 32-bit length-and-hash word, the NUL-terminated name).
+    Returns None when the key is good, else (text, unverified). unverified
+    is True for a hash mismatch on a non-ASCII name: Python's Unicode tables
+    may differ from the ones macOS used, so that is only a note."""
+    if len(key) < 13:
+        return ("directory record key is only %d bytes" % len(key), False)
+    word = u32(key, 8)
+    nlen = word & 0x3FF
+    if nlen == 0 or 12 + nlen > len(key):
+        return ("name length %d does not fit a key of %d bytes" %
+                (nlen, len(key)), False)
+    raw = key[12:12 + nlen]
+    if raw[-1] != 0:
+        return ("name %r is not NUL-terminated" % raw, False)
+    try:
+        name = raw[:-1].decode("utf-8")
+    except UnicodeDecodeError:
+        return ("name %r is not valid UTF-8" % raw[:-1], False)
+    got = word >> 10
+    want = drec_hash(name, case_insensitive)
+    if got == want:
+        return None
+    return ("name %r stores hash 0x%x, expected 0x%x on a %s volume" %
+            (name, got, want,
+             "case-insensitive" if case_insensitive else "case-sensitive"),
+            not name.isascii())
 
 
 IP_SLOT_NONE = 0xFFFF
@@ -673,6 +725,13 @@ class Audit:
                          (idx, vol_paddr))
         self.claim(vol_paddr, 1, "volume %d superblock" % idx)
         name = "volume %d" % idx
+        incompat = u64(vb, 56)
+        self.vol_ci = (incompat & APFS_INCOMPAT_CASE_INSENSITIVE) != 0
+        self.drec_checked = 0
+        self.drec_unverified = 0
+        self.note("%s is %s (incompatible features 0x%x)" %
+                  (name, "case-insensitive" if self.vol_ci
+                   else "case-sensitive", incompat))
         omap_paddr = u64(vb, 128)
         live = self.load_omap(omap_paddr, name)
         trees = (("root", u64(vb, 136), u32(vb, 116)),
@@ -690,6 +749,13 @@ class Audit:
                 continue
             leaf = self.leaf_handler(label, name)
             self.walk(root, res, "%s %s tree" % (name, label), leaf)
+            if label == "root":
+                self.note("%s: %d directory record hash(es) checked" %
+                          (name, self.drec_checked))
+                if self.drec_unverified:
+                    self.note("%s: %d non-ASCII name(s) hash differently "
+                              "from this tool's Unicode tables; not counted "
+                              "as problems" % (name, self.drec_unverified))
         if u64(vb, 1024) or u64(vb, 1032):
             self.note("%s has an integrity or file extent tree that this "
                       "tool does not walk" % name)
@@ -699,6 +765,17 @@ class Audit:
         if label == "root":
             def leaf(k, v):
                 t = u64(k, 0) >> 60
+                if t == J_TYPE_DIR_REC:
+                    self.drec_checked += 1
+                    bad = check_drec_key(k, self.vol_ci)
+                    if bad is not None:
+                        text, unverified = bad
+                        if unverified:
+                            self.drec_unverified += 1
+                        else:
+                            self.problem("HASH-MISMATCH %s: parent %d: %s" %
+                                         (name, u64(k, 0) & 0x0FFFFFFFFFFFFFFF,
+                                          text))
                 if t == J_TYPE_FILE_EXTENT and len(v) >= 16:
                     length = u64(v, 0) & 0x00FFFFFFFFFFFFFF
                     phys = u64(v, 8)
@@ -894,6 +971,55 @@ def selftest():
 
     check(ceil_div(1, 4096) == 1 and ceil_div(4096, 4096) == 1 and
           ceil_div(4097, 4096) == 2, "ceil_div rounds up")
+
+    # directory record hashes decoded from a case-sensitive volume that macOS
+    # formatted (incompatible features 0x8): the hash is of the unfolded name
+    def drec_key(parent, name, word=None):
+        raw = name.encode("utf-8") + b"\0"
+        if word is None:
+            word = (drec_hash(name, False) << 10) | len(raw)
+        return struct.pack("<QI", (9 << 60) | parent, word) + raw
+
+    check(drec_hash(".Spotlight-V100", False) == 0x2CADF8,
+          "case-sensitive hash of .Spotlight-V100 is 0x2cadf8 (macOS)")
+    check(drec_hash(".Spotlight-V100", True) == 0x8B785,
+          "case-insensitive hash of .Spotlight-V100 is 0x8b785 (folded)")
+    check(drec_hash(".fseventsd", False) == 0x272F85,
+          "case-sensitive hash of .fseventsd is 0x272f85 (macOS)")
+    check((drec_hash("root", False) << 10 | 5) == 0xB671E405 and
+          (drec_hash("root", True) << 10 | 5) == 0xB671E405,
+          "root has the same key word on both volume kinds (macOS)")
+    check((drec_hash("private-dir", False) << 10 | 12) == 0xACA68C0C and
+          (drec_hash("private-dir", True) << 10 | 12) == 0xACA68C0C,
+          "private-dir has the same key word on both volume kinds (macOS)")
+    cs_key = drec_key(2, ".Spotlight-V100", 0xB2B7E010)
+    check(check_drec_key(cs_key, False) is None,
+          "the macOS case-sensitive .Spotlight-V100 key passes (cs)")
+    bad = check_drec_key(cs_key, True)
+    check(bad is not None and not bad[1],
+          "the same key is a hash mismatch on a case-insensitive volume")
+    check(check_drec_key(drec_key(2, ".fseventsd", 0x9CBE140B), False)
+          is None, "the macOS case-sensitive .fseventsd key passes")
+    check(check_drec_key(drec_key(2, "Foo"), False) is None and
+          check_drec_key(drec_key(2, "foo"), False) is None,
+          "Foo and foo carry different hashes on a case-sensitive volume")
+    check(drec_hash("Foo", False) != drec_hash("foo", False) and
+          drec_hash("Foo", True) == drec_hash("foo", True),
+          "Foo and foo differ only on a case-sensitive volume")
+    check(check_drec_key(drec_key(2, "Foo", (drec_hash("foo", True) << 10) |
+          4), True) is None, "a folded hash passes on a case-insensitive "
+          "volume")
+    flipped = bytearray(drec_key(2, "abc"))
+    flipped[9] ^= 0x10
+    bad = check_drec_key(bytes(flipped), False)
+    check(bad is not None and not bad[1], "a corrupted hash is detected")
+    check(check_drec_key(drec_key(2, "abc")[:14], False) is not None,
+          "a truncated key is detected")
+    check(drec_hash("\u00e9", True) == drec_hash("e\u0301", True) and
+          drec_hash("\u00e9", False) == drec_hash("e\u0301", False),
+          "NFC and NFD spellings hash the same")
+    uni = check_drec_key(drec_key(2, "\u00e9", 0x12345 << 10 | 3), False)
+    check(uni is not None and uni[1], "a non-ASCII mismatch is only a note")
     print("%d failure(s)" % fails)
     return 1 if fails else 0
 
