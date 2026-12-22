@@ -211,9 +211,12 @@ grows on demand. One queue tree node holds a fixed number of entries, so frees
 that do not fit are carried over in a mount-level spill list and written by the
 next commit; `sync` and unmount keep committing until that list is empty. The
 spill list is held in memory only. The driver writes its own queue in
-`sm_fq[1]` (the main-area slot). A pool-only queue in `sm_fq[0]` (the internal
-pool slot macOS fills) is left as found. Queues in `sm_fq[1]` and `sm_fq[2]`
-are walked first and reaped only if they can be read in full. The replaced
+`sm_fq[1]` (the main-area slot). All three slots, including `sm_fq[0]` (the
+internal pool slot macOS fills), are walked first and reaped only if they can
+be read in full. A freed block inside the pool is cleared in the pool bitmap and
+any other block in a chunk bitmap. See
+`web/apfs-driver/pages/internal-pool.html` for why the pool size follows the
+disk size and why there are three slots. The replaced
 bitmap and chunk-info blocks are queued like any other
 replaced block. See `web/apfs-driver/pages/space-accounting.html` for the
 complete account, including how the main area, the checkpoint rings, and the

@@ -95,7 +95,7 @@
       <code>apfs_sm_pool_commit</code> writes the new pool bitmap to the ring copy at the head of the free list and rotates the ring. It is not shown to be why macOS ignores NetBSD checkpoints.
     </li>
     <li>
-      <strong>Free queues.</strong> Slot 0 of <code>sm_fq</code> is the internal-pool queue and slot 1 the main-area queue (the reference's <code>sfq</code> enum). macOS fills slot 0 with pool blocks and slot 1 with all other blocks. NetBSD now writes its own frees in <code>sm_fq[1]</code> and leaves a pool-only slot 0 as it found it. The chunk bitmaps keep the whole pool allocated, so pool blocks must never be cleared there. See <a href="#queues">Free queues</a>.
+      <strong>Free queues.</strong> Slot 0 of <code>sm_fq</code> is the internal-pool queue and slot 1 the main-area queue (the reference's <code>sfq</code> enum). macOS fills slot 0 with pool blocks and slot 1 with all other blocks. NetBSD writes its own frees in <code>sm_fq[1]</code> and reaps all three slots the same way, as another macOS writer would. A block that lies in the pool is cleared in the pool bitmap, never in a chunk bitmap, because the chunk bitmaps keep the whole pool allocated. See the <a href="internal-pool.html">internal pool page</a>. See <a href="#queues">Free queues</a>.
     </li>
   </ul>
 
@@ -193,7 +193,7 @@
     </li>
     <li>
       <strong>Reap the old queues</strong> (lines 4873 to 4904). This is <a href="#reaping">the reaper</a>. It clears the bits of every entry older than this XID in the staged bitmaps.
-      <code>sm_fq[0]</code> is first classified by walking its entries against the pool range (<code>apfs_fq_tree_pool_only</code>). A pool-only queue is kept untouched with its tree mapping. A queue with entries outside the pool, written by an older build of this driver, is reaped, and failure aborts the commit. <code>sm_fq[1]</code> and <code>sm_fq[2]</code> are first only walked. If the walk succeeds they are reaped for real. If the walk fails, the queue is kept and retried at the next commit, and the transaction's frees wait in the spill list.
+      Each of <code>sm_fq[0]</code>, <code>sm_fq[1]</code> and <code>sm_fq[2]</code> is first only walked. If the walk succeeds it is reaped for real, and a failure then aborts the commit. If the walk fails, the queue is kept and retried at the next commit, and the transaction's frees wait in the spill list. A freed block inside the pool is cleared in the pool bitmap, any other block in a chunk bitmap.
     </li>
     <li>
       <strong>Allocate the new space manager block</strong> from the data ring (line 4907).
@@ -211,7 +211,7 @@
       <strong>Write, in dependency order</strong> (lines 4994 to 5139): bitmaps, then chunk-info blocks with updated free counts, then the space manager (new free count, <code>sm_fq</code>, chunk-info addresses), then the queue tree.
     </li>
     <li>
-      <strong>Update the mappings</strong>: add the new space manager and queue-tree mappings, remove the mapping of each reaped queue tree, and, when no legacy queue was kept, remove every other free-queue mapping so stale ones do not use ring slots. The mapping of a preserved pool queue is kept. If that tree has interior nodes, no free-queue mapping is removed, because the nodes are not enumerated. (Line numbers on this page predate the queue-slot change.)
+      <strong>Update the mappings</strong>: add the new space manager and queue-tree mappings, remove the mapping of each reaped queue tree, and, when no legacy queue was kept, remove every other free-queue mapping so stale ones do not use ring slots. If any queue was kept because it could not be read, no free-queue mapping is removed, because the nodes of that tree are not enumerated. (Line numbers on this page predate the pool-queue change.)
     </li>
   </ol>
   <p>
@@ -360,7 +360,7 @@
     <li><strong>Pool placement is not run in a kernel.</strong> Chunk-info blocks and bitmaps now come from the internal pool and the pool bitmap ring rotates each commit. It compiles and the audit's ring model reproduces the macOS rotation, but whether macOS accepts the result is untested.</li>
     <li><strong>Pool frees are applied at once.</strong> macOS delays its own pool frees (its <code>sm_fq[0]</code> holds about 95 entries). This driver clears a replaced pool block in the new bitmap and reuses it after two checkpoints.</li>
     <li><strong>Disks written by the old driver</strong> can hold pool blocks that were freed into the chunk bitmaps and are still marked used in the pool bitmap. The new driver does not repair them (see <code>TODO.md</code>).</li>
-    <li><strong>Queue slots.</strong> The driver queues its frees in <code>sm_fq[1]</code> and leaves a pool-only <code>sm_fq[0]</code> alone. A preserved pool queue is never reaped by this driver, so macOS's pending pool frees stay marked used until macOS reaps them.</li>
+    <li><strong>Queue slots.</strong> The driver queues its frees in <code>sm_fq[1]</code> and reaps every slot, including macOS's pool queue <code>sm_fq[0]</code>. It releases entries older than the committing XID at once, where macOS waits about 30 checkpoints, and a released pool block is withheld for two more commits. Not run in a kernel. See the <a href="internal-pool.html">internal pool page</a>.</li>
     <li><strong>Volume allocation counters</strong> in the volume superblock are not kept up to date.</li>
     <li><strong>Unaudited paths.</strong> <code>apfs_unlink_entry_tx</code>, <code>apfs_rename_file</code>, <code>apfs_create_symlink</code>, and the free in <code>apfs_extent_replace</code> have not been checked for block accounting.</li>
     <li><strong>No unit tests.</strong> <code>AGENTS.md</code> requires tests for the allocate, replace, and free paths. None exist for the kernel code. The audit tool covers the on-disk result only.</li>
