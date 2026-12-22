@@ -18,23 +18,62 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define APFS_BLOCK_SIZE		4096
 #define APFS_MIN_BLOCKS		256
 #define APFS_BLOCKS_PER_CHUNK	32768
 #define APFS_CHUNKS_PER_CIB	126
+#define APFS_CIBS_PER_CAB	507
 #define APFS_VOLNAME_LEN	256
 #define APFS_MAX_HIST		8
 #define APFS_DESC_BASE		1
-#define APFS_DESC_BLOCKS	8
-#define APFS_DATA_BASE		9
-#define APFS_DATA_BLOCKS	8
-#define APFS_SPACEMAN_BLOCK	17
-#define APFS_CIB_BASE		18
 #define APFS_XID			1
 #define APFS_NEXT_XID		2
-#define NX_INCOMPAT_VERSION1		0x0000000000000002ULL
+#define NX_INCOMPAT_VERSION2		0x0000000000000002ULL
+
+/*
+ * The layout below is the one macOS writes when it formats a container
+ * (decoded from macOS-formatted disks): ephemeral objects start at oid 1024,
+ * the volume is the virtual oid 1026, and its root tree is oid 1028.
+ */
+#define APFS_OID_SPACEMAN	1024
+#define APFS_OID_REAPER		1025
+#define APFS_OID_VOLUME		1026
+#define APFS_OID_FQ_IP		1027
+#define APFS_OID_FS_ROOT	1028
+#define APFS_OID_FQ_MAIN	1029
+#define APFS_OID_NEXT		1030
+#define APFS_CKPT_OBJECTS	4	/* spaceman, reaper, two queue trees */
+#define APFS_IP_BM_SLOTS	16	/* copies of the pool bitmap */
+#define APFS_IP_SLOT_NONE	0xffff
+#define APFS_SM_RING_XID_OFF	2520	/* pool bitmap ring state */
+#define APFS_SM_ADDR_OFF	2568	/* chunk-info block address array */
+#define APFS_MAX_CIBS		((APFS_BLOCK_SIZE - APFS_SM_ADDR_OFF) / 8 - 1)
+#define APFS_SM_FLAG_VERSIONED	0x00000001
+#define APFS_TOC_MIN		64
+#define BTOFF_INVALID		0xffff
+#define APFS_NR_BHM_FLAG	0x00000001
+#define APFS_OMAP_MANUALLY_MANAGED 0x00000001
+#define APFS_FEATURE_HARDLINK_MAP_RECORDS 0x2ULL
+#define APFS_INCOMPAT_CASE_INSENSITIVE	0x1ULL
+/* What macOS writes for a case-sensitive volume (decoded from a disk). */
+#define APFS_INCOMPAT_CASE_SENSITIVE_VOLUME	0x8ULL
+#define APFS_CRYPTO_PERSISTENT_CLASS	6
+#define APFS_CRYPTO_KEY_OS_VERSION	0x15480528
+#define APFS_INODE_NO_RSRC_FORK	0x8000ULL
+#define APFS_INO_EXT_TYPE_NAME	4
+#define APFS_XF_SYSTEM_FIELD	0x02
+#define APFS_DREC_VAL_LEN	18
+#define APFS_DT_DIR		4
+#define APFS_PRIVATE_DIR_INO	3
+#define APFS_MIN_USER_INO	16
+#define APFS_MIN_DOC_ID		3
+#define APFS_VOL_OWN_BLOCKS	6
+#define APFS_WRITER_ID		"newfs_apfs (NetBSD)"
+#define APFS_NX_EPHEMERAL_INFO_OFF	1312
+#define APFS_NX_EPH_INFO0	((8ULL << 32) | (4ULL << 16) | 1ULL)
 #define GPT_SECTOR_SIZE		512
 #define GPT_SIGNATURE		"EFI PART"
 #define GPT_ENTRY_COUNT		128
@@ -51,6 +90,10 @@
 #define OBJ_SPACEMAN			0x00000005
 #define OBJ_SPACEMAN_CIB		0x00000007
 #define OBJ_OMAP			0x0000000b
+#define OBJ_REAPER			0x00000011
+#define OBJ_SPACEMAN_FQ			0x00000009
+#define OBJ_BLOCKREFTREE		0x0000000f
+#define OBJ_SNAPMETATREE		0x00000010
 #define OBJ_CHECKPOINT_MAP		0x0000000c
 #define OBJ_FS				0x0000000d
 #define OBJ_FSTREE			0x0000000e
@@ -59,6 +102,9 @@
 #define CHECKPOINT_MAP_LAST		0x00000001
 #define BTREE_PHYSICAL			0x00000010
 #define BTREE_SEQUENTIAL_INSERT		0x00000002
+#define BTREE_ALLOW_GHOSTS		0x00000004
+#define BTREE_EPHEMERAL			0x00000008
+#define BTREE_KV_NONALIGNED		0x00000040
 #define BTNODE_ROOT			0x0001
 #define BTNODE_LEAF			0x0002
 #define BTNODE_FIXED_KV_SIZE		0x0004
@@ -66,6 +112,7 @@
 #define NX_MAGIC			0x4253584e
 #define APFS_FS_UNENCRYPTED		0x00000001
 #define APFS_TYPE_INODE			0x3
+#define APFS_TYPE_DIR_REC		0x9
 #define APFS_ROOT_INO			2
 #define APFS_KEY(oid, type)		(((uint64_t)(oid)) | \
 					((uint64_t)(type) << 60))
@@ -153,7 +200,8 @@ typedef struct __attribute__((__packed__)) {
 	uint64_t	tree_oid;
 	uint64_t	snapshot_tree_oid;
 	uint64_t	most_recent_snap_xid;
-	uint64_t	pending_revert_xid;
+	uint64_t	pending_revert_min;
+	uint64_t	pending_revert_max;
 } omap_phys_t;
 
 typedef struct __attribute__((__packed__)) {
@@ -385,6 +433,66 @@ write_block(int fd, uint64_t block_number, const void *buf)
 	    (off_t)(block_number * APFS_BLOCK_SIZE), buf, APFS_BLOCK_SIZE);
 }
 
+static uint64_t
+now_ns(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_REALTIME, &ts) == -1)
+		return 0;
+	return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+/* APFS stores UUIDs as RFC 4122 bytes, most significant byte first. */
+static void
+uuid_put_be(uint8_t *out, const struct uuid *u)
+{
+	out[0] = (uint8_t)(u->time_low >> 24);
+	out[1] = (uint8_t)(u->time_low >> 16);
+	out[2] = (uint8_t)(u->time_low >> 8);
+	out[3] = (uint8_t)u->time_low;
+	out[4] = (uint8_t)(u->time_mid >> 8);
+	out[5] = (uint8_t)u->time_mid;
+	out[6] = (uint8_t)(u->time_hi_and_version >> 8);
+	out[7] = (uint8_t)u->time_hi_and_version;
+	out[8] = u->clock_seq_hi_and_reserved;
+	out[9] = u->clock_seq_low;
+	memcpy(out + 10, u->node, sizeof(u->node));
+}
+
+static void
+put16(uint8_t *block, size_t off, uint16_t v)
+{
+	v = htole16(v);
+	memcpy(block + off, &v, sizeof(v));
+}
+
+static void
+put32(uint8_t *block, size_t off, uint32_t v)
+{
+	v = htole32(v);
+	memcpy(block + off, &v, sizeof(v));
+}
+
+static void
+put64(uint8_t *block, size_t off, uint64_t v)
+{
+	v = htole64(v);
+	memcpy(block + off, &v, sizeof(v));
+}
+
+/* GPT stores GUIDs with the first three fields little-endian. */
+static void
+uuid_put_le(uint8_t *out, const struct uuid *u)
+{
+	put32(out, 0, u->time_low);
+	put16(out, 4, u->time_mid);
+	put16(out, 6, u->time_hi_and_version);
+	out[8] = u->clock_seq_hi_and_reserved;
+	out[9] = u->clock_seq_low;
+	memcpy(out + 10, u->node, sizeof(u->node));
+}
+
 typedef struct __attribute__((__packed__)) {
 	uint8_t		signature[8];
 	uint32_t	revision;
@@ -477,7 +585,7 @@ gpt_fill_header(gpt_header_t *h, uint64_t my_lba, uint64_t alt_lba,
 	h->alternate_lba = htole64(alt_lba);
 	h->first_usable_lba = htole64(GPT_ENTRY_SECTORS + 2);
 	h->last_usable_lba = htole64(total - (GPT_ENTRY_SECTORS + 2));
-	memcpy(h->disk_guid, disk_uuid, sizeof(h->disk_guid));
+	uuid_put_le(h->disk_guid, disk_uuid);
 	h->entries_lba = htole64(entries_lba);
 	h->entry_count = htole32(GPT_ENTRY_COUNT);
 	h->entry_size = htole32(GPT_ENTRY_SIZE);
@@ -581,7 +689,7 @@ gpt_create(int fd, uint64_t total, off_t *offsetp, uint64_t *sizep)
 
 	memset(entries, 0, sizeof(entries));
 	memcpy(e->type_guid, gpt_apfs_type_guid, sizeof(e->type_guid));
-	memcpy(e->unique_guid, &part_uuid, sizeof(e->unique_guid));
+	uuid_put_le(e->unique_guid, &part_uuid);
 	e->first_lba = htole64(first);
 	e->last_lba = htole64(last);
 	for (size_t i = 0; name[i] != '\0'; i++)
@@ -739,70 +847,274 @@ get_media_size(int fd, const struct stat *st, uint64_t *sizep)
 	return 0;
 }
 
+struct kv {
+	const void	*key;
+	uint16_t	klen;
+	const void	*val;
+	uint16_t	vlen;
+};
+
+/* Where everything of a freshly formatted container goes. */
+struct layout {
+	uint64_t	block_count;
+	uint64_t	chunk_count;
+	uint64_t	cib_count;
+	uint32_t	desc_blocks;
+	uint32_t	data_blocks;
+	uint64_t	desc_base;
+	uint64_t	data_base;
+	uint64_t	ipbm_base;
+	uint64_t	ip_base;
+	uint64_t	ip_count;
+	uint64_t	main_start;
+	uint64_t	omap_paddr;
+	uint64_t	omap_tree_paddr;
+	uint64_t	vsb_paddr;
+	uint64_t	vomap_paddr;
+	uint64_t	vomap_tree_paddr;
+	uint64_t	fs_tree_paddr;
+	uint64_t	extref_paddr;
+	uint64_t	snapmeta_paddr;
+	uint64_t	next_free;
+	uint64_t	bitmap_paddr;
+};
+
 static void
-write_tree_node(uint8_t *block, uint64_t oid, uint32_t subtype,
-    const void *key, uint16_t key_len, const void *val, uint16_t val_len,
-    uint32_t nkeys, bool fixed_kv)
+obj_init(void *block, uint64_t oid, uint32_t type, uint32_t subtype)
+{
+	obj_phys_t *o = block;
+
+	o->oid = htole64(oid);
+	o->xid = htole64(APFS_XID);
+	o->type = htole32(type);
+	o->subtype = htole32(subtype);
+}
+
+/* Set by -s: the volume is case-sensitive and names are not case-folded. */
+static bool case_sensitive;
+
+/*
+ * The name hash of a directory record: CRC-32C over the code points as
+ * 32-bit little-endian words, low 22 bits. A case-insensitive volume
+ * lower-cases the name first; a case-sensitive one hashes it as it is (the
+ * stored hashes of a macOS case-sensitive volume match this). Only ASCII
+ * names are needed here; the names are constants.
+ */
+static uint32_t
+drec_name_hash(const char *name)
+{
+	uint32_t crc = 0xffffffffU;
+
+	for (; *name != '\0'; name++) {
+		uint32_t cp = (uint8_t)*name;
+
+		if (!case_sensitive && cp >= 'A' && cp <= 'Z')
+			cp += 'a' - 'A';
+		for (size_t i = 0; i < sizeof(cp); i++) {
+			crc ^= (cp >> (i * 8)) & 0xff;
+			for (unsigned int bit = 0; bit < 8; bit++)
+				crc = (crc >> 1) ^ (0x82f63b78U & -(crc & 1));
+		}
+	}
+	return crc & 0x003fffffU;
+}
+
+/*
+ * Build a B-tree root node that is also a leaf. Keys are packed from the
+ * start of the key area, values from the end of the node (before the
+ * btree_info_t). The free space and the two free lists are filled in as
+ * macOS writes them.
+ */
+static void
+build_node(uint8_t *block, uint64_t oid, uint32_t type, uint32_t subtype,
+    uint16_t node_flags, const struct kv *kv, uint32_t n, uint32_t info_flags,
+    uint32_t fixed_key, uint32_t fixed_val)
 {
 	btree_node_phys_t *node = (btree_node_phys_t *)block;
-	btree_toc_entry_t *toc;
-	btree_toc_fixed_entry_t *fixed_toc;
 	btree_info_t *info;
-	size_t toc_size = fixed_kv ? sizeof(*fixed_toc) : sizeof(*toc);
-	size_t table_len = nkeys * toc_size;
-	size_t data_end = APFS_BLOCK_SIZE - sizeof(*info);
-	size_t key_area = sizeof(*node) + table_len;
-	size_t keys_len = (size_t)nkeys * key_len;
-	size_t vals_len = (size_t)nkeys * val_len;
+	const bool fixed = (node_flags & BTNODE_FIXED_KV_SIZE) != 0;
+	const size_t toc_size = fixed ? sizeof(btree_toc_fixed_entry_t) :
+	    sizeof(btree_toc_entry_t);
+	const size_t data_end = APFS_BLOCK_SIZE - sizeof(*info);
+	size_t table_len = (size_t)n * toc_size;
+	size_t key_area, keys_len = 0, vals_len = 0;
+	size_t longest_key = 0, longest_val = 0;
+
+	if (table_len < APFS_TOC_MIN)
+		table_len = APFS_TOC_MIN;
+	key_area = sizeof(*node) + table_len;
 
 	memset(block, 0, APFS_BLOCK_SIZE);
-	node->o.oid = htole64(oid);
-	node->o.xid = htole64(APFS_XID);
-	node->o.type = htole32(OBJ_BTREE | OBJ_PHYSICAL);
-	node->o.subtype = htole32(subtype);
-	node->flags = htole16(BTNODE_ROOT | BTNODE_LEAF |
-	    (fixed_kv ? BTNODE_FIXED_KV_SIZE : 0));
+	obj_init(block, oid, type, subtype);
+	node->flags = htole16(node_flags);
 	node->level = htole16(0);
-	node->nkeys = htole32(nkeys);
+	node->nkeys = htole32(n);
 	node->table_space_off = htole16(0);
-	node->table_space_len = htole16(table_len);
-	for (uint32_t i = 0; i < nkeys; i++) {
-		uint16_t key_off = i * key_len;
-		uint16_t val_off = (i + 1) * val_len;
+	node->table_space_len = htole16((uint16_t)table_len);
 
-		if (fixed_kv) {
-			fixed_toc = (btree_toc_fixed_entry_t *)(block +
-			    sizeof(*node) + i * toc_size);
-			fixed_toc->key_off = htole16(key_off);
-			fixed_toc->val_off = htole16(val_off);
+	for (uint32_t i = 0; i < n; i++) {
+		size_t klen = kv[i].klen, vlen = kv[i].vlen;
+		size_t voff = vals_len + vlen;
+
+		if (key_area + keys_len + klen + voff > data_end)
+			errx(EXIT_FAILURE, "initial B-tree node does not fit");
+		if (fixed && (klen != fixed_key || vlen != fixed_val))
+			errx(EXIT_FAILURE, "bad fixed-size B-tree record");
+		if (fixed) {
+			btree_toc_fixed_entry_t *t = (btree_toc_fixed_entry_t *)
+			    (block + sizeof(*node) + i * toc_size);
+
+			t->key_off = htole16((uint16_t)keys_len);
+			t->val_off = htole16((uint16_t)voff);
 		} else {
-			toc = (btree_toc_entry_t *)(block + sizeof(*node) +
-			    i * toc_size);
-			toc->key_off = htole16(key_off);
-			toc->key_len = htole16(key_len);
-			toc->val_off = htole16(val_off);
-			toc->val_len = htole16(val_len);
+			btree_toc_entry_t *t = (btree_toc_entry_t *)
+			    (block + sizeof(*node) + i * toc_size);
+
+			t->key_off = htole16((uint16_t)keys_len);
+			t->key_len = htole16((uint16_t)klen);
+			t->val_off = htole16((uint16_t)voff);
+			t->val_len = htole16((uint16_t)vlen);
 		}
-		memcpy(block + key_area + (size_t)i * key_len,
-		    (const uint8_t *)key + (size_t)i * key_len, key_len);
-		memcpy(block + data_end - val_off,
-		    (const uint8_t *)val + (size_t)i * val_len, val_len);
+		memcpy(block + key_area + keys_len, kv[i].key, klen);
+		memcpy(block + data_end - voff, kv[i].val, vlen);
+		keys_len += klen;
+		vals_len += vlen;
+		if (klen > longest_key)
+			longest_key = klen;
+		if (vlen > longest_val)
+			longest_val = vlen;
 	}
-	if (nkeys == 0 || key_area > data_end ||
-	    keys_len > data_end - key_area || vals_len > data_end ||
-	    vals_len > data_end - key_area - keys_len)
-		errx(EXIT_FAILURE, "initial B-tree node does not fit");
+
+	node->free_space_off = htole16((uint16_t)keys_len);
+	node->free_space_len = htole16((uint16_t)(data_end - vals_len -
+	    key_area - keys_len));
+	node->key_free_list_off = htole16(BTOFF_INVALID);
+	node->key_free_list_len = htole16(0);
+	node->val_free_list_off = htole16(BTOFF_INVALID);
+	node->val_free_list_len = htole16(0);
 
 	info = (btree_info_t *)(block + data_end);
-	info->flags = htole32(BTREE_PHYSICAL | BTREE_SEQUENTIAL_INSERT);
+	info->flags = htole32(info_flags);
 	info->node_size = htole32(APFS_BLOCK_SIZE);
-	info->key_size = htole32(key_len);
-	info->val_size = htole32(val_len);
-	info->longest_key = htole32(key_len);
-	info->longest_val = htole32(val_len);
-	info->key_count = htole64(nkeys);
+	info->key_size = htole32(fixed ? fixed_key : 0);
+	info->val_size = htole32(fixed ? fixed_val : 0);
+	info->longest_key = htole32(fixed ? fixed_key : (uint32_t)longest_key);
+	info->longest_val = htole32(fixed ? fixed_val : (uint32_t)longest_val);
+	info->key_count = htole64(n);
 	info->node_count = htole64(1);
 	apfs_set_checksum(block);
+}
+
+/*
+ * Choose the size of the checkpoint rings and place the areas of the
+ * container, in the order macOS uses: block 0, the checkpoint descriptor
+ * ring, the checkpoint data ring, the internal-pool bitmap ring, the
+ * internal pool and then the main area.
+ */
+static int
+compute_layout(uint64_t block_count, struct layout *l)
+{
+	uint64_t chunk0_blocks;
+
+	memset(l, 0, sizeof(*l));
+	l->block_count = block_count;
+	l->chunk_count = block_count / APFS_BLOCKS_PER_CHUNK +
+	    (block_count % APFS_BLOCKS_PER_CHUNK != 0);
+	l->cib_count = l->chunk_count / APFS_CHUNKS_PER_CIB +
+	    (l->chunk_count % APFS_CHUNKS_PER_CIB != 0);
+	if (l->cib_count > APFS_MAX_CIBS) {
+		warnx("target is too large for this formatter's Space Manager");
+		return -1;
+	}
+
+	if (block_count < 32768)
+		l->desc_blocks = 8;
+	else if (block_count < 1048576)
+		l->desc_blocks = 24;
+	else
+		l->desc_blocks = 100;
+	l->data_blocks = (uint32_t)MIN(MAX(block_count / 256, (uint64_t)32),
+	    (uint64_t)16384);
+
+	l->desc_base = APFS_DESC_BASE;
+	l->data_base = l->desc_base + l->desc_blocks;
+	l->ipbm_base = l->data_base + l->data_blocks;
+	l->ip_base = l->ipbm_base + APFS_IP_BM_SLOTS;
+	/* Three generations of the bitmaps and chunk-info blocks. */
+	l->ip_count = 3 * (l->chunk_count + l->cib_count);
+	l->main_start = l->ip_base + l->ip_count;
+
+	/* The chunk-info blocks and the only bitmap live in the pool. */
+	l->bitmap_paddr = l->ip_base + l->cib_count;
+
+	l->omap_paddr = l->main_start;
+	l->omap_tree_paddr = l->omap_paddr + 1;
+	l->vsb_paddr = l->omap_tree_paddr + 1;
+	l->vomap_paddr = l->vsb_paddr + 1;
+	l->vomap_tree_paddr = l->vomap_paddr + 1;
+	l->fs_tree_paddr = l->vomap_tree_paddr + 1;
+	l->extref_paddr = l->fs_tree_paddr + 1;
+	l->snapmeta_paddr = l->extref_paddr + 1;
+	l->next_free = l->snapmeta_paddr + 1;
+
+	chunk0_blocks = MIN(block_count, (uint64_t)APFS_BLOCKS_PER_CHUNK);
+	if (l->next_free >= chunk0_blocks) {
+		warnx("target is too small for initial APFS metadata");
+		return -1;
+	}
+	return 0;
+}
+
+/* Build the value of an inode record: the inode, plus a name field. */
+static size_t
+build_inode_val(uint8_t *out, uint64_t parent_id, uint64_t private_id,
+    uint64_t now, uint16_t mode, const char *name)
+{
+	j_inode_val_t inode;
+	size_t name_len = strlen(name) + 1;
+	size_t padded = roundup(name_len, 8);
+	size_t len = sizeof(inode);
+
+	memset(&inode, 0, sizeof(inode));
+	inode.parent_id = htole64(parent_id);
+	inode.private_id = htole64(private_id);
+	inode.create_time = htole64(now);
+	inode.mod_time = htole64(now);
+	inode.change_time = htole64(now);
+	inode.access_time = htole64(now);
+	inode.internal_flags = htole64(APFS_INODE_NO_RSRC_FORK);
+	inode.write_generation_counter = htole32(1);
+	inode.mode = htole16(mode);
+	memset(out, 0, sizeof(inode) + 8 + padded);
+	memcpy(out, &inode, sizeof(inode));
+	put16(out, len, 1);			/* xf_num_exts */
+	put16(out, len + 2, (uint16_t)padded);	/* xf_used_data */
+	out[len + 4] = APFS_INO_EXT_TYPE_NAME;
+	out[len + 5] = APFS_XF_SYSTEM_FIELD;
+	put16(out, len + 6, (uint16_t)name_len);
+	memcpy(out + len + 8, name, name_len);
+	return len + 8 + padded;
+}
+
+/* Build the key of a directory record; returns the key length. */
+static size_t
+build_drec_key(uint8_t *out, uint64_t parent_id, const char *name)
+{
+	size_t name_len = strlen(name) + 1;
+
+	put64(out, 0, APFS_KEY(parent_id, APFS_TYPE_DIR_REC));
+	put32(out, 8, (drec_name_hash(name) << 10) | (uint32_t)name_len);
+	memcpy(out + 12, name, name_len);
+	return 12 + name_len;
+}
+
+static void
+build_drec_val(uint8_t *out, uint64_t file_id, uint64_t now)
+{
+	memset(out, 0, APFS_DREC_VAL_LEN);
+	put64(out, 0, file_id);
+	put64(out, 8, now);
+	put16(out, 16, APFS_DT_DIR);
 }
 
 static int
@@ -810,16 +1122,17 @@ format_apfs(int fd, uint64_t block_count, const char *volname)
 {
 	uint8_t block[APFS_BLOCK_SIZE], bitmap[APFS_BLOCK_SIZE];
 	struct uuid container_uuid, volume_uuid;
+	struct layout l;
 	nx_superblock_t *nx;
 	apfs_superblock_t *vsb;
 	spaceman_phys_t *sm;
 	chunk_info_block_phys_t *cib;
 	checkpoint_map_phys_t *cpm;
-	uint64_t chunk_count, cib_count, bitmap_paddr, container_omap_paddr;
-	uint64_t container_tree_paddr, volume_sb_paddr, volume_omap_paddr;
-	uint64_t volume_tree_paddr, fs_tree_paddr, next_paddr;
-	uint64_t volume_oid, root_tree_oid;
+	omap_phys_t *omap;
+	uint64_t now = now_ns();
+	uint64_t sm_free;
 	size_t name_len = strlen(volname);
+	uint32_t max_fs;
 
 	if (name_len == 0 || name_len >= APFS_VOLNAME_LEN) {
 		warnx("volume name must contain 1 to %d bytes",
@@ -835,93 +1148,125 @@ format_apfs(int fd, uint64_t block_count, const char *volname)
 		warnx("target is too large");
 		return -1;
 	}
-
-	chunk_count = block_count / APFS_BLOCKS_PER_CHUNK +
-	    (block_count % APFS_BLOCKS_PER_CHUNK != 0);
-	cib_count = chunk_count / APFS_CHUNKS_PER_CIB +
-	    (chunk_count % APFS_CHUNKS_PER_CIB != 0);
-	if (cib_count > (APFS_BLOCK_SIZE - sizeof(spaceman_phys_t)) /
-	    sizeof(uint64_t)) {
-		warnx("target is too large for this formatter's Space Manager");
+	if (compute_layout(block_count, &l) == -1)
 		return -1;
-	}
-
-	bitmap_paddr = APFS_CIB_BASE + cib_count;
-	container_omap_paddr = bitmap_paddr + 1;
-	container_tree_paddr = container_omap_paddr + 1;
-	volume_sb_paddr = container_tree_paddr + 1;
-	volume_omap_paddr = volume_sb_paddr + 1;
-	volume_tree_paddr = volume_omap_paddr + 1;
-	fs_tree_paddr = volume_tree_paddr + 1;
-	next_paddr = fs_tree_paddr + 1;
-	if (next_paddr >= APFS_BLOCKS_PER_CHUNK ||
-	    next_paddr >= block_count) {
-		warnx("target is too small for initial APFS metadata");
-		return -1;
-	}
 	if (uuidgen(&container_uuid, 1) == -1 ||
 	    uuidgen(&volume_uuid, 1) == -1) {
 		warn("uuidgen");
 		return -1;
 	}
 
+	/* Invalidate the old container superblock before changing anything. */
 	memset(block, 0, sizeof(block));
 	if (write_block(fd, 0, block) == -1 || fsync(fd) == -1) {
 		warn("cannot invalidate old container superblock");
 		return -1;
 	}
 
-	for (uint64_t paddr = APFS_DESC_BASE; paddr <
-	    APFS_DATA_BASE + APFS_DATA_BLOCKS; paddr++) {
-		if (paddr == APFS_DESC_BASE || paddr == APFS_DESC_BASE + 1)
-			continue;
-		if (write_block(fd, paddr, block) == -1) {
-			warn("cannot clear checkpoint ring block %llu",
-			    (unsigned long long)paddr);
+	/*
+	 * An older container may have left valid superblocks in the
+	 * descriptor ring, and a reader would pick the one with the highest
+	 * XID. Clear the whole ring.
+	 */
+	for (uint64_t i = 0; i < l.desc_blocks; i++) {
+		if (write_block(fd, l.desc_base + i, block) == -1) {
+			warn("cannot clear checkpoint descriptor block %llu",
+			    (unsigned long long)(l.desc_base + i));
 			return -1;
 		}
 	}
 
+	/* Checkpoint data ring: the four ephemeral objects of checkpoint 1. */
+
+	/* Space manager. */
 	memset(block, 0, sizeof(block));
 	sm = (spaceman_phys_t *)block;
-	sm->o.oid = htole64(APFS_SPACEMAN_BLOCK);
-	sm->o.xid = htole64(APFS_XID);
-	sm->o.type = htole32(OBJ_SPACEMAN | OBJ_EPHEMERAL);
+	obj_init(sm, APFS_OID_SPACEMAN, OBJ_SPACEMAN | OBJ_EPHEMERAL, 0);
 	sm->block_size = htole32(APFS_BLOCK_SIZE);
 	sm->blocks_per_chunk = htole32(APFS_BLOCKS_PER_CHUNK);
 	sm->chunks_per_cib = htole32(APFS_CHUNKS_PER_CIB);
+	sm->cibs_per_cab = htole32(APFS_CIBS_PER_CAB);
+	sm_free = block_count - l.next_free;
 	sm->dev[0].block_count = htole64(block_count);
-	sm->dev[0].chunk_count = htole64(chunk_count);
-	sm->dev[0].cib_count = htole32(cib_count);
-	sm->dev[0].free_count = htole64(block_count - next_paddr -
-	    (chunk_count - 1));
-	sm->dev[0].addr_offset = htole32(sizeof(*sm));
+	sm->dev[0].chunk_count = htole64(l.chunk_count);
+	sm->dev[0].cib_count = htole32((uint32_t)l.cib_count);
+	sm->dev[0].free_count = htole64(sm_free);
+	sm->dev[0].addr_offset = htole32(APFS_SM_ADDR_OFF);
+	sm->dev[1].addr_offset = htole32((uint32_t)(APFS_SM_ADDR_OFF +
+	    l.cib_count * sizeof(uint64_t)));
+	sm->flags = htole32(APFS_SM_FLAG_VERSIONED);
+	sm->ip_bm_tx_multiplier = htole32(APFS_IP_BM_SLOTS);
+	sm->ip_block_count = htole64(l.ip_count);
+	sm->ip_bm_size_in_blocks = htole32(1);
+	sm->ip_bm_block_count = htole32(APFS_IP_BM_SLOTS);
+	sm->ip_bm_base = (int64_t)htole64(l.ipbm_base);
+	sm->ip_base = (int64_t)htole64(l.ip_base);
+	/* Free queue 0 is the pool queue, free queue 1 the main queue. */
+	put64(block, offsetof(spaceman_phys_t, free_queues) + 8,
+	    APFS_OID_FQ_IP);
+	put16(block, offsetof(spaceman_phys_t, free_queues) + 24, 1);
+	put64(block, offsetof(spaceman_phys_t, free_queues) + 40 + 8,
+	    APFS_OID_FQ_MAIN);
+	put16(block, offsetof(spaceman_phys_t, free_queues) + 40 + 24, 512);
+	sm->ip_bm_free_head = htole16(1);
+	sm->ip_bm_free_tail = htole16(APFS_IP_BM_SLOTS - 1);
+	sm->ip_bm_xid_offset = htole32(APFS_SM_RING_XID_OFF);
+	sm->ip_bitmap_offset = htole32(APFS_SM_RING_XID_OFF + 8);
+	sm->ip_bm_free_next_offset = htole32(APFS_SM_RING_XID_OFF + 16);
 	sm->version = htole32(1);
-	sm->struct_size = htole32(sizeof(*sm));
-	for (uint64_t i = 0; i < cib_count; i++) {
-		uint64_t cib_paddr = APFS_CIB_BASE + i;
-		uint64_t cib_paddr_le = htole64(cib_paddr);
-		memcpy(block + sizeof(*sm) + i * sizeof(cib_paddr_le),
-		    &cib_paddr_le, sizeof(cib_paddr_le));
-	}
+	sm->struct_size = htole32(APFS_SM_RING_XID_OFF);
+	put64(block, APFS_SM_RING_XID_OFF, APFS_XID);	/* ring XID */
+	put64(block, APFS_SM_RING_XID_OFF + 8, 0);	/* current slot */
+	for (uint32_t s = 1; s < APFS_IP_BM_SLOTS - 1; s++)
+		put16(block, APFS_SM_RING_XID_OFF + 16 + 2 * s, s + 1);
+	put16(block, APFS_SM_RING_XID_OFF + 16, APFS_IP_SLOT_NONE);
+	put16(block, APFS_SM_RING_XID_OFF + 16 + 2 * (APFS_IP_BM_SLOTS - 1),
+	    APFS_IP_SLOT_NONE);
+	for (uint64_t i = 0; i < l.cib_count; i++)
+		put64(block, APFS_SM_ADDR_OFF + i * sizeof(uint64_t),
+		    l.ip_base + i);
 	apfs_set_checksum(block);
-	if (write_block(fd, APFS_SPACEMAN_BLOCK, block) == -1) {
+	if (write_block(fd, l.data_base + 0, block) == -1) {
 		warn("cannot write Space Manager");
 		return -1;
 	}
 
-	for (uint64_t i = 0; i < cib_count; i++) {
+	/* Reaper. */
+	memset(block, 0, sizeof(block));
+	obj_init(block, APFS_OID_REAPER, OBJ_REAPER | OBJ_EPHEMERAL, 0);
+	put64(block, 32, 1);				/* nr_next_reap_id */
+	put32(block, 64, APFS_NR_BHM_FLAG);		/* nr_flags */
+	put32(block, 108, APFS_BLOCK_SIZE - 112);	/* state buffer size */
+	apfs_set_checksum(block);
+	if (write_block(fd, l.data_base + 1, block) == -1) {
+		warn("cannot write reaper");
+		return -1;
+	}
+
+	/* The two (empty) free-queue trees. */
+	for (int q = 0; q < 2; q++) {
+		build_node(block, q == 0 ? APFS_OID_FQ_IP : APFS_OID_FQ_MAIN,
+		    OBJ_BTREE | OBJ_EPHEMERAL, OBJ_SPACEMAN_FQ,
+		    BTNODE_ROOT | BTNODE_LEAF | BTNODE_FIXED_KV_SIZE, NULL, 0,
+		    BTREE_SEQUENTIAL_INSERT | BTREE_ALLOW_GHOSTS |
+		    BTREE_EPHEMERAL, 16, 8);
+		if (write_block(fd, l.data_base + 2 + q, block) == -1) {
+			warn("cannot write free queue tree");
+			return -1;
+		}
+	}
+
+	/* Internal pool: the chunk-info blocks and the bitmap of chunk 0. */
+	for (uint64_t i = 0; i < l.cib_count; i++) {
 		uint64_t first_chunk = i * APFS_CHUNKS_PER_CIB;
 		uint32_t count = (uint32_t)MIN((uint64_t)APFS_CHUNKS_PER_CIB,
-		    chunk_count - first_chunk);
-		uint64_t cib_paddr = APFS_CIB_BASE + i;
+		    l.chunk_count - first_chunk);
+		uint64_t cib_paddr = l.ip_base + i;
 
 		memset(block, 0, sizeof(block));
 		cib = (chunk_info_block_phys_t *)block;
-		cib->o.oid = htole64(cib_paddr);
-		cib->o.xid = htole64(APFS_XID);
-		cib->o.type = htole32(OBJ_SPACEMAN_CIB | OBJ_EPHEMERAL);
-		cib->index = htole32(i);
+		obj_init(cib, cib_paddr, OBJ_SPACEMAN_CIB | OBJ_PHYSICAL, 0);
+		cib->index = htole32((uint32_t)i);
 		cib->chunk_info_count = htole32(count);
 		for (uint32_t j = 0; j < count; j++) {
 			uint64_t chunk_index = first_chunk + j;
@@ -934,10 +1279,15 @@ format_apfs(int fd, uint64_t block_count, const char *volname)
 			ci->xid = htole64(APFS_XID);
 			ci->addr = htole64(chunk_start);
 			ci->block_count = htole32(chunk_blocks);
-			ci->free_count = htole32(chunk_blocks -
-			    (chunk_index == 0 ? (uint32_t)next_paddr : 1));
-			ci->bitmap_addr = (int64_t)htole64(chunk_index == 0 ?
-			    bitmap_paddr : chunk_start);
+			if (chunk_index == 0) {
+				ci->free_count = htole32(chunk_blocks -
+				    (uint32_t)l.next_free);
+				ci->bitmap_addr = (int64_t)htole64(l.bitmap_paddr);
+			} else {
+				/* An all-free chunk has no bitmap. */
+				ci->free_count = htole32(chunk_blocks);
+				ci->bitmap_addr = 0;
+			}
 		}
 		apfs_set_checksum(block);
 		if (write_block(fd, cib_paddr, block) == -1) {
@@ -946,169 +1296,263 @@ format_apfs(int fd, uint64_t block_count, const char *volname)
 			return -1;
 		}
 	}
-
 	memset(bitmap, 0, sizeof(bitmap));
-	for (uint64_t i = 0; i < next_paddr; i++)
+	for (uint64_t i = 0; i < l.next_free; i++)
 		bitmap[i >> 3] |= (uint8_t)(1U << (i & 7));
-	if (write_block(fd, bitmap_paddr, bitmap) == -1) {
+	if (write_block(fd, l.bitmap_paddr, bitmap) == -1) {
 		warn("cannot write Space Manager bitmap");
 		return -1;
 	}
-	for (uint64_t i = 1; i < chunk_count; i++) {
-		uint64_t chunk_start = i * APFS_BLOCKS_PER_CHUNK;
 
-		memset(bitmap, 0, sizeof(bitmap));
-		bitmap[0] = 1;
-		if (write_block(fd, chunk_start, bitmap) == -1) {
-			warn("cannot write Space Manager bitmap for chunk %llu",
-			    (unsigned long long)i);
+	/*
+	 * Pool bitmap ring: every copy marks the blocks used above. The
+	 * allocator needs the current copy and the tail copy to be valid.
+	 */
+	memset(bitmap, 0, sizeof(bitmap));
+	for (uint64_t i = 0; i < l.cib_count + 1; i++)
+		bitmap[i >> 3] |= (uint8_t)(1U << (i & 7));
+	for (uint64_t s = 0; s < APFS_IP_BM_SLOTS; s++) {
+		if (write_block(fd, l.ipbm_base + s, bitmap) == -1) {
+			warn("cannot write pool bitmap copy %llu",
+			    (unsigned long long)s);
 			return -1;
 		}
 	}
 
+	/* Container object map (manually managed) and its tree. */
 	memset(block, 0, sizeof(block));
-	omap_phys_t *omap = (omap_phys_t *)block;
-	omap->o.oid = htole64(container_omap_paddr);
-	omap->o.xid = htole64(APFS_XID);
-	omap->o.type = htole32(OBJ_OMAP | OBJ_PHYSICAL);
-	omap->flags = htole32(1);
+	omap = (omap_phys_t *)block;
+	obj_init(omap, l.omap_paddr, OBJ_OMAP | OBJ_PHYSICAL, 0);
+	omap->flags = htole32(APFS_OMAP_MANUALLY_MANAGED);
 	omap->tree_type = htole32(OBJ_BTREE | OBJ_PHYSICAL);
-	omap->tree_oid = htole64(container_tree_paddr);
+	omap->snapshot_tree_type = htole32(OBJ_BTREE | OBJ_PHYSICAL);
+	omap->tree_oid = htole64(l.omap_tree_paddr);
 	apfs_set_checksum(block);
-	if (write_block(fd, container_omap_paddr, block) == -1) {
+	if (write_block(fd, l.omap_paddr, block) == -1) {
 		warn("cannot write container OMap");
 		return -1;
 	}
+	{
+		omap_key_t key = { .oid = htole64(APFS_OID_VOLUME),
+		    .xid = htole64(APFS_XID) };
+		omap_val_t val = { .flags = htole32(0),
+		    .size = htole32(APFS_BLOCK_SIZE),
+		    .paddr = (int64_t)htole64(l.vsb_paddr) };
+		struct kv kv = { &key, sizeof(key), &val, sizeof(val) };
 
-	volume_oid = volume_sb_paddr;
-	root_tree_oid = fs_tree_paddr;
-	omap_key_t container_keys[2] = {
-		{ .oid = htole64(volume_oid), .xid = htole64(APFS_XID) },
-		{ .oid = htole64(volume_omap_paddr),
-		  .xid = htole64(APFS_XID) },
-	};
-	omap_val_t container_vals[2] = {
-		{ .flags = htole32(0), .size = htole32(APFS_BLOCK_SIZE),
-		  .paddr = (int64_t)htole64(volume_sb_paddr) },
-		{ .flags = htole32(0), .size = htole32(APFS_BLOCK_SIZE),
-		  .paddr = (int64_t)htole64(volume_omap_paddr) },
-	};
-	write_tree_node(block, container_tree_paddr, OBJ_OMAP,
-	    container_keys, sizeof(container_keys[0]), container_vals,
-	    sizeof(container_vals[0]), 2, true);
-	if (write_block(fd, container_tree_paddr, block) == -1) {
+		build_node(block, l.omap_tree_paddr, OBJ_BTREE | OBJ_PHYSICAL,
+		    OBJ_OMAP, BTNODE_ROOT | BTNODE_LEAF | BTNODE_FIXED_KV_SIZE,
+		    &kv, 1, BTREE_PHYSICAL | BTREE_SEQUENTIAL_INSERT, 16, 16);
+	}
+	if (write_block(fd, l.omap_tree_paddr, block) == -1) {
 		warn("cannot write container OMap tree");
 		return -1;
 	}
 
+	/* Volume superblock (a virtual object, found through the OMap). */
 	memset(block, 0, sizeof(block));
 	vsb = (apfs_superblock_t *)block;
-	vsb->o.oid = htole64(volume_oid);
-	vsb->o.xid = htole64(APFS_XID);
-	vsb->o.type = htole32(OBJ_FS | OBJ_EPHEMERAL);
+	obj_init(vsb, APFS_OID_VOLUME, OBJ_FS, 0);
 	vsb->magic = htole32(APFS_MAGIC);
 	vsb->fs_index = htole32(0);
+	vsb->features = htole64(APFS_FEATURE_HARDLINK_MAP_RECORDS);
+	vsb->incompatible_features = htole64(case_sensitive ?
+	    APFS_INCOMPAT_CASE_SENSITIVE_VOLUME : APFS_INCOMPAT_CASE_INSENSITIVE);
+	vsb->unmount_time = htole64(now);
+	vsb->fs_alloc_count = htole64(APFS_VOL_OWN_BLOCKS);
+	put16(block, offsetof(apfs_superblock_t, meta_crypto), 5);
+	put32(block, offsetof(apfs_superblock_t, meta_crypto) + 8,
+	    APFS_CRYPTO_PERSISTENT_CLASS);
+	put32(block, offsetof(apfs_superblock_t, meta_crypto) + 12,
+	    APFS_CRYPTO_KEY_OS_VERSION);
+	put16(block, offsetof(apfs_superblock_t, meta_crypto) + 16, 1);
 	vsb->root_tree_type = htole32(OBJ_BTREE);
-	vsb->omap_oid = htole64(volume_omap_paddr);
-	vsb->root_tree_oid = htole64(root_tree_oid);
-	vsb->next_obj_id = htole64(next_paddr);
-	vsb->num_directories = htole64(1);
-	memcpy(vsb->vol_uuid, &volume_uuid, sizeof(vsb->vol_uuid));
+	vsb->extentref_tree_type = htole32(OBJ_BTREE | OBJ_PHYSICAL);
+	vsb->snap_meta_tree_type = htole32(OBJ_BTREE | OBJ_PHYSICAL);
+	vsb->omap_oid = htole64(l.vomap_paddr);
+	vsb->root_tree_oid = htole64(APFS_OID_FS_ROOT);
+	vsb->extentref_tree_oid = htole64(l.extref_paddr);
+	vsb->snap_meta_tree_oid = htole64(l.snapmeta_paddr);
+	vsb->next_obj_id = htole64(APFS_MIN_USER_INO);
+	vsb->total_blocks_alloced = htole64(APFS_VOL_OWN_BLOCKS);
+	uuid_put_be(vsb->vol_uuid, &volume_uuid);
+	vsb->last_mod_time = htole64(now);
 	vsb->fs_flags = htole64(APFS_FS_UNENCRYPTED);
+	memcpy(vsb->formatted_by, APFS_WRITER_ID, sizeof(APFS_WRITER_ID));
+	put64(vsb->formatted_by, 32, now);
+	put64(vsb->formatted_by, 40, APFS_XID);
+	memcpy(vsb->modified_by, vsb->formatted_by, sizeof(vsb->formatted_by));
 	memcpy(vsb->volname, volname, name_len);
+	put32(block, 960, APFS_MIN_DOC_ID);		/* apfs_next_doc_id */
+	put64(block, 984, APFS_MIN_USER_INO);		/* apfs_cloneinfo_id_epoch */
+	put64(block, 992, APFS_XID);			/* apfs_cloneinfo_xid */
+	put32(block, 1040, OBJ_BTREE | OBJ_PHYSICAL);
+	put32(block, 1044, OBJ_BTREE | OBJ_PHYSICAL);
+	put64(block, 1056, APFS_XID);
+	put32(block, 1068, 2);
 	apfs_set_checksum(block);
-	if (write_block(fd, volume_sb_paddr, block) == -1) {
+	if (write_block(fd, l.vsb_paddr, block) == -1) {
 		warn("cannot write volume superblock");
 		return -1;
 	}
 
+	/* Volume object map and its tree. */
 	memset(block, 0, sizeof(block));
 	omap = (omap_phys_t *)block;
-	omap->o.oid = htole64(volume_omap_paddr);
-	omap->o.xid = htole64(APFS_XID);
-	omap->o.type = htole32(OBJ_OMAP | OBJ_PHYSICAL);
-	omap->flags = htole32(1);
+	obj_init(omap, l.vomap_paddr, OBJ_OMAP | OBJ_PHYSICAL, 0);
+	omap->flags = htole32(0);
 	omap->tree_type = htole32(OBJ_BTREE | OBJ_PHYSICAL);
-	omap->tree_oid = htole64(volume_tree_paddr);
+	omap->snapshot_tree_type = htole32(OBJ_BTREE | OBJ_PHYSICAL);
+	omap->tree_oid = htole64(l.vomap_tree_paddr);
 	apfs_set_checksum(block);
-	if (write_block(fd, volume_omap_paddr, block) == -1) {
+	if (write_block(fd, l.vomap_paddr, block) == -1) {
 		warn("cannot write volume OMap");
 		return -1;
 	}
+	{
+		omap_key_t key = { .oid = htole64(APFS_OID_FS_ROOT),
+		    .xid = htole64(APFS_XID) };
+		omap_val_t val = { .flags = htole32(0),
+		    .size = htole32(APFS_BLOCK_SIZE),
+		    .paddr = (int64_t)htole64(l.fs_tree_paddr) };
+		struct kv kv = { &key, sizeof(key), &val, sizeof(val) };
 
-	omap_key_t omap_key = {
-		.oid = htole64(root_tree_oid),
-		.xid = htole64(APFS_XID),
-	};
-	omap_val_t omap_val = {
-		.flags = htole32(0),
-		.size = htole32(APFS_BLOCK_SIZE),
-		.paddr = (int64_t)htole64(fs_tree_paddr),
-	};
-	write_tree_node(block, volume_tree_paddr, OBJ_OMAP,
-	    &omap_key, sizeof(omap_key), &omap_val, sizeof(omap_val), 1, true);
-	if (write_block(fd, volume_tree_paddr, block) == -1) {
+		build_node(block, l.vomap_tree_paddr, OBJ_BTREE | OBJ_PHYSICAL,
+		    OBJ_OMAP, BTNODE_ROOT | BTNODE_LEAF | BTNODE_FIXED_KV_SIZE,
+		    &kv, 1, BTREE_PHYSICAL | BTREE_SEQUENTIAL_INSERT, 16, 16);
+	}
+	if (write_block(fd, l.vomap_tree_paddr, block) == -1) {
 		warn("cannot write volume OMap tree");
 		return -1;
 	}
 
-	j_inode_val_t inode;
-	memset(&inode, 0, sizeof(inode));
-	inode.parent_id = htole64(APFS_ROOT_INO);
-	inode.mode = htole16(S_IFDIR | 0755);
-	uint64_t inode_key = htole64(APFS_KEY(APFS_ROOT_INO, APFS_TYPE_INODE));
-	write_tree_node(block, root_tree_oid, OBJ_FSTREE,
-	    &inode_key, sizeof(inode_key), &inode, sizeof(inode), 1, false);
-	if (write_block(fd, fs_tree_paddr, block) == -1) {
+	/*
+	 * The root of the file-system tree: the directory records that name
+	 * the root directory and the private directory under the pseudo
+	 * parent 1, and the two inodes. Records are in key order.
+	 */
+	{
+		uint8_t k0[32], k1[32], k2[8], k3[8];
+		uint8_t v0[APFS_DREC_VAL_LEN], v1[APFS_DREC_VAL_LEN];
+		uint8_t v2[160], v3[160];
+		struct kv kv[4];
+		size_t k0len, k1len, v2len, v3len;
+		/* The hash orders the two directory records. */
+		const char *first = "private-dir", *second = "root";
+
+		if (drec_name_hash(first) << 10 > drec_name_hash(second) << 10) {
+			first = "root";
+			second = "private-dir";
+		}
+		k0len = build_drec_key(k0, 1, first);
+		k1len = build_drec_key(k1, 1, second);
+		build_drec_val(v0, strcmp(first, "root") == 0 ?
+		    APFS_ROOT_INO : APFS_PRIVATE_DIR_INO, now);
+		build_drec_val(v1, strcmp(second, "root") == 0 ?
+		    APFS_ROOT_INO : APFS_PRIVATE_DIR_INO, now);
+		put64(k2, 0, APFS_KEY(APFS_ROOT_INO, APFS_TYPE_INODE));
+		put64(k3, 0, APFS_KEY(APFS_PRIVATE_DIR_INO, APFS_TYPE_INODE));
+		v2len = build_inode_val(v2, 1, APFS_ROOT_INO, now,
+		    S_IFDIR | 0775, "root");
+		v3len = build_inode_val(v3, 1, APFS_PRIVATE_DIR_INO, now,
+		    S_IFDIR | 0644, "private-dir");
+		kv[0] = (struct kv){ k0, (uint16_t)k0len, v0, sizeof(v0) };
+		kv[1] = (struct kv){ k1, (uint16_t)k1len, v1, sizeof(v1) };
+		kv[2] = (struct kv){ k2, sizeof(k2), v2, (uint16_t)v2len };
+		kv[3] = (struct kv){ k3, sizeof(k3), v3, (uint16_t)v3len };
+		build_node(block, APFS_OID_FS_ROOT, OBJ_BTREE, OBJ_FSTREE,
+		    BTNODE_ROOT | BTNODE_LEAF, kv, 4,
+		    BTREE_KV_NONALIGNED | BTREE_SEQUENTIAL_INSERT, 0, 0);
+	}
+	if (write_block(fd, l.fs_tree_paddr, block) == -1) {
 		warn("cannot write initial filesystem tree");
 		return -1;
 	}
 
+	/* Empty extent-reference tree and snapshot metadata tree. */
+	build_node(block, l.extref_paddr, OBJ_BTREE | OBJ_PHYSICAL,
+	    OBJ_BLOCKREFTREE, BTNODE_ROOT | BTNODE_LEAF, NULL, 0,
+	    BTREE_PHYSICAL | BTREE_KV_NONALIGNED | BTREE_SEQUENTIAL_INSERT,
+	    0, 0);
+	if (write_block(fd, l.extref_paddr, block) == -1) {
+		warn("cannot write extent reference tree");
+		return -1;
+	}
+	build_node(block, l.snapmeta_paddr, OBJ_BTREE | OBJ_PHYSICAL,
+	    OBJ_SNAPMETATREE, BTNODE_ROOT | BTNODE_LEAF, NULL, 0,
+	    BTREE_PHYSICAL | BTREE_KV_NONALIGNED | BTREE_SEQUENTIAL_INSERT,
+	    0, 0);
+	if (write_block(fd, l.snapmeta_paddr, block) == -1) {
+		warn("cannot write snapshot metadata tree");
+		return -1;
+	}
+
+	/* Checkpoint map: ephemeral objects in data ring order. */
 	memset(block, 0, sizeof(block));
 	cpm = (checkpoint_map_phys_t *)block;
-	cpm->o.oid = htole64(APFS_DESC_BASE);
-	cpm->o.xid = htole64(APFS_XID);
-	cpm->o.type = htole32(OBJ_CHECKPOINT_MAP | OBJ_PHYSICAL);
+	obj_init(cpm, l.desc_base, OBJ_CHECKPOINT_MAP | OBJ_PHYSICAL, 0);
 	cpm->flags = htole32(CHECKPOINT_MAP_LAST);
-	cpm->count = htole32(1);
-	cpm->mapping[0].type = htole32(OBJ_SPACEMAN | OBJ_EPHEMERAL);
-	cpm->mapping[0].size = htole32(APFS_BLOCK_SIZE);
-	cpm->mapping[0].oid = htole64(APFS_SPACEMAN_BLOCK);
-	cpm->mapping[0].paddr = (int64_t)htole64(APFS_SPACEMAN_BLOCK);
+	cpm->count = htole32(APFS_CKPT_OBJECTS);
+	{
+		static const struct {
+			uint32_t	type, subtype;
+			uint64_t	oid;
+		} eph[APFS_CKPT_OBJECTS] = {
+			{ OBJ_SPACEMAN | OBJ_EPHEMERAL, 0, APFS_OID_SPACEMAN },
+			{ OBJ_REAPER | OBJ_EPHEMERAL, 0, APFS_OID_REAPER },
+			{ OBJ_BTREE | OBJ_EPHEMERAL, OBJ_SPACEMAN_FQ,
+			    APFS_OID_FQ_IP },
+			{ OBJ_BTREE | OBJ_EPHEMERAL, OBJ_SPACEMAN_FQ,
+			    APFS_OID_FQ_MAIN },
+		};
+		checkpoint_mapping_t *m = (checkpoint_mapping_t *)
+		    (block + offsetof(checkpoint_map_phys_t, mapping));
+
+		for (uint32_t i = 0; i < APFS_CKPT_OBJECTS; i++) {
+			m[i].type = htole32(eph[i].type);
+			m[i].subtype = htole32(eph[i].subtype);
+			m[i].size = htole32(APFS_BLOCK_SIZE);
+			m[i].oid = htole64(eph[i].oid);
+			m[i].paddr = (int64_t)htole64(l.data_base + i);
+		}
+	}
 	apfs_set_checksum(block);
-	if (write_block(fd, APFS_DESC_BASE, block) == -1) {
+	if (write_block(fd, l.desc_base, block) == -1) {
 		warn("cannot write checkpoint map");
 		return -1;
 	}
 
+	/* Container superblock: checkpoint 1, in the second ring block. */
+	max_fs = (uint32_t)MIN(MAX((block_count * APFS_BLOCK_SIZE) >> 29,
+	    (uint64_t)1), (uint64_t)100);
 	memset(block, 0, sizeof(block));
 	nx = (nx_superblock_t *)block;
-	nx->o.oid = htole64(1);
-	nx->o.xid = htole64(APFS_XID);
-	nx->o.type = htole32(OBJ_CONTAINER_SUPERBLOCK | OBJ_EPHEMERAL);
+	obj_init(nx, 1, OBJ_CONTAINER_SUPERBLOCK | OBJ_EPHEMERAL, 0);
 	nx->magic = htole32(NX_MAGIC);
 	nx->block_size = htole32(APFS_BLOCK_SIZE);
 	nx->block_count = htole64(block_count);
-	nx->incompatible_features = htole64(NX_INCOMPAT_VERSION1);
-	memcpy(nx->uuid, &container_uuid, sizeof(nx->uuid));
-	nx->next_oid = htole64(next_paddr);
+	nx->incompatible_features = htole64(NX_INCOMPAT_VERSION2);
+	uuid_put_be(nx->uuid, &container_uuid);
+	nx->next_oid = htole64(APFS_OID_NEXT);
 	nx->next_xid = htole64(APFS_NEXT_XID);
-	nx->xp_desc_blocks = htole32(APFS_DESC_BLOCKS);
-	nx->xp_data_blocks = htole32(APFS_DATA_BLOCKS);
-	nx->xp_desc_base = (int64_t)htole64(APFS_DESC_BASE);
-	nx->xp_data_base = (int64_t)htole64(APFS_DATA_BASE);
+	nx->xp_desc_blocks = htole32(l.desc_blocks);
+	nx->xp_data_blocks = htole32(l.data_blocks);
+	nx->xp_desc_base = (int64_t)htole64(l.desc_base);
+	nx->xp_data_base = (int64_t)htole64(l.data_base);
 	nx->xp_desc_next = htole32(2);
-	nx->xp_data_next = htole32(0);
+	nx->xp_data_next = htole32(APFS_CKPT_OBJECTS);
 	nx->xp_desc_index = htole32(0);
 	nx->xp_desc_len = htole32(2);
 	nx->xp_data_index = htole32(0);
-	nx->xp_data_len = htole32(0);
-	nx->spaceman_oid = htole64(APFS_SPACEMAN_BLOCK);
-	nx->omap_oid = htole64(container_omap_paddr);
-	nx->max_file_systems = htole32(1);
-	nx->fs_oid[0] = htole64(volume_oid);
+	nx->xp_data_len = htole32(APFS_CKPT_OBJECTS);
+	nx->spaceman_oid = htole64(APFS_OID_SPACEMAN);
+	nx->omap_oid = htole64(l.omap_paddr);
+	nx->reaper_oid = htole64(APFS_OID_REAPER);
+	nx->max_file_systems = htole32(max_fs);
+	nx->fs_oid[0] = htole64(APFS_OID_VOLUME);
+	put64(block, APFS_NX_EPHEMERAL_INFO_OFF, APFS_NX_EPH_INFO0);
 	apfs_set_checksum(block);
-	if (write_block(fd, APFS_DESC_BASE + 1, block) == -1 ||
+	if (write_block(fd, l.desc_base + 1, block) == -1 ||
 	    fsync(fd) == -1) {
 		warn("cannot write initial checkpoint");
 		return -1;
@@ -1168,8 +1612,11 @@ main(int argc, char *argv[])
 	bool wedge = false;
 	int ch, fd, pfd = -1, rv;
 
-	while ((ch = getopt(argc, argv, "v:")) != -1) {
+	while ((ch = getopt(argc, argv, "sv:")) != -1) {
 		switch (ch) {
+		case 's':
+			case_sensitive = true;
+			break;
 		case 'v':
 			volname = optarg;
 			break;
@@ -1181,6 +1628,11 @@ main(int argc, char *argv[])
 	argv += optind;
 	if (argc != 1)
 		usage();
+
+	/* Reject a bad name before anything is written to the device. */
+	if (strlen(volname) == 0 || strlen(volname) >= APFS_VOLNAME_LEN)
+		errx(EXIT_FAILURE, "volume name must contain 1 to %d bytes",
+		    APFS_VOLNAME_LEN - 1);
 
 	fd = open(argv[0], O_RDWR);
 	if (fd == -1)
@@ -1220,8 +1672,9 @@ main(int argc, char *argv[])
 	if (close(fd) == -1 && rv == 0)
 		err(EXIT_FAILURE, "cannot close %s", argv[0]);
 	if (rv == 0) {
-		printf("Created APFS container with volume \"%s\" on %s "
-		    "(%llu blocks, %u-byte blocks)\n", volname, argv[0],
+		printf("Created APFS container with %svolume \"%s\" on %s "
+		    "(%llu blocks, %u-byte blocks)\n",
+		    case_sensitive ? "case-sensitive " : "", volname, argv[0],
 		    (unsigned long long)block_count, APFS_BLOCK_SIZE);
 		if (tail_bytes != 0)
 			printf("ignoring %llu trailing bytes not used by the "
@@ -1233,6 +1686,7 @@ main(int argc, char *argv[])
 static void
 usage(void)
 {
-	fprintf(stderr, "usage: %s [-v volume_name] device\n", getprogname());
+	fprintf(stderr, "usage: %s [-s] [-v volume_name] device\n",
+	    getprogname());
 	exit(EXIT_FAILURE);
 }

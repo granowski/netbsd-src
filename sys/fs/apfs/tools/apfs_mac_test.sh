@@ -20,6 +20,11 @@
 #   -f NAME   a file that must be visible, for example -f netbsd.txt
 #             (repeatable). Reported FOUND or MISSING at the top level of
 #             each volume.
+#   -c        report what macOS says the volume kind is (case-sensitive or
+#             not) and list any top-level names that differ only in case
+#             and are all visible, for example Foo and foo. Creates nothing,
+#             so the disk needs such names already, for example ones that
+#             NetBSD created on a case-sensitive volume.
 #   -w        mount read-write instead of read-only. macOS may then write its
 #             own checkpoint, into the shadow file only.
 #   -r        attach with -readonly instead of a shadow file. Nothing can be
@@ -41,6 +46,7 @@
 PROG=$(basename "$0")
 BASE=${APFS_TEST_DIR:-$HOME/apfs-test}
 WANT_FILES=()
+CASE_CHECK=0
 RW=0
 RO_ATTACH=0
 SKIP_MOUNT=0
@@ -255,6 +261,28 @@ cmd_fsck()
 
 # ---- mount -----------------------------------------------------------
 
+# Read only: report the volume kind and any top-level names that differ only
+# in case and are all listed.
+cmd_case_check()
+{
+	local vol=$1 mp=$2 kind dups line
+
+	kind=$(diskutil info "$vol" 2> /dev/null |
+	    awk -F': +' '/File System Personality/ {print $2; exit}')
+	say "file system personality of $vol: ${kind:-unknown}"
+	dups=$(ls -A "$mp" | awk '
+		{ k = tolower($0); n[k]++; v[k] = v[k] " " $0 }
+		END { for (k in n) if (n[k] > 1) print v[k] }')
+	if [ -n "$dups" ]; then
+		say "names that differ only in case and are all visible:"
+		printf '%s\n' "$dups" | while IFS= read -r line; do
+			say "  $line"
+		done
+	else
+		say "no names that differ only in case at the top level"
+	fi
+}
+
 cmd_mount_one()
 {
 	local vol=$1 ts logpid mp rc n verb found
@@ -287,6 +315,9 @@ cmd_mount_one()
 			ls -A "$mp" | grep -Fxq -- "$n" && found=FOUND
 			say "  $n: $found"
 		done
+		if [ "$CASE_CHECK" = 1 ]; then
+			cmd_case_check "$vol" "$mp"
+		fi
 		diskutil unmount "$vol" > "$RUN/unmount-$vol.txt" 2>&1
 		rc=$?
 		say "unmount exit status: $rc"
@@ -388,9 +419,10 @@ cmd_run()
 
 # ---- main ------------------------------------------------------------
 
-while getopts "f:wrnkd:h" opt; do
+while getopts "f:cwrnkd:h" opt; do
 	case $opt in
 	f) WANT_FILES+=("$OPTARG") ;;
+	c) CASE_CHECK=1 ;;
 	w) RW=1 ;;
 	r) RO_ATTACH=1 ;;
 	n) SKIP_MOUNT=1 ;;
