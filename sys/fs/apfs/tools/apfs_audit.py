@@ -43,7 +43,9 @@ TYPE_NX_SUPERBLOCK = 0x1
 TYPE_CHECKPOINT_MAP = 0xC
 MASK32 = 0xFFFFFFFF
 OMAP_VAL_DELETED = 0x1
-APFS_GPT_GUID = bytes.fromhex("EF57347C000011AAAA1100306543ECAC")
+# 7C3457EF-0000-11AA-AA11-00306543ECAC as stored in a GPT entry: the first
+# three fields are little-endian.
+APFS_GPT_GUID = bytes.fromhex("EF57347C0000AA11AA1100306543ECAC")
 
 # Per-block flags of the accounting array.
 F_ALLOC = 1     # allocated in a space manager bitmap
