@@ -1,5 +1,5 @@
 %{
-/* $NetBSD: cgram.y,v 1.539 2026/10/25 21:42:57 rillig Exp $ */
+/* $NetBSD: cgram.y,v 1.545 2026/12/19 11:01:59 rillig Exp $ */
 
 /*
  * Copyright (c) 1996 Christopher G. Demetriou.  All Rights Reserved.
@@ -35,7 +35,7 @@
 
 #include <sys/cdefs.h>
 #if defined(__RCSID)
-__RCSID("$NetBSD: cgram.y,v 1.539 2026/10/25 21:42:57 rillig Exp $");
+__RCSID("$NetBSD: cgram.y,v 1.545 2026/12/19 11:01:59 rillig Exp $");
 #endif
 
 #include <limits.h>
@@ -163,7 +163,7 @@ unconst_tnode(const tnode_t *p)
 
 %}
 
-%expect 110
+%expect 27
 
 %union {
 	val_t	*y_val;
@@ -273,6 +273,7 @@ unconst_tnode(const tnode_t *p)
 %token			T_SIZEOF
 %token			T_BUILTIN_OFFSETOF
 %token			T_TYPEOF
+%token			T_TYPEOF_UNQUAL
 %token			T_EXTENSION
 %token			T_ALIGNAS
 %token			T_ALIGNOF
@@ -336,8 +337,10 @@ unconst_tnode(const tnode_t *p)
 
 %token			T_ATTRIBUTE
 
+%right	T_ALIGNAS T_ATTRIBUTE T_PACKED
 %left	T_THEN
 %left	T_ELSE
+
 %right	T_QUEST T_COLON
 %left	T_LOGOR
 %left	T_LOGAND
@@ -381,6 +384,7 @@ unconst_tnode(const tnode_t *p)
 /* No type for declaration_or_error. */
 /* No type for declaration. */
 /* No type for begin_type_declaration_specifiers. */
+/* No type for begin_type_declaration_specifiers_rest. */
 /* No type for begin_type_declmods. */
 /* No type for begin_type_specifier_qualifier_list. */
 /* No type for begin_type_specifier_qualifier_list_postfix. */
@@ -492,7 +496,6 @@ unconst_tnode(const tnode_t *p)
 /* No type for arg_declaration_list. */
 /* No type for arg_declaration. */
 %type	<y_type_attributes> gcc_attribute_specifier_list_opt
-%type	<y_type_attributes> gcc_attribute_specifier_list
 %type	<y_type_attributes> gcc_attribute_specifier
 %type	<y_type_attributes> gcc_attribute_list
 %type	<y_type_attributes> gcc_attribute
@@ -988,17 +991,22 @@ declaration:
 /* TODO: Implement 'declaration_specifiers' from C23 6.7.1. */
 
 begin_type_declaration_specifiers:	/* see C99 6.7, C23 6.7.1 */
+	begin_type_declaration_specifiers_rest %prec T_ATTRIBUTE
+|	type_attribute_list begin_type_declaration_specifiers_rest
+	    %prec T_ATTRIBUTE {
+		dcs_add_type_attributes($1);
+	}
+;
+
+begin_type_declaration_specifiers_rest:
 	begin_type_typespec {
 		dcs_add_type($1);
 	}
 |	begin_type_declmods type_type_specifier {
 		dcs_add_type($2);
 	}
-|	type_attribute begin_type_declaration_specifiers {
-		dcs_add_type_attributes($1);
-	}
-|	begin_type_declaration_specifiers declmod
-|	begin_type_declaration_specifiers notype_type_specifier {
+|	begin_type_declaration_specifiers_rest declmod
+|	begin_type_declaration_specifiers_rest notype_type_specifier {
 		dcs_add_type($2);
 	}
 ;
@@ -1017,8 +1025,9 @@ begin_type_declmods:		/* see C99 6.7 */
 ;
 
 begin_type_specifier_qualifier_list:	/* see C11 6.7.2.1 */
-	begin_type_specifier_qualifier_list_postfix
+	begin_type_specifier_qualifier_list_postfix %prec T_ATTRIBUTE
 |	type_attribute_list begin_type_specifier_qualifier_list_postfix
+	    %prec T_ATTRIBUTE
 ;
 
 begin_type_specifier_qualifier_list_postfix:
@@ -1065,16 +1074,16 @@ declmod:
 |	T_FUNCTION_SPECIFIER {
 		dcs_add_function_specifier($1);
 	}
-|	type_attribute_list {
+|	type_attribute_list %prec T_ATTRIBUTE {
 		dcs_add_type_attributes($1);
 	}
 ;
 
 type_attribute_list_opt:
-	/* empty */ {
+	/* empty */ %prec T_ATTRIBUTE {
 		$$ = (type_attributes){ .used = false };
 	}
-|	type_attribute_list
+|	type_attribute_list %prec T_ATTRIBUTE
 ;
 
 type_attribute_list:
@@ -1101,7 +1110,7 @@ type_attribute:			/* See C11 6.7 declaration-specifiers */
 ;
 
 begin_type:
-	/* empty */ {
+	/* empty */ %prec T_ATTRIBUTE {
 		dcs_begin_type();
 	}
 |	attribute_specifier_sequence {
@@ -1112,7 +1121,7 @@ begin_type:
 ;
 
 end_type:
-	/* empty */ {
+	/* empty */ %prec T_ATTRIBUTE {
 		dcs_end_type();
 	}
 ;
@@ -1194,6 +1203,15 @@ notype_type_specifier:		/* see C99 6.7.2 */
 |	T_TYPEOF T_LPAREN expression T_RPAREN {	/* GCC extension */
 		$$ = $3 != NULL ? block_dup_type($3->tn_type) : gettyp(INT);
 		$$->t_typeof = true;
+	}
+|	T_TYPEOF_UNQUAL T_LPAREN expression T_RPAREN {	/* GCC extension */
+		if ($3 != NULL) {
+			$$ = block_dup_type($3->tn_type);
+			$$->t_typeof = true;
+			$$->t_const = false;
+			$$->t_volatile = false;
+		} else
+			$$ = gettyp(INT);
 	}
 |	atomic_type_specifier
 |	struct_or_union_specifier {
@@ -1486,15 +1504,15 @@ type_qualifier:
 /* The rule 'declarator' is split into the 'notype' and 'type' variants. */
 
 notype_declarator:
-	notype_direct_declarator
-|	pointer notype_direct_declarator {
+	notype_direct_declarator %prec T_ATTRIBUTE
+|	pointer notype_direct_declarator %prec T_ATTRIBUTE {
 		$$ = add_pointer($2, $1);
 	}
 ;
 
 type_declarator:
-	type_direct_declarator
-|	pointer type_direct_declarator {
+	type_direct_declarator %prec T_ATTRIBUTE
+|	pointer type_direct_declarator %prec T_ATTRIBUTE {
 		$$ = add_pointer($2, $1);
 	}
 ;
@@ -1785,6 +1803,7 @@ abstract_decl_param_list:	/* specific to lint */
 		$$ = $2;
 		$$.prototype = true;
 		$$.used = $4.used;
+		$$.defined = $4.defined;
 		$$.noreturn = $4.noreturn;
 	}
 |	abstract_decl_lparen error T_RPAREN type_attribute_list_opt {
@@ -1870,7 +1889,7 @@ direct_abstract_declarator:
 		end_declaration_level();
 		block_level--;
 	}
-|	direct_abstract_declarator type_attribute_list
+|	direct_abstract_declarator type_attribute
 ;
 
 /* TODO: Implement 'array_abstract_declarator' from C23 6.7.8. */
@@ -2055,12 +2074,13 @@ asm_or_symbolrename_opt:	/* GCC extensions */
 	/* empty */ {
 		$$ = NULL;
 	}
-|	T_ASM T_LPAREN T_STRING T_RPAREN gcc_attribute_specifier_list_opt {
+|	T_ASM T_LPAREN T_STRING T_RPAREN gcc_attribute_specifier_list_opt
+	    %prec T_ATTRIBUTE {
 		freeyyv(&$3, T_STRING);
 		$$ = NULL;
 	}
 |	T_SYMBOLRENAME T_LPAREN T_NAME T_RPAREN
-	    gcc_attribute_specifier_list_opt {
+	    gcc_attribute_specifier_list_opt %prec T_ATTRIBUTE {
 		$$ = $3;
 	}
 ;
@@ -2536,12 +2556,7 @@ gcc_attribute_specifier_list_opt:
 	/* empty */ {
 		$$ = no_type_attributes();
 	}
-|	gcc_attribute_specifier_list
-;
-
-gcc_attribute_specifier_list:
-	gcc_attribute_specifier
-|	gcc_attribute_specifier_list gcc_attribute_specifier {
+|	gcc_attribute_specifier_list_opt gcc_attribute_specifier {
 		$$ = merge_type_attributes($1, $2);
 	}
 ;
@@ -2599,6 +2614,8 @@ gcc_attribute:
 			if (strcmp(arg_name, "DI") == 0)
 				$$.bit_width = 64;
 		}
+		if (is_either(name, "weakref", "__weakref__"))
+			$$.defined = true;
 	}
 |	type_qualifier {
 		if (!$1.tq_const)

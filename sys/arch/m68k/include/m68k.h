@@ -1,4 +1,4 @@
-/*	$NetBSD: m68k.h,v 1.39 2026/10/31 20:59:27 thorpej Exp $	*/
+/*	$NetBSD: m68k.h,v 1.41 2026/12/21 00:03:55 thorpej Exp $	*/
 
 /*
  * Copyright (c) 1988 University of Utah.
@@ -141,6 +141,7 @@ extern int delay_divisor;
 struct pcb;
 struct trapframe;
 struct fpframe;
+struct sysctllog;
 
 /* copypage.s */
 void	copypage040(void *fromaddr, void *toaddr);
@@ -189,6 +190,7 @@ void	machine_halt_default(void);
 void	machine_halt(void);
 void	machine_reboot(int, char *);
 void	bootsync(void);
+void	sysctl_machdep_setup_common(struct sysctllog **clog);
 int	mm_md_physacc_regular(paddr_t, vm_prot_t);
 
 /* m68k_trap.c */
@@ -211,6 +213,11 @@ int	dma_cachectl(void *, int);
 int	kvtop(void *);
 void	physaccess(void *, void *, int, int);
 void	physunaccess(void *, int);
+
+/* MP support routines. */
+extern char ipi_intrstub[];
+void	ipi_poll(void);
+void	machine_ipi_doorbell(unsigned int);
 
 #endif /* _KERNEL */
 #endif /* _M68K_M68K_H_ */

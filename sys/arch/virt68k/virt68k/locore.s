@@ -1,4 +1,4 @@
-/*	$NetBSD: locore.s,v 1.53 2026/11/12 05:39:37 thorpej Exp $	*/
+/*	$NetBSD: locore.s,v 1.55 2026/11/14 23:08:26 thorpej Exp $	*/
 
 /*
  * Copyright (c) 1988 University of Utah.
@@ -57,15 +57,7 @@
  * with the MMU disabled.
  */
 
-/*
- * Temporary stack for a variety of purposes.
- * Try and make this the first thing is the data segment so it
- * is page aligned.  Note that if we overflow here, we run into
- * our text segment.
- */
-	.data
-	.space	PAGE_SIZE
-ASGLOBAL(tmpstk)
+#include <m68k/m68k/locore_data.s>
 
 /*
  * Macro to relocate a symbol, used before MMU is enabled.
@@ -132,6 +124,15 @@ ASENTRY_NOPROFILE(start)
 	subl	#USPACE,%a1		| %a1 -= USPACE
 	RELOC(lwp0upa,%a0)
 	movl	%a1,%a0@
+
+	/*
+	 * The first machine_bootmap[] entry maps our primary cpu_info
+	 * at a fixed VA.  Now that the kernel's loaded, we know what
+	 * the physical address is going to be; provide it now.
+	 */
+	RELOC(machine_bootmap,%a0)	| %a0 = phys addr of &machine_bootmap[0]
+	RELOC(cpu_info_primary,%a1)	| %a1 = phys addr of cpu_info
+	movl	%a1,%a0@(PMBM_PADDR)
 
 	/*
 	 * Qemu does not pass us the symbols, so leave esym alone.

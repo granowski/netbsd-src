@@ -1,4 +1,4 @@
-/* $NetBSD: wsemul_vt100_subr.c,v 1.35 2025/11/02 22:16:24 nia Exp $ */
+/* $NetBSD: wsemul_vt100_subr.c,v 1.37 2026/12/08 11:24:54 macallan Exp $ */
 
 /*
  * Copyright (c) 1998
@@ -27,7 +27,7 @@
  */
 
 #include <sys/cdefs.h>
-__KERNEL_RCSID(0, "$NetBSD: wsemul_vt100_subr.c,v 1.35 2025/11/02 22:16:24 nia Exp $");
+__KERNEL_RCSID(0, "$NetBSD: wsemul_vt100_subr.c,v 1.37 2026/12/08 11:24:54 macallan Exp $");
 
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -655,7 +655,7 @@ wsemul_vt100_handle_csi(struct vt100base_data *vd, u_char c)
 			}
 			break;
 		}
-		break;	
+		break;
 	    case 'n': /* reports */
 		switch (ARG(vd, 0)) {
 		    case 5: /* DSR operating status */

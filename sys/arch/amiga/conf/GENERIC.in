@@ -1,4 +1,4 @@
-# $NetBSD: GENERIC.in,v 1.154 2026/11/02 13:04:43 thorpej Exp $
+# $NetBSD: GENERIC.in,v 1.156 2026/12/19 16:57:28 thorpej Exp $
 #
 ##
 # GENERIC machine description file
@@ -52,7 +52,7 @@ include "arch/amiga/conf/std.amiga"
 
 options 	INCLUDE_CONFIG_FILE	# embed config file in kernel binary
 
-#ident 		"GENERIC-$Revision: 1.154 $"
+#ident 		"GENERIC-$Revision: 1.156 $"
 
 m4_ifdef(`INSTALL_CONFIGURATION', `m4_dnl
 makeoptions	COPTS="-Os"
@@ -133,6 +133,7 @@ file-system 	MFS		# Memory based filesystem
 
 file-system 	NFS		# Network File System client side code
 file-system 	ADOSFS		# AmigaDOS file system
+file-system 	AMIGAPFS	# Amiga Professional File System
 file-system 	CD9660		# ISO 9660 + Rock Ridge filesystem
 file-system 	MSDOSFS		# MS-DOS filesystem
 
@@ -241,11 +242,6 @@ makeoptions	DEBUG="-g"	# compile full symbol table
 #options 	SERIBUF_SIZE=4096
 #options 	SEROBUF_SIZE=32
 #options 	LEV6_DEFER	# defers l6 to l4 (below serial l5)
-
-m4_ifdef(`AMIGA_CONFIGURATION', `m4_dnl
-#options	DEVRELOAD	# implement /dev/reload
-#				# currently only works for a.out kernels
-')m4_dnl
 
 options 	RETINACONSOLE	# enable code to allow retina to be console
 m4_ifdef(`AMIGA_CONFIGURATION', `m4_dnl
@@ -449,6 +445,10 @@ gencp*		at xsurfbus?		# clockports on X-Surf
 wdc*		at xsurfbus?		# IDE on X-Surf
 
 clockport*	at gencp?
+
+# TerribleFire accelerator boards
+tfire*		at zbus0
+wdc*		at tfire?
 ')m4_dnl
 
 # Arcnet

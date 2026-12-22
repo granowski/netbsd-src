@@ -1,4 +1,4 @@
-/* $NetBSD: ixgbe.c,v 1.355 2025/11/11 14:17:47 martin Exp $ */
+/* $NetBSD: ixgbe.c,v 1.359 2026/12/17 05:46:12 tls Exp $ */
 
 /******************************************************************************
 
@@ -64,7 +64,7 @@
  */
 
 #include <sys/cdefs.h>
-__KERNEL_RCSID(0, "$NetBSD: ixgbe.c,v 1.355 2025/11/11 14:17:47 martin Exp $");
+__KERNEL_RCSID(0, "$NetBSD: ixgbe.c,v 1.359 2026/12/17 05:46:12 tls Exp $");
 
 #ifdef _KERNEL_OPT
 #include "opt_inet.h"
@@ -265,14 +265,14 @@ static int	ixgbe_sysctl_wufc(SYSCTLFN_PROTO);
 /* Interrupt functions */
 static int	ixgbe_msix_que(void *);
 static int	ixgbe_msix_admin(void *);
-static void	ixgbe_intr_admin_common(struct ixgbe_softc *, u32, u32 *);
+static u32	ixgbe_intr_admin_common(struct ixgbe_softc *, u32, u32 *);
 static int	ixgbe_legacy_irq(void *);
 
 /* Event handlers running on workqueue */
 static void	ixgbe_handle_que(void *);
 static void	ixgbe_handle_link(void *);
 static void	ixgbe_handle_msf(void *);
-static void	ixgbe_handle_mod(void *, bool);
+static u32	ixgbe_handle_mod(struct ixgbe_softc *);
 static void	ixgbe_handle_phy(void *);
 
 /* Deferred workqueue handlers */
@@ -828,8 +828,9 @@ ixgbe_attach(device_t parent, device_t dev, void *aux)
 	aprint_normal(": %s, Version - %s\n",
 	    ixgbe_strings[ent->index], ixgbe_driver_version);
 
-	/* Core Lock Init */
+	/* Core and Admin Lock Init */
 	IXGBE_CORE_LOCK_INIT(sc, device_xname(dev));
+	mutex_init(&sc->admin_mtx, MUTEX_DEFAULT, IPL_NET);
 
 	/* Set up the timer callout and workqueue */
 	callout_init(&sc->timer, CALLOUT_MPSAFE);
@@ -1162,7 +1163,6 @@ ixgbe_attach(device_t parent, device_t dev, void *aux)
 		goto err_late;
 
 	/* Tasklets for Link, SFP, Multispeed Fiber and Flow Director */
-	mutex_init(&(sc)->admin_mtx, MUTEX_DEFAULT, IPL_NET);
 	snprintf(wqname, sizeof(wqname), "%s-admin", device_xname(dev));
 	error = workqueue_create(&sc->admin_wq, wqname,
 	    ixgbe_handle_admin, sc, IXGBE_WORKQUEUE_PRI, IPL_NET, WQ_MPSAFE);
@@ -1545,6 +1545,24 @@ ixgbe_is_sfp(struct ixgbe_hw *hw)
 	}
 } /* ixgbe_is_sfp */
 
+static inline u32
+ixgbe_sfp_gpi_mask(struct ixgbe_hw *hw)
+{
+	switch (hw->mac.type) {
+	case ixgbe_mac_82599EB:
+		return IXGBE_EICR_GPI_SDP2_BY_MAC(hw);
+	case ixgbe_mac_X550EM_x:
+	case ixgbe_mac_X550EM_a:
+		if (hw->device_id == IXGBE_DEV_ID_X550EM_X_SFP ||
+		    hw->device_id == IXGBE_DEV_ID_X550EM_A_SFP ||
+		    hw->device_id == IXGBE_DEV_ID_X550EM_A_SFP_N)
+			return IXGBE_EICR_GPI_SDP0_X540;
+		return 0;
+	default:
+		return 0;
+	}
+} /* ixgbe_sfp_gpi_mask */
+
 static void
 ixgbe_schedule_admin_tasklet(struct ixgbe_softc *sc)
 {
@@ -1567,20 +1585,15 @@ ixgbe_config_link(struct ixgbe_softc *sc)
 {
 	struct ixgbe_hw *hw = &sc->hw;
 	u32		autoneg, err = 0;
-	u32		task_requests = 0;
 	bool		sfp, negotiate = false;
 
 	sfp = ixgbe_is_sfp(hw);
 
 	if (sfp) {
-		if (hw->phy.multispeed_fiber) {
-			ixgbe_enable_tx_laser(hw);
-			task_requests |= IXGBE_REQUEST_TASK_MSF_WOI;
-		}
-		task_requests |= IXGBE_REQUEST_TASK_MOD_WOI;
+		ixgbe_enable_tx_laser(hw);
 
 		mutex_enter(&sc->admin_mtx);
-		sc->task_requests |= task_requests;
+		sc->task_requests |= IXGBE_REQUEST_TASK_MOD_WOI;
 		ixgbe_schedule_admin_tasklet(sc);
 		mutex_exit(&sc->admin_mtx);
 	} else {
@@ -3155,12 +3168,15 @@ ixgbe_msix_admin(void *arg)
 	u32		eicr;
 	u32		eims_orig;
 	u32		eims_disable = 0;
+	u32		task_requests;
 
 	IXGBE_EVC_ADD(&sc->admin_irqev, 1);
 
+	mutex_enter(&sc->admin_mtx);
 	eims_orig = IXGBE_READ_REG(hw, IXGBE_EIMS);
 	/* Pause other interrupts */
 	IXGBE_WRITE_REG(hw, IXGBE_EIMC, IXGBE_MSIX_OTHER_CLEAR_MASK);
+	mutex_exit(&sc->admin_mtx);
 
 	/*
 	 * First get the cause.
@@ -3176,15 +3192,25 @@ ixgbe_msix_admin(void *arg)
 	/* Clear all OTHER interrupts with write */
 	IXGBE_WRITE_REG(hw, IXGBE_EICR, eicr);
 
-	ixgbe_intr_admin_common(sc, eicr, &eims_disable);
+	task_requests = ixgbe_intr_admin_common(sc, eicr, &eims_disable);
 
-	/* Re-enable some OTHER interrupts */
-	IXGBE_WRITE_REG(hw, IXGBE_EIMS, eims_orig & ~eims_disable);
+	/* Re-enable some OTHER interrupts and schedule any admin tasks */
+	mutex_enter(&sc->admin_mtx);
+	if (sc->schedule_wqs_ok) {
+		if (eims_disable != 0)
+			IXGBE_WRITE_REG(hw, IXGBE_EIMC, eims_disable);
+		IXGBE_WRITE_REG(hw, IXGBE_EIMS, eims_orig & ~eims_disable);
+		if (task_requests != 0) {
+			sc->task_requests |= task_requests;
+			ixgbe_schedule_admin_tasklet(sc);
+		}
+	}
+	mutex_exit(&sc->admin_mtx);
 
 	return 1;
 } /* ixgbe_msix_admin */
 
-static void
+static u32
 ixgbe_intr_admin_common(struct ixgbe_softc *sc, u32 eicr, u32 *eims_disable)
 {
 	struct ixgbe_hw *hw = &sc->hw;
@@ -3198,25 +3224,19 @@ ixgbe_intr_admin_common(struct ixgbe_softc *sc, u32 eicr, u32 *eims_disable)
 	}
 
 	if (ixgbe_is_sfp(hw)) {
-		u32 eicr_mask;
-
-		/* Pluggable optics-related interrupt */
-		if (hw->mac.type >= ixgbe_mac_X540)
-			eicr_mask = IXGBE_EICR_GPI_SDP0_X540;
-		else
-			eicr_mask = IXGBE_EICR_GPI_SDP2_BY_MAC(hw);
+		u32 eicr_mask = ixgbe_sfp_gpi_mask(hw);
 
 		/*
 		 *  An interrupt might not arrive when a module is inserted.
-		 * When an link status change interrupt occurred and the driver
-		 * still regard SFP as unplugged, issue the module softint
-		 * and then issue LSC interrupt.
+		 * When a link status change interrupt occurred and the driver
+		 * still regards SFP as unplugged, issue the module task
+		 * and then issue LSC check.
 		 */
-		if ((eicr & eicr_mask)
-		    || ((hw->phy.sfp_type == ixgbe_sfp_type_not_present)
-			&& (eicr & IXGBE_EICR_LSC))) {
+		if ((eicr & eicr_mask) != 0 ||
+		    ((hw->phy.sfp_type == ixgbe_sfp_type_not_present) &&
+		     (eicr & IXGBE_EICR_LSC) != 0)) {
 			task_requests |= IXGBE_REQUEST_TASK_MOD;
-			*eims_disable |= IXGBE_EIMS_LSC;
+			*eims_disable |= eicr_mask | IXGBE_EIMS_LSC;
 		}
 
 		if ((hw->mac.type == ixgbe_mac_82599EB) &&
@@ -3300,12 +3320,7 @@ ixgbe_intr_admin_common(struct ixgbe_softc *sc, u32 eicr, u32 *eims_disable)
 		*eims_disable |= IXGBE_EICR_GPI_SDP0_X540;
 	}
 
-	if (task_requests != 0) {
-		mutex_enter(&sc->admin_mtx);
-		sc->task_requests |= task_requests;
-		ixgbe_schedule_admin_tasklet(sc);
-		mutex_exit(&sc->admin_mtx);
-	}
+	return task_requests;
 }
 
 static void
@@ -4065,6 +4080,9 @@ ixgbe_init_locked(struct ixgbe_softc *sc)
 	INIT_DEBUGOUT("ixgbe_init_locked: begin");
 
 	hw->need_unsupported_sfp_recovery = false;
+	mutex_enter(&sc->admin_mtx);
+	sc->schedule_wqs_ok = false;
+	mutex_exit(&sc->admin_mtx);
 	hw->adapter_stopped = FALSE;
 	ixgbe_stop_adapter(hw);
 	callout_stop(&sc->timer);
@@ -4124,7 +4142,9 @@ ixgbe_init_locked(struct ixgbe_softc *sc)
 	ixgbe_initialize_receive_units(sc);
 
 	/* Initialize variable holding task enqueue requests interrupts */
+	mutex_enter(&sc->admin_mtx);
 	sc->task_requests = 0;
+	mutex_exit(&sc->admin_mtx);
 
 	/* Enable SDP & MSI-X interrupts based on adapter */
 	ixgbe_config_gpie(sc);
@@ -4285,7 +4305,9 @@ ixgbe_init_locked(struct ixgbe_softc *sc)
 	ixgbe_config_dmac(sc);
 
 	/* OK to schedule workqueues. */
+	mutex_enter(&sc->admin_mtx);
 	sc->schedule_wqs_ok = true;
+	mutex_exit(&sc->admin_mtx);
 
 	/* Enable the use of the MBX by the VF's */
 	if (sc->feat_en & IXGBE_FEATURE_SRIOV) {
@@ -4785,22 +4807,24 @@ ixgbe_handle_recovery_mode_timer(struct work *wk, void *context)
 } /* ixgbe_handle_recovery_mode_timer */
 
 /************************************************************************
- * ixgbe_handle_mod - Tasklet for SFP module interrupts
- * bool int_en: true if it's called when the interrupt is enabled.
+ * ixgbe_handle_mod - Tasklet for SFP module events
+ *
+ * Returns chained IXGBE_REQUEST_TASK_* flags for ixgbe_handle_admin().
  ************************************************************************/
-static void
-ixgbe_handle_mod(void *context, bool int_en)
+static u32
+ixgbe_handle_mod(struct ixgbe_softc *sc)
 {
-	struct ixgbe_softc *sc = context;
 	struct ixgbe_hw *hw = &sc->hw;
 	device_t	dev = sc->dev;
 	enum ixgbe_sfp_type last_sfp_type;
-	u32		err;
+	u32		err = 0, new_phy_layer;
+	bool		last_multispeed_fiber;
 	bool		last_unsupported_sfp_recovery;
 
 	KASSERT(mutex_owned(&sc->core_mtx));
 
 	last_sfp_type = hw->phy.sfp_type;
+	last_multispeed_fiber = hw->phy.multispeed_fiber;
 	last_unsupported_sfp_recovery = hw->need_unsupported_sfp_recovery;
 	IXGBE_EVC_ADD(&sc->mod_workev, 1);
 	if (sc->hw.need_crosstalk_fix) {
@@ -4828,15 +4852,16 @@ ixgbe_handle_mod(void *context, bool int_en)
 		 */
 		ixgbe_init_locked(sc);
 	} else if ((hw->phy.sfp_type != ixgbe_sfp_type_not_present) &&
-	    (hw->phy.sfp_type != last_sfp_type)) {
-		/* A module is inserted and changed. */
+	    ((hw->phy.sfp_type != last_sfp_type) ||
+	     (hw->phy.multispeed_fiber != last_multispeed_fiber) ||
+	     hw->phy.sfp_setup_needed)) {
+		/* A module is inserted or requires setup. */
 
 		if (hw->mac.type == ixgbe_mac_82598EB)
 			err = hw->phy.ops.reset(hw);
-		else {
+		else
 			err = hw->mac.ops.setup_sfp(hw);
-			hw->phy.sfp_setup_needed = FALSE;
-		}
+		hw->phy.sfp_setup_needed = FALSE;
 		if (err == IXGBE_ERR_SFP_NOT_SUPPORTED) {
 			device_printf(dev,
 			    "Setup failure - unsupported SFP+ module type.\n");
@@ -4846,33 +4871,36 @@ ixgbe_handle_mod(void *context, bool int_en)
 
 out:
 	/* get_supported_phy_layer will call hw->phy.ops.identify_sfp() */
-	sc->phy_layer = ixgbe_get_supported_physical_layer(hw);
+	new_phy_layer = ixgbe_get_supported_physical_layer(hw);
 
-	/* Adjust media types shown in ifconfig */
-	IXGBE_CORE_UNLOCK(sc);
-	ifmedia_removeall(&sc->media);
-	ixgbe_add_media_types(sc);
-	ifmedia_set(&sc->media, IFM_ETHER | IFM_AUTO);
-	IXGBE_CORE_LOCK(sc);
+	if ((hw->phy.sfp_type != last_sfp_type) ||
+	    (new_phy_layer != sc->phy_layer) ||
+	    (hw->phy.multispeed_fiber != last_multispeed_fiber)) {
+		sc->phy_layer = new_phy_layer;
+		hw->phy.autoneg_advertised = 0;
+		sc->advertise = (hw->phy.sfp_type != ixgbe_sfp_type_not_present)
+		    ? ixgbe_get_default_advertise(sc) : 0;
 
-	/*
-	 * Don't schedule MSF event if the chip is 82598. 82598 doesn't support
-	 * MSF. At least, calling ixgbe_handle_msf on 82598 DA makes the link
-	 * flap because the function calls setup_link().
-	 */
-	if (hw->mac.type != ixgbe_mac_82598EB) {
-		mutex_enter(&sc->admin_mtx);
-		if (int_en)
-			sc->task_requests |= IXGBE_REQUEST_TASK_MSF;
-		else
-			sc->task_requests |= IXGBE_REQUEST_TASK_MSF_WOI;
-		mutex_exit(&sc->admin_mtx);
+		/* Adjust media types shown in ifconfig */
+		IXGBE_CORE_UNLOCK(sc);
+		ifmedia_removeall(&sc->media);
+		ixgbe_add_media_types(sc);
+		ifmedia_set(&sc->media, IFM_ETHER | IFM_AUTO);
+		IXGBE_CORE_LOCK(sc);
 	}
 
 	/*
-	 * Don't call ixgbe_schedule_admin_tasklet() because we are on
-	 * the workqueue now.
+	 * Chain MSF link setup when a supported module is present on
+	 * non-82598 controllers (calling setup_link() on 82598 DA makes
+	 * the link flap), and always chain LSC so link state is refreshed.
 	 */
+	if ((hw->mac.type != ixgbe_mac_82598EB) &&
+	    (hw->phy.sfp_type != ixgbe_sfp_type_not_present) &&
+	    (hw->phy.type != ixgbe_phy_sfp_unsupported) &&
+	    (err != IXGBE_ERR_SFP_NOT_SUPPORTED))
+		return (IXGBE_REQUEST_TASK_MSF_WOI | IXGBE_REQUEST_TASK_LSC);
+
+	return IXGBE_REQUEST_TASK_LSC;
 } /* ixgbe_handle_mod */
 
 
@@ -4930,12 +4958,6 @@ ixgbe_handle_admin(struct work *wk, void *context)
 	u32		task_requests;
 	u32		eims_enable = 0;
 
-	mutex_enter(&sc->admin_mtx);
-	sc->admin_pending = 0;
-	task_requests = sc->task_requests;
-	sc->task_requests = 0;
-	mutex_exit(&sc->admin_mtx);
-
 	/*
 	 * Hold the IFNET_LOCK across this entire call.  This will
 	 * prevent additional changes to sc->phy_layer
@@ -4945,25 +4967,38 @@ ixgbe_handle_admin(struct work *wk, void *context)
 	 */
 	IFNET_LOCK(ifp);
 	IXGBE_CORE_LOCK(sc);
+
+	mutex_enter(&sc->admin_mtx);
+	sc->admin_pending = 0;
+	task_requests = sc->task_requests;
+	sc->task_requests = 0;
+	mutex_exit(&sc->admin_mtx);
+
+	if ((ifp->if_flags & IFF_RUNNING) == 0 || task_requests == 0)
+		goto out;
+
+	if ((task_requests &
+	    (IXGBE_REQUEST_TASK_MOD | IXGBE_REQUEST_TASK_MOD_WOI)) != 0) {
+		task_requests |= ixgbe_handle_mod(sc);
+		if ((ifp->if_flags & IFF_RUNNING) == 0)
+			goto out;
+		if ((task_requests & IXGBE_REQUEST_TASK_MOD) != 0)
+			eims_enable |= ixgbe_sfp_gpi_mask(hw) | IXGBE_EIMS_LSC;
+	}
+	if ((task_requests &
+	    (IXGBE_REQUEST_TASK_MSF | IXGBE_REQUEST_TASK_MSF_WOI)) != 0) {
+		if ((!ixgbe_is_sfp(hw)) ||
+		    ((hw->phy.sfp_type != ixgbe_sfp_type_not_present) &&
+		     (hw->phy.type != ixgbe_phy_sfp_unsupported)))
+			ixgbe_handle_msf(sc);
+		task_requests |= IXGBE_REQUEST_TASK_LSC;
+		if (((task_requests & IXGBE_REQUEST_TASK_MSF) != 0) &&
+		    (hw->mac.type == ixgbe_mac_82599EB))
+			eims_enable |= IXGBE_EIMS_GPI_SDP1_BY_MAC(hw);
+	}
 	if ((task_requests & IXGBE_REQUEST_TASK_LSC) != 0) {
 		ixgbe_handle_link(sc);
 		eims_enable |= IXGBE_EIMS_LSC;
-	}
-	if ((task_requests & IXGBE_REQUEST_TASK_MOD_WOI) != 0)
-		ixgbe_handle_mod(sc, false);
-	if ((task_requests & IXGBE_REQUEST_TASK_MOD) != 0) {
-		ixgbe_handle_mod(sc, true);
-		if (hw->mac.type >= ixgbe_mac_X540)
-			eims_enable |= IXGBE_EICR_GPI_SDP0_X540;
-		else
-			eims_enable |= IXGBE_EICR_GPI_SDP2_BY_MAC(hw);
-	}
-	if ((task_requests
-	    & (IXGBE_REQUEST_TASK_MSF_WOI | IXGBE_REQUEST_TASK_MSF)) != 0) {
-		ixgbe_handle_msf(sc);
-		if (((task_requests & IXGBE_REQUEST_TASK_MSF) != 0) &&
-		    (hw->mac.type == ixgbe_mac_82599EB))
-		    eims_enable |= IXGBE_EIMS_GPI_SDP1_BY_MAC(hw);
 	}
 	if ((task_requests & IXGBE_REQUEST_TASK_PHY) != 0) {
 		ixgbe_handle_phy(sc);
@@ -4979,8 +5014,14 @@ ixgbe_handle_admin(struct work *wk, void *context)
 		eims_enable |= IXGBE_EIMS_MAILBOX;
 	}
 #endif
-	IXGBE_WRITE_REG(hw, IXGBE_EIMS, eims_enable);
+	if (eims_enable != 0) {
+		mutex_enter(&sc->admin_mtx);
+		if (sc->schedule_wqs_ok)
+			IXGBE_WRITE_REG(hw, IXGBE_EIMS, eims_enable);
+		mutex_exit(&sc->admin_mtx);
+	}
 
+out:
 	IXGBE_CORE_UNLOCK(sc);
 	IFNET_UNLOCK(ifp);
 } /* ixgbe_handle_admin */
@@ -5016,11 +5057,14 @@ ixgbe_stop_locked(void *arg)
 	KASSERT(mutex_owned(&sc->core_mtx));
 
 	INIT_DEBUGOUT("ixgbe_stop_locked: begin\n");
+	/* Don't schedule workqueues or re-enable admin interrupts. */
+	mutex_enter(&sc->admin_mtx);
+	sc->schedule_wqs_ok = false;
+	sc->task_requests = 0;
+	mutex_exit(&sc->admin_mtx);
+
 	ixgbe_disable_intr(sc);
 	callout_stop(&sc->timer);
-
-	/* Don't schedule workqueues. */
-	sc->schedule_wqs_ok = false;
 
 	/* Let the stack know...*/
 	ifp->if_flags &= ~IFF_RUNNING;
@@ -5222,7 +5266,9 @@ ixgbe_enable_intr(struct ixgbe_softc *sc)
 	if (sc->feat_en & IXGBE_FEATURE_FDIR)
 		mask |= IXGBE_EIMS_FLOW_DIR;
 
+	mutex_enter(&sc->admin_mtx);
 	IXGBE_WRITE_REG(hw, IXGBE_EIMS, mask);
+	mutex_exit(&sc->admin_mtx);
 
 	/* With MSI-X we use auto clear */
 	if ((sc->feat_en & IXGBE_FEATURE_MSIX) != 0) {
@@ -5255,7 +5301,9 @@ ixgbe_disable_intr_internal(struct ixgbe_softc *sc, bool nestok)
 	struct ix_queue	*que = sc->queues;
 
 	/* disable interrupts other than queues */
+	mutex_enter(&sc->admin_mtx);
 	IXGBE_WRITE_REG(&sc->hw, IXGBE_EIMC, ~IXGBE_EIMC_RTX_QUEUE);
+	mutex_exit(&sc->admin_mtx);
 
 	if ((sc->feat_en & IXGBE_FEATURE_MSIX) != 0)
 		IXGBE_WRITE_REG(&sc->hw, IXGBE_EIAC, 0);
@@ -5302,20 +5350,26 @@ ixgbe_legacy_irq(void *arg)
 	u32		eims_orig;
 	u32		eims_enable = 0;
 	u32		eims_disable = 0;
+	u32		task_requests;
 
+	mutex_enter(&sc->admin_mtx);
 	eims_orig = IXGBE_READ_REG(hw, IXGBE_EIMS);
 	/*
 	 * Silicon errata #26 on 82598. Disable all interrupts before reading
 	 * EICR.
 	 */
 	IXGBE_WRITE_REG(hw, IXGBE_EIMC, IXGBE_IRQ_CLEAR_MASK);
+	mutex_exit(&sc->admin_mtx);
 
 	/* Read and clear EICR */
 	eicr = IXGBE_READ_REG(hw, IXGBE_EICR);
 
 	if (eicr == 0) {
 		IXGBE_EVC_ADD(&sc->stats.pf.intzero, 1);
-		IXGBE_WRITE_REG(hw, IXGBE_EIMS, eims_orig);
+		mutex_enter(&sc->admin_mtx);
+		if (sc->schedule_wqs_ok)
+			IXGBE_WRITE_REG(hw, IXGBE_EIMS, eims_orig);
+		mutex_exit(&sc->admin_mtx);
 		return 0;
 	}
 	IXGBE_EVC_ADD(&sc->stats.pf.legint, 1);
@@ -5346,11 +5400,22 @@ ixgbe_legacy_irq(void *arg)
 	} else
 		eims_enable |= eims_orig & IXGBE_EIMC_RTX_QUEUE;
 
-	ixgbe_intr_admin_common(sc, eicr, &eims_disable);
+	task_requests = ixgbe_intr_admin_common(sc, eicr, &eims_disable);
 
-	/* Re-enable some interrupts */
-	IXGBE_WRITE_REG(hw, IXGBE_EIMS,
-	    (eims_orig & ~eims_disable) | eims_enable);
+	/* Re-enable some interrupts and schedule any admin tasks */
+	mutex_enter(&sc->admin_mtx);
+	if (sc->schedule_wqs_ok) {
+		if ((eims_disable & IXGBE_MSIX_OTHER_CLEAR_MASK) != 0)
+			IXGBE_WRITE_REG(hw, IXGBE_EIMC,
+			    eims_disable & IXGBE_MSIX_OTHER_CLEAR_MASK);
+		IXGBE_WRITE_REG(hw, IXGBE_EIMS,
+		    (eims_orig & ~eims_disable) | eims_enable);
+		if (task_requests != 0) {
+			sc->task_requests |= task_requests;
+			ixgbe_schedule_admin_tasklet(sc);
+		}
+	}
+	mutex_exit(&sc->admin_mtx);
 
 	return 1;
 } /* ixgbe_legacy_irq */
@@ -6525,12 +6590,8 @@ ixgbe_ioctl(struct ifnet *ifp, u_long command, void *data)
 {
 	struct ixgbe_softc *sc = ifp->if_softc;
 	struct ixgbe_hw *hw = &sc->hw;
-	struct ifcapreq *ifcr = data;
 	struct ifreq	*ifr = data;
 	int		error = 0;
-	int l4csum_en;
-	const int l4csum = IFCAP_CSUM_TCPv4_Rx | IFCAP_CSUM_UDPv4_Rx |
-	     IFCAP_CSUM_TCPv6_Rx | IFCAP_CSUM_UDPv6_Rx;
 
 	if (ixgbe_fw_recovery_mode_swflag(sc))
 		return (EPERM);
@@ -6616,13 +6677,6 @@ ixgbe_ioctl(struct ifnet *ifp, u_long command, void *data)
 		break;
 	}
 	case SIOCSIFCAP:
-		/* Layer-4 Rx checksum offload has to be turned on and
-		 * off as a unit.
-		 */
-		l4csum_en = ifcr->ifcr_capenable & l4csum;
-		if (l4csum_en != l4csum && l4csum_en != 0)
-			return EINVAL;
-		/*FALLTHROUGH*/
 	case SIOCADDMULTI:
 	case SIOCDELMULTI:
 	case SIOCSIFFLAGS:
@@ -7173,9 +7227,6 @@ ixgbe_handle_link(void *context)
 	IXGBE_EVC_ADD(&sc->link_workev, 1);
 	ixgbe_check_link(hw, &sc->link_speed, &sc->link_up, 0);
 	ixgbe_update_link_status(sc);
-
-	/* Re-enable link interrupts */
-	IXGBE_WRITE_REG(hw, IXGBE_EIMS, IXGBE_EIMS_LSC);
 } /* ixgbe_handle_link */
 
 #if 0

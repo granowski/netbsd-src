@@ -1,4 +1,4 @@
-/* $NetBSD: dwc_mmc.c,v 1.32 2025/12/10 22:14:13 mlelstv Exp $ */
+/* $NetBSD: dwc_mmc.c,v 1.35 2026/12/20 15:09:15 jmcneill Exp $ */
 
 /*-
  * Copyright (c) 2014-2017 Jared McNeill <jmcneill@invisible.ca>
@@ -27,7 +27,7 @@
  */
 
 #include <sys/cdefs.h>
-__KERNEL_RCSID(0, "$NetBSD: dwc_mmc.c,v 1.32 2025/12/10 22:14:13 mlelstv Exp $");
+__KERNEL_RCSID(0, "$NetBSD: dwc_mmc.c,v 1.35 2026/12/20 15:09:15 jmcneill Exp $");
 
 #include <sys/param.h>
 #include <sys/bus.h>
@@ -552,8 +552,6 @@ dwc_mmc_dma_prepare(struct dwc_mmc_softc *sc, struct sdmmc_command *cmd)
 	val = MMC_READ(sc, DWC_MMC_GCTRL);
 	val |= DWC_MMC_GCTRL_DMAEN;
 	MMC_WRITE(sc, DWC_MMC_GCTRL, val);
-	val |= DWC_MMC_GCTRL_DMARESET;
-	MMC_WRITE(sc, DWC_MMC_GCTRL, val);
 
 	if (cmd->c_flags & SCF_CMD_READ)
 		val = DWC_MMC_IDST_RECEIVE_INT;
@@ -588,6 +586,32 @@ dwc_mmc_dma_complete(struct dwc_mmc_softc *sc, struct sdmmc_command *cmd)
 	}
 }
 
+static int
+dwc_mmc_wait(struct dwc_mmc_softc *sc, u_int reg, uint32_t mask, uint32_t bits,
+    u_int timeout_us)
+{
+	struct timeval exp, diff;
+
+	diff.tv_sec = timeout_us / 1000000;
+	diff.tv_usec = timeout_us % 1000000;
+	microuptime(&exp);
+	timeradd(&exp, &diff, &exp);
+	
+	for (;;) {
+		struct timeval now;
+		uint32_t val;
+
+		val = MMC_READ(sc, reg);
+		if ((val & mask) == bits) {
+			return 0;
+		}
+		microuptime(&now);
+		if (timercmp(&now, &exp, >)) {
+			return ETIMEDOUT;
+		}
+	}
+}
+
 static void
 dwc_mmc_exec_command(sdmmc_chipset_handle_t sch, struct sdmmc_command *cmd)
 {
@@ -613,7 +637,13 @@ dwc_mmc_exec_command(sdmmc_chipset_handle_t sch, struct sdmmc_command *cmd)
 		mutex_exit(&sc->sc_lock);
 		return;
 	}
+
+	mutex_enter(&sc->sc_intr_lock);
+	sc->sc_wait_cmd = true;
+	sc->sc_wait_data = cmd->c_datalen > 0;
+	sc->sc_wait_dma = cmd->c_datalen && ISSET(cmd->c_flags, SCF_CMD_READ);
 	sc->sc_curcmd = cmd;
+	mutex_exit(&sc->sc_intr_lock);
 
 	MMC_WRITE(sc, DWC_MMC_IDST, 0xffffffff);
 
@@ -650,14 +680,12 @@ dwc_mmc_exec_command(sdmmc_chipset_handle_t sch, struct sdmmc_command *cmd)
 
 	if (cmd->c_datalen > 0) {
 		unsigned int nblks;
+		uint32_t reset_mask = DWC_MMC_GCTRL_DMARESET |
+				      DWC_MMC_GCTRL_FIFORESET;
 
 		MMC_WRITE(sc, DWC_MMC_GCTRL,
-		    MMC_READ(sc, DWC_MMC_GCTRL) | DWC_MMC_GCTRL_FIFORESET);
-		for (retry = 0; retry < 100000; retry++) {
-			if (!(MMC_READ(sc, DWC_MMC_DMAC) & DWC_MMC_DMAC_SOFTRESET))
-				break;
-			delay(1);
-		}
+		    MMC_READ(sc, DWC_MMC_GCTRL) | reset_mask);
+		dwc_mmc_wait(sc, DWC_MMC_GCTRL, reset_mask, 0, 100000);
 
 		cmdval |= DWC_MMC_CMD_DATA_EXP | DWC_MMC_CMD_WAIT_PRE_OVER;
 		if (!ISSET(cmd->c_flags, SCF_CMD_READ)) {
@@ -713,20 +741,11 @@ dwc_mmc_exec_command(sdmmc_chipset_handle_t sch, struct sdmmc_command *cmd)
 			SET(cmd->c_flags, SCF_ITSDONE);
 			goto done;
 		}
-		sc->sc_wait_dma = ISSET(cmd->c_flags, SCF_CMD_READ);
-		sc->sc_wait_data = true;
-	} else {
-		sc->sc_wait_dma = false;
-		sc->sc_wait_data = false;
 	}
-	sc->sc_wait_cmd = true;
 
 	if ((cmdval & DWC_MMC_CMD_WAIT_PRE_OVER) != 0) {
-		for (retry = 0; retry < 10000; retry++) {
-			if (!(MMC_READ(sc, DWC_MMC_STATUS) & DWC_MMC_STATUS_CARD_DATA_BUSY))
-				break;
-			delay(1);
-		}
+		dwc_mmc_wait(sc, DWC_MMC_STATUS,
+		    DWC_MMC_STATUS_CARD_DATA_BUSY, 0, 10000);
 	}
 
 	mutex_enter(&sc->sc_intr_lock);

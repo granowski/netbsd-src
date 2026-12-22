@@ -1,4 +1,4 @@
-#	$NetBSD: Makefile,v 1.303 2026/10/19 07:32:19 martin Exp $
+#	$NetBSD: Makefile,v 1.305 2026/12/18 06:00:27 thorpej Exp $
 
 .include <bsd.own.mk>
 
@@ -29,6 +29,7 @@ SUBDIR+=	compat_crypto_50
 SUBDIR+=	accf_dataready
 SUBDIR+=	accf_httpready
 SUBDIR+=	adosfs
+SUBDIR+=	amigapfs
 SUBDIR+=	adiantum
 SUBDIR+=	aht20temp
 SUBDIR+=	aio
@@ -61,6 +62,7 @@ SUBDIR+=	dbcool
 SUBDIR+=	des
 SUBDIR+=	dk_subr
 SUBDIR+=	drvctl
+SUBDIR+=	ds2413gpio
 SUBDIR+=	ds2482ow
 SUBDIR+=	ds28e17iic
 SUBDIR+=	efs

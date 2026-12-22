@@ -1,4 +1,4 @@
-/*	$NetBSD: amiga_init.c,v 1.142 2026/11/08 07:32:41 tsutsui Exp $	*/
+/*	$NetBSD: amiga_init.c,v 1.149 2026/12/20 01:40:14 thorpej Exp $	*/
 
 /*
  * Copyright (c) 1994 Michael L. Hitch
@@ -39,7 +39,7 @@
 #include "ser.h"
 
 #include <sys/cdefs.h>
-__KERNEL_RCSID(0, "$NetBSD: amiga_init.c,v 1.142 2026/11/08 07:32:41 tsutsui Exp $");
+__KERNEL_RCSID(0, "$NetBSD: amiga_init.c,v 1.149 2026/12/20 01:40:14 thorpej Exp $");
 
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -104,7 +104,7 @@ vaddr_t INTREQWaddr;
  */
 volatile unsigned short *amiga_intena_read, *amiga_intena_write;
 
-vaddr_t CHIPMEMADDR;
+vaddr_t chipmem_vaddr;
 vaddr_t chipmem_start;
 vaddr_t chipmem_end;
 
@@ -128,15 +128,13 @@ int shift_nosync;
 
 void  start_c(int, u_int, u_int, u_int, char *, u_int, u_long, u_long, u_int);
 void rollcolor(int);
-#ifdef DEVRELOAD
-static int kernel_image_magic_size(void);
-static void kernel_image_magic_copy(u_char *);
-int kernel_reload_write(struct uio *);
-extern void kernel_reload(char *, u_long, u_long, u_long, u_long,
-	u_long, u_long, u_long, u_long, u_long, u_long);
-#endif
 extern void etext(void);
 void *start_c_finish(void);
+
+struct pmap_bootmap machine_bootmap[] = {
+	/* XXX */
+	{ .pmbm_vaddr = -1 },
+};
 
 void *
 chipmem_steal(long amount)
@@ -304,12 +302,12 @@ start_c(int id, u_int fphystart, u_int fphysize, u_int cphysize,
 			RELOC(z2mem_start, paddr_t) =
 			    RELOC(z2mem_end, paddr_t) - MAXPHYS *
 			    RELOC(use_z2_mem, int) * 7;
-			RELOC(NZTWOMEMPG, u_int) =
+			RELOC(ztwomem_npgs, u_int) =
 			    (RELOC(z2mem_end, paddr_t) -
 			    RELOC(z2mem_start, paddr_t)) / PAGE_SIZE;
 			if ((RELOC(z2mem_end, paddr_t) -
 			    RELOC(z2mem_start, paddr_t)) > sp->ms_size) {
-				RELOC(NZTWOMEMPG, u_int) = sp->ms_size /
+				RELOC(ztwomem_npgs, u_int) = sp->ms_size /
 				    PAGE_SIZE;
 				RELOC(z2mem_start, paddr_t) =
 				    RELOC(z2mem_end, paddr_t) - sp->ms_size;
@@ -322,7 +320,7 @@ start_c(int id, u_int fphystart, u_int fphysize, u_int cphysize,
 	 * Scan ConfigDev list and get size of Zorro I/O boards that are
 	 * outside the Zorro II I/O area.
 	 */
-	for (RELOC(ZBUSAVAIL, u_int) = 0, cd =
+	for (RELOC(zbus_avail, u_int) = 0, cd =
 	    &RELOC(*RELOC(cfdev, struct cfdev *),struct cfdev),
 	    ncd = RELOC(ncfdev, int); ncd > 0; ncd--, cd++) {
 		int bd_type = cd->rom.type & (ERT_TYPEMASK | ERTF_MEMLIST);
@@ -335,7 +333,7 @@ start_c(int id, u_int fphystart, u_int fphysize, u_int cphysize,
 		 */
 		if (cd->rom.manid == 8512 && 
 		    (cd->rom.prodid == 100 || cd->rom.prodid == 110)) 
-			RELOC(ZBUSAVAIL, u_int) += m68k_round_page(0x1400000);
+			RELOC(zbus_avail, u_int) += m68k_round_page(0x1400000);
 #if NZ3RAMBD > 0
 		if (z3rambd_match_id(cd->rom.manid, cd->rom.prodid) > 0)
 		{
@@ -357,7 +355,7 @@ start_c(int id, u_int fphystart, u_int fphysize, u_int cphysize,
 			cd->size = 0x10000 <<
 			    ((cd->rom.type - 1) & ERT_MEMMASK);
 
-		RELOC(ZBUSAVAIL, u_int) += m68k_round_page(cd->size);
+		RELOC(zbus_avail, u_int) += m68k_round_page(cd->size);
 	}
 
 	/*
@@ -413,12 +411,13 @@ start_c(int id, u_int fphystart, u_int fphysize, u_int cphysize,
 #ifdef DRACO
 	if ((id>>24)==0x7D) {
 		ptextra = NDRCCPG
-		    + RELOC(NZTWOMEMPG, u_int)
-		    + btoc(RELOC(ZBUSAVAIL, u_int));
+		    + RELOC(ztwomem_npgs, u_int)
+		    + btoc(RELOC(zbus_avail, u_int));
 	} else
 #endif
-	ptextra = NCHIPMEMPG + NCIAPG + NZTWOROMPG + RELOC(NZTWOMEMPG, u_int) +
-	    btoc(RELOC(ZBUSAVAIL, u_int)) + NPCMCIAPG;
+	ptextra = NCHIPMEMPG + NCIAPG + NZTWOROMPG +
+	    RELOC(ztwomem_npgs, u_int) +
+	    btoc(RELOC(zbus_avail, u_int)) + NPCMCIAPG;
 
 	ptsize = (RELOC(Sysptsize, u_int) +
 	    howmany(ptextra, NPTEPG)) << PGSHIFT;
@@ -617,12 +616,12 @@ start_c(int id, u_int fphystart, u_int fphysize, u_int cphysize,
 	pg = &((u_int *)ptpa)[vstart >> PGSHIFT];
 #ifdef DRACO
 	if ((id >> 24) == 0x7D) {
-		RELOC(DRCCADDR, u_int) = vstart;
-		RELOC(CIAADDR, vaddr_t) =
-		    RELOC(DRCCADDR, u_int) + DRCIAPG * PAGE_SIZE;
+		RELOC(drcc_vaddr, u_int) = vstart;
+		RELOC(cia_vaddr, vaddr_t) =
+		    RELOC(drcc_vaddr, u_int) + DRCIAPG * PAGE_SIZE;
 		if (RELOC(z2mem_end, vaddr_t) == 0)
-			RELOC(ZBUSADDR, vaddr_t) =
-			   RELOC(DRCCADDR, u_int) + NDRCCPG * PAGE_SIZE;
+			RELOC(zbus_vaddr, vaddr_t) =
+			   RELOC(drcc_vaddr, u_int) + NDRCCPG * PAGE_SIZE;
 		pg_proto = DRCCBASE | PG_RW | PG_CI | PG_V;
 		while (pg_proto < DRZ2BASE) {
 			*pg++ = pg_proto;
@@ -631,6 +630,7 @@ start_c(int id, u_int fphystart, u_int fphysize, u_int cphysize,
 		}
 
 		/* NCR 53C710 chip */
+		drscsi_vaddr = vstart;
 		*pg++ = DRSCSIBASE | PG_RW | PG_CI | PG_V;
 		vstart += PAGE_SIZE;
 
@@ -645,7 +645,7 @@ start_c(int id, u_int fphystart, u_int fphysize, u_int cphysize,
 	} else
 #endif
 	{
-		RELOC(CHIPMEMADDR, vaddr_t) = vstart;
+		RELOC(chipmem_vaddr, vaddr_t) = vstart;
 		pg_proto = CHIPMEMBASE | PG_RW | PG_CI | PG_V;
 						/* CI needed here?? */
 		while (pg_proto < CHIPMEMTOP) {
@@ -655,9 +655,9 @@ start_c(int id, u_int fphystart, u_int fphysize, u_int cphysize,
 		}
 	}
 	if (RELOC(z2mem_end, paddr_t)) {			/* XXX */
-		RELOC(ZTWOMEMADDR, vaddr_t) = vstart;
-		RELOC(ZBUSADDR, vaddr_t) = RELOC(ZTWOMEMADDR, vaddr_t) +
-		    RELOC(NZTWOMEMPG, u_int) * PAGE_SIZE;
+		RELOC(ztwomem_vaddr, vaddr_t) = vstart;
+		RELOC(zbus_vaddr, vaddr_t) = RELOC(ztwomem_vaddr, vaddr_t) +
+		    RELOC(ztwomem_npgs, u_int) * PAGE_SIZE;
 		pg_proto = RELOC(z2mem_start, paddr_t) |	/* XXX */
 		    PG_RW | PG_V;				/* XXX */
 		while (pg_proto < RELOC(z2mem_end, paddr_t)) { /* XXX */
@@ -670,32 +670,32 @@ start_c(int id, u_int fphystart, u_int fphysize, u_int cphysize,
 	if ((id >> 24) != 0x7D)
 #endif
 	{
-		RELOC(CIAADDR, vaddr_t) = vstart;
+		RELOC(cia_vaddr, vaddr_t) = vstart;
 		pg_proto = CIABASE | PG_RW | PG_CI | PG_V;
 		while (pg_proto < CIATOP) {
 			*pg++     = pg_proto;
 			pg_proto += PAGE_SIZE;
 			vstart   += PAGE_SIZE;
 		}
-		RELOC(ZTWOROMADDR, vaddr_t) = vstart;
+		RELOC(ztworom_vaddr, vaddr_t) = vstart;
 		pg_proto  = ZTWOROMBASE | PG_RW | PG_CI | PG_V;
 		while (pg_proto < ZTWOROMTOP) {
 			*pg++     = pg_proto;
 			pg_proto += PAGE_SIZE;
 			vstart   += PAGE_SIZE;
 		}
-		RELOC(ZBUSADDR, vaddr_t) = vstart;
+		RELOC(zbus_vaddr, vaddr_t) = vstart;
 		/* not on 8k boundary :-( */
-		RELOC(CIAADDR, vaddr_t) += PAGE_SIZE/2;
-		RELOC(CUSTOMADDR, vaddr_t)  =
-		    RELOC(ZTWOROMADDR, vaddr_t) - ZTWOROMBASE + CUSTOMBASE;
+		RELOC(cia_vaddr, vaddr_t) += PAGE_SIZE/2;
+		RELOC(custom_vaddr, vaddr_t)  =
+		    RELOC(ztworom_vaddr, vaddr_t) - ZTWOROMBASE + CUSTOMBASE;
 	}
 
 	/*
 	 *[ following page tables MAY be allocated to ZORRO3 space,
 	 * but they're then later mapped in autoconf.c ]
 	 */
-	vstart += RELOC(ZBUSAVAIL, u_int);
+	vstart += RELOC(zbus_avail, u_int);
 
 	/*
 	 * init mem sizes
@@ -803,7 +803,8 @@ start_c_finish(void)
 	if ((id >> 24) == 0x7D) { /* mapping on, is_draco() is valid */
 		int i;
 		/* XXX experimental Altais register mapping only */
-		altaiscolpt = (volatile u_int8_t *)(DRCCADDR+PAGE_SIZE*9+0x3c8);
+		altaiscolpt =
+		    (volatile u_int8_t *)(drcc_vaddr+PAGE_SIZE*9+0x3c8);
 		altaiscol = altaiscolpt + 1;
 		for (i=0; i<140000; i++) {
 			*altaiscolpt = 0;
@@ -813,7 +814,7 @@ start_c_finish(void)
 		}
 	} else
 #endif
-((volatile struct Custom *)CUSTOMADDR)->color[0] = 0x0a0;	/* GREEN */
+((volatile struct Custom *)custom_vaddr)->color[0] = 0x0a0;	/* GREEN */
 #endif
 
 	/*
@@ -851,21 +852,23 @@ start_c_finish(void)
 			       msgbufpa + i * PAGE_SIZE,
 			       VM_PROT_READ|VM_PROT_WRITE, 0);
 	}
+	pmap_update(pmap_kernel());
 	initmsgbuf(msgbufaddr, round_page(MSGBUFSIZE));
 
 	/*
 	 * to make life easier in locore.s, set these addresses explicitly
 	 */
-	CIAAbase = CIAADDR + 0x1001;	/* CIA-A at odd addresses ! */
-	CIABbase = CIAADDR;
-	CUSTOMbase = CUSTOMADDR;
+	CIAAbase = cia_vaddr + 0x1001;	/* CIA-A at odd addresses ! */
+	CIABbase = cia_vaddr;
+	CUSTOMbase = custom_vaddr;
 #ifdef DRACO
 	if (is_draco()) {
-		draco_intena = (volatile u_int8_t *)DRCCADDR+1;
+		draco_intena = (volatile u_int8_t *)drcc_vaddr+1;
 		draco_intpen = draco_intena + PAGE_SIZE;
 		draco_intfrc = draco_intpen + PAGE_SIZE;
 		draco_misc = draco_intfrc + PAGE_SIZE;
-		draco_ioct = (struct drioct *)(DRCCADDR + DRIOCTLPG*PAGE_SIZE);
+		draco_ioct =
+		    (struct drioct *)(drcc_vaddr + DRIOCTLPG*PAGE_SIZE);
 	} else
 #endif
 	{
@@ -875,13 +878,13 @@ start_c_finish(void)
 	/*
 	 * Get our chip memory allocation system working
 	 */
-	chipmem_start += CHIPMEMADDR;
-	chipmem_end   += CHIPMEMADDR;
+	chipmem_start += chipmem_vaddr;
+	chipmem_end   += chipmem_vaddr;
 
 	/* XXX is: this MUST NOT BE DONE before the pmap_bootstrap() call */
 	if (z2mem_end) {
-		z2mem_end = ZTWOMEMADDR + NZTWOMEMPG * PAGE_SIZE;
-		z2mem_start = ZTWOMEMADDR;
+		z2mem_start = ztwomem_vaddr;
+		z2mem_end = ztwomem_vaddr + ztwomem_npgs * PAGE_SIZE;
 	}
 
 	/*
@@ -903,10 +906,10 @@ start_c_finish(void)
 		draco_ioct->io_status2 &=
 		    ~(DRSTAT2_PARIRQENA|DRSTAT2_TMRINTENA); /* some more */
 
-		*(volatile u_int8_t *)(DRCCADDR + 1 +
+		*(volatile u_int8_t *)(drcc_vaddr + 1 +
 		    DRSUPIOPG*PAGE_SIZE + 4*(0x3F8 + 1)) = 0; /* and com0 */
 
-		*(volatile u_int8_t *)(DRCCADDR + 1 +
+		*(volatile u_int8_t *)(drcc_vaddr + 1 +
 		    DRSUPIOPG*PAGE_SIZE + 4*(0x2F8 + 1)) = 0; /* and com1 */
 
 		draco_ioct->io_control |= DRCNTRL_WDOGDIS; /* stop Fido */
@@ -992,209 +995,11 @@ rollcolor(int color)
 	splx(s);
 }
 
-#ifdef DEVRELOAD
-/*
- * Kernel reloading code
- */
-
-static struct exec kernel_exec;
-static u_char *kernel_image;
-static u_long kernel_text_size, kernel_load_ofs;
-static u_long kernel_load_phase;
-static u_long kernel_load_endseg;
-static u_long kernel_symbol_size, kernel_symbol_esym;
-
-/* This supports the /dev/reload device, major 2, minor 20,
-   hooked into mem.c.  Author: Bryan Ford.  */
-
-/*
- * This is called below to find out how much magic storage
- * will be needed after a kernel image to be reloaded.
- */
-static int
-kernel_image_magic_size(void)
-{
-	int sz;
-
-	/* 4 + cfdev's + Mem_Seg's + 4 */
-	sz = 8 + ncfdev * sizeof(struct cfdev)
-	    + memlist->m_nseg * sizeof(struct boot_memseg);
-	return(sz);
-}
-
-/* This actually copies the magic information.  */
-static void
-kernel_image_magic_copy(u_char *dest)
-{
-	*((int*)dest) = ncfdev;
-	dest += 4;
-	memcpy(dest, cfdev, ncfdev * sizeof(struct cfdev)
-	    + memlist->m_nseg * sizeof(struct boot_memseg) + 4);
-}
-
-#undef AOUT_LDPGSZ
-#define AOUT_LDPGSZ 8192 /* XXX ??? */
-
-int
-kernel_reload_write(struct uio *uio)
-{
-	extern int eclockfreq;
-	struct iovec *iov;
-	int error, c;
-
-	iov = uio->uio_iov;
-
-	if (kernel_image == 0) {
-		/*
-		 * We have to get at least the whole exec header
-		 * in the first write.
-		 */
-		if (iov->iov_len < sizeof(kernel_exec))
-			return ENOEXEC;		/* XXX */
-
-		/*
-		 * Pull in the exec header and check it.
-		 */
-		if ((error = uiomove((void *)&kernel_exec, sizeof(kernel_exec),
-		     uio)) != 0)
-			return(error);
-		printf("loading kernel %ld+%ld+%ld+%ld\n", kernel_exec.a_text,
-		    kernel_exec.a_data, kernel_exec.a_bss,
-		    esym == NULL ? 0 : kernel_exec.a_syms);
-		/*
-		 * Looks good - allocate memory for a kernel image.
-		 */
-		kernel_text_size = (kernel_exec.a_text
-			+ AOUT_LDPGSZ - 1) & (-AOUT_LDPGSZ);
-		/*
-		 * Estimate space needed for symbol names, since we don't
-		 * know how big it really is.
-		 */
-		if (esym != NULL) {
-			kernel_symbol_size = kernel_exec.a_syms;
-			kernel_symbol_size += 16 * (kernel_symbol_size / 12);
-		}
-		/*
-		 * XXX - should check that image will fit in CHIP memory
-		 * XXX return an error if it doesn't
-		 */
-		if ((kernel_text_size + kernel_exec.a_data +
-		    kernel_exec.a_bss + kernel_symbol_size +
-		    kernel_image_magic_size()) > boot_cphysize)
-			return (EFBIG);
-		kernel_image = malloc(kernel_text_size + kernel_exec.a_data
-			+ kernel_exec.a_bss
-			+ kernel_symbol_size
-			+ kernel_image_magic_size(),
-			M_TEMP, M_WAITOK);
-		kernel_load_ofs = 0;
-		kernel_load_phase = 0;
-		kernel_load_endseg = kernel_exec.a_text;
-		return(0);
-	}
-	/*
-	 * Continue loading in the kernel image.
-	 */
-	c = uimin(iov->iov_len, kernel_load_endseg - kernel_load_ofs);
-	c = uimin(c, MAXPHYS);
-	if ((error = uiomove(kernel_image + kernel_load_ofs, (int)c, uio)) != 0)
-		return(error);
-	kernel_load_ofs += c;
-
-	/*
-	 * Fun and games to handle loading symbols - the length of the
-	 * string table isn't know until after the symbol table has
-	 * been loaded.  We have to load the kernel text, data, and
-	 * the symbol table, then get the size of the strings.  A
-	 * new kernel image is then allocated and the data currently
-	 * loaded moved to the new image.  Then continue reading the
-	 * string table.  This has problems if there isn't enough
-	 * room to allocate space for the two copies of the kernel
-	 * image.  So the approach I took is to guess at the size
-	 * of the symbol strings.  If the guess is wrong, the symbol
-	 * table is ignored.
-	 */
-
-	if (kernel_load_ofs != kernel_load_endseg)
-		return(0);
-
-	switch (kernel_load_phase) {
-	case 0:		/* done loading kernel text */
-		kernel_load_ofs = kernel_text_size;
-		kernel_load_endseg = kernel_load_ofs + kernel_exec.a_data;
-		kernel_load_phase = 1;
-		break;
-	case 1:		/* done loading kernel data */
-		for(c = 0; c < kernel_exec.a_bss; c++)
-			kernel_image[kernel_load_ofs + c] = 0;
-		kernel_load_ofs += kernel_exec.a_bss;
-		if (esym) {
-			kernel_load_endseg = kernel_load_ofs
-			    + kernel_exec.a_syms + 8;
-			*((u_long *)(kernel_image + kernel_load_ofs)) =
-			    kernel_exec.a_syms;
-			kernel_load_ofs += 4;
-			kernel_load_phase = 3;
-			break;
-		}
-		/*FALLTHROUGH*/
-	case 2:		/* done loading kernel */
-
-		/*
-		 * Put the finishing touches on the kernel image.
-		 */
-		kernel_image_magic_copy(kernel_image + kernel_load_ofs);
-		/*
-		 * Start the new kernel with code in locore.s.
-		 */
-		kernel_reload(kernel_image,
-		    kernel_load_ofs + kernel_image_magic_size(),
-		    kernel_exec.a_entry, boot_fphystart, boot_fphysize,
-		    boot_cphysize, kernel_symbol_esym, eclockfreq,
-		    boot_flags, scsi_nosync, boot_partition);
-		/*
-		 * kernel_reload() now checks to see if the reload_code
-		 * is at the same location in the new kernel.
-		 * If it isn't, it will return and we will return
-		 * an error.
-		 */
-		free(kernel_image, M_TEMP);
-		kernel_image = NULL;
-		return (ENODEV);	/* Say operation not supported */
-	case 3:		/* done loading kernel symbol table */
-		c = *((u_long *)(kernel_image + kernel_load_ofs - 4));
-		if (c > 16 * (kernel_exec.a_syms / 12))
-			c = 16 * (kernel_exec.a_syms / 12);
-		kernel_load_endseg += c - 4;
-		kernel_symbol_esym = kernel_load_endseg;
-#ifdef notyet
-		kernel_image_copy = kernel_image;
-		kernel_image = malloc(kernel_load_ofs + c
-		    + kernel_image_magic_size(), M_TEMP, M_WAITOK);
-		if (kernel_image == NULL)
-			panic("kernel_reload failed second malloc");
-		for (c = 0; c < kernel_load_ofs; c += MAXPHYS)
-			memcpy(kernel_image + c, kernel_image_copy + c,
-			    (kernel_load_ofs - c) > MAXPHYS ? MAXPHYS :
-			    kernel_load_ofs - c);
-#endif
-		kernel_load_phase = 2;
-	}
-	return(0);
-}
-#endif
-
 int
 mm_md_readwrite(dev_t dev, struct uio *uio)
 {
 
 	switch (minor(dev)) {
-#ifdef DEVRELOAD
-	case DEV_RELOAD:
-		if (uio->uio_rw == UIO_READ)
-			return 0;
-		return kernel_reload_write(uio);
-#endif
 	default:
 		return ENXIO;
 	}

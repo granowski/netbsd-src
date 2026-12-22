@@ -1,4 +1,4 @@
-# $NetBSD: mi,v 1.1398 2026/11/07 16:14:32 wiz Exp $
+# $NetBSD: mi,v 1.1400 2026/12/21 11:39:42 nia Exp $
 #
 # Note:	Don't delete entries from here - mark them as "obsolete" instead,
 #	unless otherwise stated below.
@@ -416,6 +416,7 @@
 ./sbin/modunload				base-sysutil-root
 ./sbin/mount					base-sysutil-root
 ./sbin/mount_ados				base-adosfs-root	adosfs
+./sbin/mount_amigapfs				base-amigapfs-root	amigapfs
 ./sbin/mount_apfs				base-fs-root		apfs
 ./sbin/mount_autofs				base-sysutil-root	autofs
 ./sbin/mount_cd9660				base-sysutil-root	cd9660fs
@@ -980,6 +981,7 @@
 ./usr/include					base-c-usr
 ./usr/include/adosfs				base-c-usr
 ./usr/include/altq				base-c-usr
+./usr/include/amigapfs				base-c-usr
 ./usr/include/arpa				base-c-usr
 ./usr/include/c++				base-cxx-usr
 ./usr/include/c++/__iterator			base-cxx-usr
@@ -1653,6 +1655,7 @@
 ./usr/sbin/named-rrchecker			base-bind-bin		bind
 ./usr/sbin/named.reload				base-obsolete		obsolete
 ./usr/sbin/named.restart			base-obsolete		obsolete
+./usr/sbin/nbupgrade				base-sysutil-bin
 ./usr/sbin/ncdcs				base-sysutil-root	binutils
 ./usr/sbin/ndbootd				base-bootserver-bin
 ./usr/sbin/ndc					base-obsolete		obsolete

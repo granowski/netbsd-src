@@ -1,4 +1,4 @@
-/*	$NetBSD: localtime.c,v 1.157 2026/10/02 14:07:57 christos Exp $	*/
+/*	$NetBSD: localtime.c,v 1.159 2026/12/09 21:21:51 wiz Exp $	*/
 
 /* Convert timestamp from time_t to struct tm.  */
 
@@ -12,7 +12,7 @@
 #if 0
 static char	elsieid[] = "@(#)localtime.c	8.17";
 #else
-__RCSID("$NetBSD: localtime.c,v 1.157 2026/10/02 14:07:57 christos Exp $");
+__RCSID("$NetBSD: localtime.c,v 1.159 2026/12/09 21:21:51 wiz Exp $");
 #endif
 #endif /* LIBC_SCCS and not lint */
 
@@ -39,6 +39,12 @@ __RCSID("$NetBSD: localtime.c,v 1.157 2026/10/02 14:07:57 christos Exp $");
 
 #include "tzfile.h"
 #include <fcntl.h>
+/*
+ * XXX clone() fails if a file descriptor is used with O_CLOFORK,
+ * see PR 61160.  Until that PR is fixed, as a workaround, undefine
+ * O_CLOFORK, so that the sanitizers work.
+ */
+#undef O_CLOFORK
 
 /* Expose stuff for the benefit of strftime/libc12 */
 #define lclptr __lcl_ptr
@@ -2517,8 +2523,8 @@ timesub(const time_t *timep, int_fast32_t offset,
 			+ ((y % DAYSPERWEEK - TM_YEAR_BASE % DAYSPERWEEK)
 			   % DAYSPERWEEK
 			   * (DAYSPERNYEAR % DAYSPERWEEK))
-			+ leaps_thru_end_of(y - 1)
-			- leaps_thru_end_of(TM_YEAR_BASE - 1)
+			+ leaps_thru_end_of(y - 1) % DAYSPERWEEK
+			- leaps_thru_end_of(TM_YEAR_BASE - 1) % DAYSPERWEEK
 			+ idays);
 	tmp->tm_wday %= DAYSPERWEEK;
 	if (tmp->tm_wday < 0)

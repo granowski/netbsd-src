@@ -1,4 +1,4 @@
-# $NetBSD: mi,v 1.68 2026/11/08 09:17:39 wiz Exp $
+# $NetBSD: mi,v 1.71 2026/12/21 11:39:42 nia Exp $
 #
 # Note: don't delete entries from here - mark them as "obsolete" instead.
 #
@@ -1039,6 +1039,7 @@
 ./usr/share/man/html4/drm.html			man-sys-htmlman		html
 ./usr/share/man/html4/drum.html			man-sys-htmlman		html
 ./usr/share/man/html4/drvctl.html		man-sys-htmlman		html
+./usr/share/man/html4/ds2413gpio.html		man-sys-htmlman		html
 ./usr/share/man/html4/ds2482ow.html		man-sys-htmlman		html
 ./usr/share/man/html4/ds28e17iic.html		man-sys-htmlman		html
 ./usr/share/man/html4/dse.html			man-sys-htmlman		html
@@ -2211,6 +2212,7 @@
 ./usr/share/man/html5/monthly.html		man-sys-htmlman		html
 ./usr/share/man/html5/motd.html			man-sys-htmlman		html
 ./usr/share/man/html5/named.conf.html		man-bind-htmlman	bind,html
+./usr/share/man/html5/nbupgrade.conf.html	man-sysutil-htmlman	html
 ./usr/share/man/html5/netconfig.html		man-net-htmlman		html
 ./usr/share/man/html5/netgroup.html		man-nis-htmlman		html
 ./usr/share/man/html5/netid.html		man-nis-htmlman		yp,html
@@ -2673,6 +2675,7 @@
 ./usr/share/man/html8/mount.html		man-sysutil-htmlman	html
 ./usr/share/man/html8/mount_9p.html		man-puffs-htmlman	html
 ./usr/share/man/html8/mount_ados.html		man-adosfs-htmlman	adosfs,html
+./usr/share/man/html8/mount_amigapfs.html	man-amigapfs-htmlman	amigapfs,html
 ./usr/share/man/html8/mount_apfs.html		man-sysutil-htmlman	apfs,html
 ./usr/share/man/html8/mount_autofs.html		man-sysutil-htmlman	autofs,html
 ./usr/share/man/html8/mount_cd9660.html		man-sysutil-htmlman	cd9660fs,html
@@ -2722,6 +2725,7 @@
 ./usr/share/man/html8/named-compilezone.html	man-obsolete		obsolete
 ./usr/share/man/html8/named-journalprint.html	man-obsolete		obsolete
 ./usr/share/man/html8/named.html		man-bind-htmlman	bind,html
+./usr/share/man/html8/nbupgrade.html		man-sysutil-htmlman	html
 ./usr/share/man/html8/ncdcs.html		man-sysutil-htmlman	binutils,html
 ./usr/share/man/html8/ndbootd.html		man-bootserver-htmlman	html
 ./usr/share/man/html8/ndiscvt.html		man-obsolete		obsolete

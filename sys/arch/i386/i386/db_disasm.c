@@ -1,4 +1,4 @@
-/*	$NetBSD: db_disasm.c,v 1.49 2021/05/23 11:56:28 riastradh Exp $	*/
+/*	$NetBSD: db_disasm.c,v 1.54 2026/12/20 21:44:32 alnsn Exp $	*/
 
 /* 
  * Mach Operating System
@@ -33,7 +33,7 @@
  */
 
 #include <sys/cdefs.h>
-__KERNEL_RCSID(0, "$NetBSD: db_disasm.c,v 1.49 2021/05/23 11:56:28 riastradh Exp $");
+__KERNEL_RCSID(0, "$NetBSD: db_disasm.c,v 1.54 2026/12/20 21:44:32 alnsn Exp $");
 
 #include <sys/param.h>
 #include <sys/proc.h>
@@ -398,7 +398,7 @@ const char * const db_Esc97[] = {
 	"fprem","fyl2xp1","fsqrt","fsincos","frndint","fscale","fsin","fcos"
 };
 
-const char * const db_Esca4[] = {
+const char * const db_Esca5[] = {
 	"",	"fucompp","",	"",	"",	"",	"",	""
 };
 
@@ -437,24 +437,24 @@ const struct finst db_Esc9[] = {
 };
 
 const struct finst db_Esca[] = {
-/*0*/	{ "fiadd",  WORD,  0,		0 },
-/*1*/	{ "fimul",  WORD,  0,		0 },
-/*2*/	{ "ficom",  WORD,  0,		0 },
-/*3*/	{ "ficomp", WORD,  0,		0 },
-/*4*/	{ "fisub",  WORD,  op1(X),	db_Esca4 },
-/*5*/	{ "fisubr", WORD,  0,		0 },
+/*0*/	{ "fiadd",  WORD,  op2(STI,ST),	"fcmovb" },
+/*1*/	{ "fimul",  WORD,  op2(STI,ST),	"fcmove" },
+/*2*/	{ "ficom",  WORD,  op2(STI,ST),	"fcmovbe" },
+/*3*/	{ "ficomp", WORD,  op2(STI,ST),	"fcmovu" },
+/*4*/	{ "fisub",  WORD,  0,		0 },
+/*5*/	{ "fisubr", WORD,  op1(X),	db_Esca5 },
 /*6*/	{ "fidiv",  WORD,  0,		0 },
 /*7*/	{ "fidivr", WORD,  0,		0 }
 };
 
 const struct finst db_Escb[] = {
-/*0*/	{ "fild",   WORD,  0,		0 },
-/*1*/	{ "",       NONE,  0,		0 },
-/*2*/	{ "fist",   WORD,  0,		0 },
-/*3*/	{ "fistp",  WORD,  0,		0 },
+/*0*/	{ "fild",   WORD,  op2(STI,ST),	"fcmovnb" },
+/*1*/	{ "fisttp", LONG,  op2(STI,ST),	"fcmovne" },
+/*2*/	{ "fist",   WORD,  op2(STI,ST),	"fcmovnbe" },
+/*3*/	{ "fistp",  WORD,  op2(STI,ST),	"fcmovnu" },
 /*4*/	{ "",       WORD,  op1(X),	db_Escb4 },
-/*5*/	{ "fld",    EXTR,  0,		0 },
-/*6*/	{ "",       WORD,  0,		0 },
+/*5*/	{ "fld",    EXTR,  op2(STI,ST),	"fucomi" },
+/*6*/	{ "",       WORD,  op2(STI,ST),	"fcomi" },
 /*7*/	{ "fstp",   EXTR,  0,		0 },
 };
 
@@ -471,7 +471,7 @@ const struct finst db_Escc[] = {
 
 const struct finst db_Escd[] = {
 /*0*/	{ "fld",    DBLR,  op1(STI),	"ffree" },
-/*1*/	{ "",       NONE,  0,		0 },
+/*1*/	{ "fisttp", QUAD,  0,		0 },
 /*2*/	{ "fst",    DBLR,  op1(STI),	0 },
 /*3*/	{ "fstp",   DBLR,  op1(STI),	0 },
 /*4*/	{ "frstor", NONE,  op1(STI),	"fucom" },
@@ -492,13 +492,13 @@ const struct finst db_Esce[] = {
 };
 
 const struct finst db_Escf[] = {
-/*0*/	{ "fild",   LONG,  0,		0 },
-/*1*/	{ "",       LONG,  0,		0 },
+/*0*/	{ "fild",   LONG,  op1(STI),	"ffreep" },
+/*1*/	{ "fisttp", WORD,  0,		0 },
 /*2*/	{ "fist",   LONG,  0,		0 },
 /*3*/	{ "fistp",  LONG,  0,		0 },
 /*4*/	{ "fbld",   NONE,  op1(XA),	db_Escf4 },
-/*5*/	{ "fld",    QUAD,  0,		0 },
-/*6*/	{ "fbstp",  NONE,  0,		0 },
+/*5*/	{ "fld",    QUAD,  op2(STI,ST),	"fucomip" },
+/*6*/	{ "fbstp",  NONE,  op2(STI,ST),	"fcomip" },
 /*7*/	{ "fstp",   QUAD,  0,		0 },
 };
 

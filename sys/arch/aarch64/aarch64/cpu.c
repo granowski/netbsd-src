@@ -1,4 +1,4 @@
-/* $NetBSD: cpu.c,v 1.84 2026/03/29 11:15:03 skrll Exp $ */
+/* $NetBSD: cpu.c,v 1.90 2026/12/13 16:00:19 skrll Exp $ */
 
 /*
  * Copyright (c) 2017 Ryo Shimizu
@@ -27,7 +27,7 @@
  */
 
 #include <sys/cdefs.h>
-__KERNEL_RCSID(1, "$NetBSD: cpu.c,v 1.84 2026/03/29 11:15:03 skrll Exp $");
+__KERNEL_RCSID(1, "$NetBSD: cpu.c,v 1.90 2026/12/13 16:00:19 skrll Exp $");
 
 #include "locators.h"
 #include "opt_arm_debug.h"
@@ -232,6 +232,8 @@ const struct cpuidtab cpuids[] = {
 	{ CPU_ID_CORTEXA520R0 & CPU_PARTMASK, "Cortex-A520", "Arm", "v9.2-A" },
 	{ CPU_ID_CORTEXA710R2 & CPU_PARTMASK, "Cortex-A710", "Arm", "v9.0-A" },
 	{ CPU_ID_CORTEXA720R0 & CPU_PARTMASK, "Cortex-A720", "Arm", "v9.2-A" },
+	{ CPU_ID_CORTEXX925R0 & CPU_PARTMASK, "Cortex-X925", "Arm", "v9.2-A" },
+	{ CPU_ID_CORTEXA725R0 & CPU_PARTMASK, "Cortex-A725", "Arm", "v9.2-A" },
 	{ CPU_ID_NVIDIADENVER2 & CPU_PARTMASK, "Denver2", "NVIDIA", "v8-A" },
 	{ CPU_ID_EMAG8180 & CPU_PARTMASK, "eMAG", "Ampere", "v8-A" },
 	{ CPU_ID_NEOVERSEE1R1 & CPU_PARTMASK, "Neoverse E1", "Arm", "v8.2-A+" },
@@ -432,7 +434,10 @@ cpu_identify2(device_t self, struct cpu_info *ci)
 	}
 	switch (__SHIFTOUT(id->ac_aa64pfr0, ID_AA64PFR0_EL1_GIC)) {
 	case ID_AA64PFR0_EL1_GIC_CPUIF_EN:
-		aprint_verbose(", GICv3");
+		aprint_verbose(", GICv3.0/v4.0");
+		break;
+	case ID_AA64PFR0_EL1_GIC_CPUIF_V41:
+		aprint_verbose(", GICv4.1");
 		break;
 	}
 	switch (__SHIFTOUT(id->ac_aa64pfr0, ID_AA64PFR0_EL1_FP)) {
@@ -581,6 +586,9 @@ cpu_setup_id(struct cpu_info *ci)
 	id->ac_aa64mmfr1 = reg_id_aa64mmfr1_el1_read();
 	id->ac_aa64mmfr2 = reg_id_aa64mmfr2_el1_read();
 
+	id->ac_aa64pfr0  = reg_id_aa64pfr0_el1_read();
+	id->ac_aa64pfr1  = reg_id_aa64pfr1_el1_read();
+
 	id->ac_mvfr0     = reg_mvfr0_el1_read();
 	id->ac_mvfr1     = reg_mvfr1_el1_read();
 	id->ac_mvfr2     = reg_mvfr2_el1_read();
@@ -589,10 +597,38 @@ cpu_setup_id(struct cpu_info *ci)
 	id->ac_ctr       = reg_ctr_el0_read();
 
 	/* Only in ARMv8.2. */
-	id->ac_aa64zfr0  = 0 /* reg_id_aa64zfr0_el1_read() */;
+	id->ac_aa64isar2 = reg_id_aa64isar2_el1_read();
+	id->ac_aa64isar3 = reg_id_aa64isar3_el1_read();
 
-	id->ac_aa64pfr0  = reg_id_aa64pfr0_el1_read();
-	id->ac_aa64pfr1  = reg_id_aa64pfr1_el1_read();
+	id->ac_aa64afr0  = reg_id_aa64afr0_el1_read();
+	id->ac_aa64afr1  = reg_id_aa64afr1_el1_read();
+
+	id->ac_aa64dfr2  = reg_id_aa64dfr2_el1_read();
+
+	id->ac_aa64fpfr0  = reg_id_aa64fpfr0_el1_read();
+
+	id->ac_aa64mmfr3 = reg_id_aa64mmfr3_el1_read();
+	id->ac_aa64mmfr4 = reg_id_aa64mmfr4_el1_read();
+
+	id->ac_aa64pfr2  = reg_id_aa64pfr2_el1_read();
+
+	id->ac_aa64zfr0  = reg_id_aa64zfr0_el1_read();
+
+	id->ac_aa64smfr0 = reg_id_aa64smfr0_el1_read();
+
+	const u_int pmuver =
+	    __SHIFTOUT(id->ac_aa64dfr0, ID_AA64DFR0_EL1_PMUVER);
+	if (pmuver == ID_AA64DFR0_EL1_PMUVER_V3 || 
+	    pmuver == ID_AA64DFR0_EL1_PMUVER_V3P1 ||
+	    pmuver == ID_AA64DFR0_EL1_PMUVER_V3P4 ||
+	    pmuver == ID_AA64DFR0_EL1_PMUVER_V3P5 ||
+	    pmuver == ID_AA64DFR0_EL1_PMUVER_V3P7 ||
+	    pmuver == ID_AA64DFR0_EL1_PMUVER_V3P8) {
+		id->ac_pmcr      = reg_pmcr_el0_read();
+
+		id->ac_pmceid0   = reg_pmceid0_el0_read();
+		id->ac_pmceid1   = reg_pmceid1_el0_read();
+	}
 }
 
 /*
@@ -742,6 +778,29 @@ cpu_setup_chacha(device_t dv, struct cpu_info *ci)
 	}
 }
 
+/*
+ * Initialise a processor.
+ *
+ */
+void __noasan
+cpu_init_processor(int cpuindex)
+{
+	struct cpu_info * ci = &cpu_info_store[cpuindex];
+	struct aarch64_sysctl_cpu_id *id = &ci->ci_id;
+	const bool primary = cpuindex == 0;
+
+	aarch64_setcpufuncs(ci);
+
+	aarch64_hafdbs_init(primary);
+	aarch64_pan_init(primary);
+
+	/* Sets ci->ci_{sctlr,midr,mpidr}, etc */
+	cpu_setup_id(ci);
+
+	arm_cpu_topology_set(ci, id->ac_mpidr);
+	aarch64_getcacheinfo(ci);
+}
+
 #ifdef MULTIPROCESSOR
 /*
  * Initialise a secondary processor.
@@ -752,16 +811,7 @@ cpu_setup_chacha(device_t dv, struct cpu_info *ci)
 void __noasan
 cpu_init_secondary_processor(int cpuindex)
 {
-	struct cpu_info * ci = &cpu_info_store[cpuindex];
-	struct aarch64_sysctl_cpu_id *id = &ci->ci_id;
-
-	aarch64_setcpufuncs(ci);
-
-	/* Sets ci->ci_{sctlr,midr,mpidr}, etc */
-	cpu_setup_id(ci);
-
-	arm_cpu_topology_set(ci, id->ac_mpidr);
-	aarch64_getcacheinfo(ci);
+	cpu_init_processor(cpuindex);
 
 	cpu_set_hatched(cpuindex);
 

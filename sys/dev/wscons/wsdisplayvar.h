@@ -1,4 +1,4 @@
-/* $NetBSD: wsdisplayvar.h,v 1.58 2025/11/02 22:16:24 nia Exp $ */
+/* $NetBSD: wsdisplayvar.h,v 1.60 2026/12/08 11:24:54 macallan Exp $ */
 
 /*
  * Copyright (c) 1996, 1997 Christopher G. Demetriou.  All rights reserved.

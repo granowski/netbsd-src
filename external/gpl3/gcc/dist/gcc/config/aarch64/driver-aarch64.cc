@@ -410,7 +410,7 @@ host_detect_local_cpu (int argc, const char **argv)
   int mib[2], ncpu;
 
   mib[0] = CTL_HW;
-  mib[1] = HW_NCPU; 
+  mib[1] = HW_NCPU;
   len = sizeof(ncpu);
   if (sysctl(mib, 2, &ncpu, &len, NULL, 0) == -1)
     goto not_found;
@@ -434,33 +434,33 @@ host_detect_local_cpu (int argc, const char **argv)
 	/* FIXME: BIG.little implementers are always equal. */
       else if (imp != cimp)
         goto not_found;
-  
+
       unsigned cvariant = __SHIFTOUT(id.ac_midr, MIDR_EL1_VARIANT);
       if (!contains_core_p (variants, cvariant))
         {
           if (n_variants == 2)
             goto not_found;
-  
+
           variants[n_variants++] = cvariant;
-  	}
+	}
 
       unsigned ccore = __SHIFTOUT(id.ac_midr, MIDR_EL1_PARTNUM);
       if (!contains_core_p (cores, ccore))
-  	{
-  	  if (n_cores == 2)
-  	    goto not_found;
-  
-  	  cores[n_cores++] = ccore;
-  	}
+	{
+	  if (n_cores == 2)
+	    goto not_found;
+
+	  cores[n_cores++] = ccore;
+	}
 
       if (!tune && !processed_exts)
         {
           std::string exts;
 
 	  /* These are all the extensions from aarch64-option-extensions.def.  */
-          if (__SHIFTOUT(id.ac_aa64pfr0, ID_AA64PFR0_EL1_FP) == ID_AA64PFR0_EL1_FP_IMPL)
+          if (__SHIFTOUT(id.ac_aa64pfr0, ID_AA64PFR0_EL1_FP) != ID_AA64PFR0_EL1_FP_NONE)
 	    exts += "fp ";
-          if (__SHIFTOUT(id.ac_aa64pfr0, ID_AA64PFR0_EL1_ADVSIMD) == ID_AA64PFR0_EL1_ADV_SIMD_IMPL)
+          if (__SHIFTOUT(id.ac_aa64pfr0, ID_AA64PFR0_EL1_ADVSIMD) != ID_AA64PFR0_EL1_ADV_SIMD_NONE)
 	    exts += "asimd ";
 #ifdef ID_AA64ISAR0_EL1_RDM
           if (__SHIFTOUT(id.ac_aa64isar0, ID_AA64ISAR0_EL1_RDM) == ID_AA64ISAR0_EL1_RDM_SQRDML)
@@ -477,8 +477,14 @@ host_detect_local_cpu (int argc, const char **argv)
           if (__SHIFTOUT(id.ac_aa64isar0, ID_AA64ISAR0_EL1_CRC32) == ID_AA64ISAR0_EL1_CRC32_CRC32X)
 	    exts += "crc32 ";
 #ifdef ID_AA64ISAR0_EL1_ATOMIC
-          if (__SHIFTOUT(id.ac_aa64isar0, ID_AA64ISAR0_EL1_ATOMIC) == ID_AA64ISAR0_EL1_ATOMIC_SWP)
+#ifdef ID_AA64ISAR0_EL1_ATOMIC_SWP
+          if (__SHIFTOUT(id.ac_aa64isar0, ID_AA64ISAR0_EL1_ATOMIC) >= ID_AA64ISAR0_EL1_ATOMIC_SWP)
 	    exts += "atomics ";
+#endif
+#ifdef ID_AA64ISAR0_EL1_ATOMIC_LSE
+          if (__SHIFTOUT(id.ac_aa64isar0, ID_AA64ISAR0_EL1_ATOMIC) >= ID_AA64ISAR0_EL1_ATOMIC_LSE)
+	    exts += "atomics ";
+#endif
 #endif
           if ((__SHIFTOUT(id.ac_aa64isar0, ID_AA64ISAR0_EL1_SHA1) & ID_AA64ISAR0_EL1_SHA1_SHA1CPMHSU) != 0)
 	    exts += "sha1 ";
@@ -495,7 +501,7 @@ host_detect_local_cpu (int argc, const char **argv)
 	    exts += "sm4 ";
           if (__SHIFTOUT(id.ac_aa64pfr0, ID_AA64PFR0_EL1_SVE) == ID_AA64PFR0_EL1_SVE_IMPL)
 	    exts += "sve ";
-          if (__SHIFTOUT(id.ac_aa64isar1, ID_AA64ISAR1_EL1_LRCPC) == ID_AA64ISAR1_EL1_LRCPC_PR)
+          if (__SHIFTOUT(id.ac_aa64isar1, ID_AA64ISAR1_EL1_LRCPC) >= ID_AA64ISAR1_EL1_LRCPC_PR)
 	    exts += "lrcpc ";
 #endif
 

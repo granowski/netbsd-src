@@ -1,4 +1,4 @@
-/*	$NetBSD: locore.s,v 1.192 2026/11/13 19:26:47 thorpej Exp $	*/
+/*	$NetBSD: locore.s,v 1.196 2026/12/19 16:59:11 thorpej Exp $	*/
 
 /*
  * Copyright (c) 1988 University of Utah.
@@ -39,7 +39,6 @@
  *
  * Original (hp300) Author: unknown, maybe Mike Hibler?
  * Amiga author: Markus Wild
- * Other contributors: Bryan Ford (kernel reload stuff)
  */
 
 #include "opt_fpu_emulate.h"
@@ -56,6 +55,8 @@
 #include "assym.h"
 #include <machine/asm.h>
 #include <machine/trap.h>
+
+#include <m68k/m68k/locore_data.s>
 
 	.text
 GLOBAL(kernel_text)
@@ -113,17 +114,13 @@ Ljmp0panic:
  * and serial RBF (int5) specially, to improve performance
  */
 ENTRY_NOPROFILE(spurintr)
-	INTR_DEPTH_INCR
-	addql	#1,_C_LABEL(intrcnt)+0
-	INTERRUPT_SAVEREG
+	INTERRUPT_ENTER
 	CPUINFO_INCREMENT(CI_NINTR)
-	INTERRUPT_RESTOREREG
-	INTR_DEPTH_DECR
-	jra	_ASM_LABEL(rei)
+	addql	#1,_C_LABEL(intrcnt)+0
+	INTERRUPT_EXIT
 
 ENTRY_NOPROFILE(lev5intr)
-	INTR_DEPTH_INCR
-	INTERRUPT_SAVEREG
+	INTERRUPT_ENTER
 #include "ser.h"
 #if NSER > 0
 	jsr	_C_LABEL(ser_fastint)
@@ -132,15 +129,12 @@ ENTRY_NOPROFILE(lev5intr)
 	movew	#INTF_RBF,%a0@		| clear RBF interrupt in intreq
 #endif
 	CPUINFO_INCREMENT(CI_NINTR)
-	INTERRUPT_RESTOREREG
 	addql	#1,_C_LABEL(intrcnt)+20
-	INTR_DEPTH_DECR
-	jra	_ASM_LABEL(rei)
+	INTERRUPT_EXIT
 
 #ifdef DRACO
 ENTRY_NOPROFILE(DraCoLev2intr)
-	INTR_DEPTH_INCR
-	INTERRUPT_SAVEREG
+	INTERRUPT_ENTER
 
 	CIAAADDR(%a0)
 	movb	%a0@(CIAICR),%d0	| read irc register (clears ints!)
@@ -160,14 +154,11 @@ ENTRY_NOPROFILE(DraCoLev2intr)
 
 Ldraciaend:
 	CPUINFO_INCREMENT(CI_NINTR)
-	INTERRUPT_RESTOREREG
-	INTR_DEPTH_DECR
-	jra	_ASM_LABEL(rei)
+	INTERRUPT_EXIT
 
 /* XXX on the DraCo rev. 4 or later, lev 1 is vectored here. */
 ENTRY_NOPROFILE(DraCoLev1intr)
-	INTR_DEPTH_INCR
-	INTERRUPT_SAVEREG
+	INTERRUPT_ENTER
 	movl	_C_LABEL(draco_ioct),%a0
 	btst	#5,%a0@(7)
 	jeq	Ldrintrcommon
@@ -193,14 +184,11 @@ Ldrclockretry:
 	clrb	%a0@(9)		| reset timer irq
 
 	CPUINFO_INCREMENT(CI_NINTR)
-	INTERRUPT_RESTOREREG
-	INTR_DEPTH_DECR
-	jra	_ASM_LABEL(rei)	| XXXX: shouldn't we call the normal lev1?
+	INTERRUPT_EXIT		| XXXX: shouldn't we call the normal lev1?
 
 /* XXX on the DraCo, lev 1, 3, 4, 5 and 6 are vectored here by initcpu() */
 ENTRY_NOPROFILE(DraCoIntr)
-	INTR_DEPTH_INCR
-	INTERRUPT_SAVEREG
+	INTERRUPT_ENTER
 Ldrintrcommon:
 	lea	_ASM_LABEL(Drintrcnt)-4,%a0
 	movw	%sp@(22),%d0		| use vector offset
@@ -211,9 +199,7 @@ Ldrintrcommon:
 	jbsr	_C_LABEL(intrhand)	| handle interrupt
 	addql	#4,%sp			| pop SR
 	CPUINFO_INCREMENT(CI_NINTR)
-	INTERRUPT_RESTOREREG
-	INTR_DEPTH_DECR
-	jra	_ASM_LABEL(rei)
+	INTERRUPT_EXIT
 #endif
 
 
@@ -223,8 +209,7 @@ ENTRY_NOPROFILE(lev3intr)
 #ifndef LEV6_DEFER
 ENTRY_NOPROFILE(lev4intr)
 #endif
-	INTR_DEPTH_INCR
-	INTERRUPT_SAVEREG
+	INTERRUPT_ENTER
 Lintrcommon:
 	lea	_C_LABEL(intrcnt),%a0
 	movw	%sp@(22),%d0		| use vector offset
@@ -235,9 +220,7 @@ Lintrcommon:
 	jbsr	_C_LABEL(intrhand)	| handle interrupt
 	addql	#4,%sp			| pop SR
 	CPUINFO_INCREMENT(CI_NINTR)
-	INTERRUPT_RESTOREREG
-	INTR_DEPTH_DECR
-	jra	_ASM_LABEL(rei)
+	INTERRUPT_EXIT
 
 /* XXX used to be ifndef DRACO; vector will be overwritten by initcpu() */
 
@@ -248,7 +231,7 @@ ENTRY_NOPROFILE(lev6intr)
 	 * as we return. Block generation of level 6 ints until
 	 * we have dealt with this one.
 	 */
-	INTR_DEPTH_INCR
+	_INTR_DEPTH_INCR
 	moveml	%d0/%a0,%sp@-
 	INTREQRADDR(%a0)
 	movew	%a0@,%d0
@@ -260,19 +243,18 @@ ENTRY_NOPROFILE(lev6intr)
 	movew	#INTF_EXTER,%a0@
 	movew	#INTF_SETCLR+INTF_AUD3,%a0@	| make sure THIS one is ok...
 	moveml	%sp@+,%d0/%a0
-	INTR_DEPTH_DECR
+	_INTR_DEPTH_DECR
 	rte
 Llev6spur:
 	addql	#1,_C_LABEL(intrcnt)+36	| count spurious level 6 interrupts
 	moveml	%sp@+,%d0/%a0
-	INTR_DEPTH_DECR
+	_INTR_DEPTH_DECR
 	rte
 
 ENTRY_NOPROFILE(lev4intr)
 ENTRY_NOPROFILE(fake_lev6intr)
 #endif
-	INTR_DEPTH_INCR
-	INTERRUPT_SAVEREG
+	INTERRUPT_ENTER
 #ifdef LEV6_DEFER
 	/*
 	 * check for fake level 6
@@ -314,9 +296,7 @@ Lskipciab:
 | other ciab interrupts?
 Llev6done:
 	CPUINFO_INCREMENT(CI_NINTR)
-	INTERRUPT_RESTOREREG
-	INTR_DEPTH_DECR
-	jra	_ASM_LABEL(rei)		| all done [can we do rte here?]
+	INTERRUPT_EXIT
 Lchkexter:
 | check to see if EXTER request is really set?
 	movl	_C_LABEL(isr_exter),%a0	| get head of EXTER isr chain
@@ -679,7 +659,7 @@ Ldoboot0:
 #endif
 
 	| clear first 4k of CHIPMEM
-	movl	_C_LABEL(CHIPMEMADDR),%a0
+	movl	_C_LABEL(chipmem_vaddr),%a0
 	movl	%a0,%a1
 	movl	#1024,%d0
 Ldb1:
@@ -746,7 +726,7 @@ Ldoreset:
 Lp5ppcboot:
 | The Linux-Apus boot code does it in a similar way
 | For 040 on uncached pages, eieio can be replaced by nothing.
-	movl	_C_LABEL(ZTWOROMADDR),%a0
+	movl	_C_LABEL(ztworom_vaddr),%a0
 	lea	%a0@(0xf60000-0xd80000),%a0
 	movb	#0x60,%a0@(0x20)
 	movb	#0x50,%a0@(0x20)
@@ -790,78 +770,6 @@ LdoDraCoBoot:
 	jmp	%a0@
 	| NOT REACHED
 #endif
-/*
- * Reboot directly into a new kernel image.
- * kernel_reload(image, image_size, entry,
- *		 fastram_start, fastram_size, chipram_start, esym, eclockfreq)
- */
-ENTRY_NOPROFILE(kernel_reload)
-	lea	Lreload_copy,%a0	| cursory validity check of new kernel
-	movl	%a0@,%d0		|  to see if the kernel reload code
-	addl	%sp@(4),%a0		|  in new image matches running kernel
-	cmpl	%a0@,%d0
-	jeq	Lreload_ok
-	rts				| It doesn't match - can't reload
-Lreload_ok:
-	jsr	_C_LABEL(bootsync)
-	CUSTOMADDR(%a5)
-
-	movew	#(1<<9),%a5@(0x096)	| disable DMA (before clobbering chipmem)
-
-	movl	#CACHE_OFF,%d0
-	cmpl	#MMU_68040,_C_LABEL(mmutype)
-	jne	Lreload1
-	.word	0xf4f8		| cpusha bc - push and invalidate caches
-	nop
-	movl	#CACHE40_OFF,%d0
-Lreload1:
-	movc	%d0,%cacr		| disable on-chip cache(s)
-
-	movw	#0x2700,%sr		| cut off any interrupts
-	movel	_C_LABEL(boothowto),%d7	| save boothowto
-	movel	_C_LABEL(machineid),%d5	| (and machineid)
-
-	movel	%sp@(16),%a0		| load memory parameters
-	movel	%sp@(20),%d0
-	movel	%sp@(24),%d1
-	movel	%sp@(28),%a4		| esym
-	movel	%sp@(32),%d4		| eclockfreq
-	movel	%sp@(36),%d3		| AGA mode
-	movel	%sp@(40),%a2		| sync inhibit flags
-	movel	%sp@(44),%d6		| boot partition offset
-
-	movel	%sp@(12),%a6		| find entrypoint (a6)
-
-	movel	%sp@(4),%a1		| copy kernel to low chip memory
-	movel	%sp@(8),%d2
-	movl	_C_LABEL(CHIPMEMADDR),%a3
-Lreload_copy:
-	movel	%a1@+,%a3@+
-	subl	#4,%d2
-	jcc	Lreload_copy
-
-	| ok, turn off MMU..
-	cmpl	#MMU_68040,_C_LABEL(mmutype)
-	jeq	Lreload040
-	lea	_ASM_LABEL(zero),%a3
-	pmove	%a3@,%tc		| Turn off MMU
-	lea	_ASM_LABEL(nullrp),%a3
-	pmove	%a3@,%crp		| Turn off MMU some more
-	pmove	%a3@,%srp		| Really, really, turn off MMU
-	jra	Lreload2
-Lreload040:
-	movl	#0,%d2
-	.word	0x4e7b,0x2003	| movc d2,TC
-	.word	0x4e7b,0x2806	| movc d2,URP
-	.word	0x4e7b,0x2807	| movc d2,SRP
-Lreload2:
-
-	moveq	#0,%d2			| clear unused registers
-	subl	%a1,%a1
-	subl	%a3,%a3
-	subl	%a5,%a5
-	jmp	%a6@			| start new kernel
-
 
 | A do-nothing MMU root pointer (includes the following long as well)
 
@@ -872,9 +780,6 @@ ASLOCAL(zero)
 Ldorebootend:
 
 	.data
-	.space	PAGE_SIZE
-	.align	4
-ASGLOBAL(tmpstk)
 
 GLOBAL(mmutype)
 	.long	MMU_68851
