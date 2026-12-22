@@ -6,7 +6,7 @@
 TESTSDIR=	${TESTSBASE}/sbin
 
 TESTS_SUBDIRS+=	envstat fsck_ffs gpt ifconfig \
-		newfs newfs_msdos resize_ffs \
+		newfs newfs_apfs newfs_msdos resize_ffs \
 		route setkey sysctl
 
 .include <bsd.test.mk>
