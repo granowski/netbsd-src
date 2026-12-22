@@ -362,6 +362,8 @@
 ./etc/skel/.logout				etc-sys-etc
 ./etc/skel/.profile				etc-sys-etc
 ./etc/skel/.shrc				etc-sys-etc
+./etc/skel/.zprofile			etc-sys-etc
+./etc/skel/.zshrc				etc-sys-etc
 ./etc/skeykeys					etc-sys-etc
 ./etc/spamd.conf				etc-obsolete		obsolete
 ./etc/spwd.db					etc-sys-etc
