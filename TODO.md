@@ -183,3 +183,24 @@ Changed: `apfs_tx_stage_ephemerals` now sets `o_xid` to `tx_xid` and recomputes 
 - [ ] Build, format a disk on the Mac, write a file on NetBSD, then mount on the Mac. The apfs log must show no `nx_checkpoint_load_data` error. This is a hypothesis: the failing check inside `obj_checkpoint_get` is not visible, so it may be a different field.
 - [ ] If macOS still fails on the reaper, dump the disk before the Mac mounts it, and compare the NetBSD reaper block with macOS's byte by byte (`nr_*` fields, flags, size).
 - [ ] Unit test: after a commit, every ephemeral object in the checkpoint range has `o_xid == nx_o.o_xid`, a valid checksum, and `cpm_size` equal to the block size. Add it as a `CPM-XID` check in `apfs_audit.py`.
+
+## `newfs_apfs` rewritten to the macOS layout (2026-12-22)
+
+The formatter wrote a thin container that macOS had no reason to accept: no reaper, no internal pool, no free queues, no extent-reference or snapshot trees, physical block numbers used as object ids, a volume object map flagged as manually managed, and a root directory with a single inode. `format_apfs` in `sbin/newfs_apfs/newfs_apfs.c` now writes what macOS writes (decoded from `~/Downloads/apfs-disk.img`):
+
+- Container: descriptor ring (8, 24 or 100 blocks), data ring, 16-slot pool bitmap ring, internal pool of 3 x (chunks + CIBs) blocks, main area. Ephemeral oids 1024 (space manager), 1025 (reaper), 1027 and 1029 (empty free-queue trees); the volume is virtual oid 1026 and its root tree is 1028. Container superblock type `0x80000001`, incompat `2`, `nx_ephemeral_info[0]` `0x800040001`, `nx_max_file_systems` from the size, UUIDs in network byte order.
+- Space manager: chunk-info blocks and the chunk 0 bitmap in the pool, no bitmap for all-free chunks, ring state at offsets 2520 to 2568.
+- Volume: case-insensitive (incompat 1), features 2, wrapped crypto state as macOS writes it, extent-reference and snapshot trees (physical, empty), volume object map flags 0, `formatted_by` and `modified_by[0]`, `apfs_cloneinfo_id_epoch` 16, fields at 1040 to 1068 copied in shape.
+- Root tree: directory records `root` and `private-dir` under parent 1 (hash and key bytes identical to macOS's), inodes 2 and 3 with the name field.
+- GPT: GUIDs are written in the on-disk mixed-endian order, the volume name is checked before any write, and `apfs_audit.py` had the GPT type GUID in the wrong byte order (fixed).
+- Tests: `tests/sbin/newfs_apfs/t_newfs_apfs.sh` was written for the old non-GPT format and is rewritten for the GPT layout. It was run through a stand-in for `atf-sh` on a Linux host (15 of 15 pass); it has not been run under real ATF.
+
+Checked here: the host build of the formatter on images from 265 blocks to 20 GB (two CIBs); `apfs_audit.py` reports every block accounted for at each size; `sgdisk -v` finds no GPT problems; the root records and crypto state are byte-identical to macOS's; the driver's checkpoint-map and iterator checks accept the layout when read.
+
+- [ ] Format a disk with the new `newfs_apfs` on NetBSD, then on the Mac run `sudo fsck_apfs -n /dev/rdiskNsM` and `apfs_mac_test.sh` on a dump. This is the only real test of "usable on macOS"; nothing here has been seen by macOS.
+- [ ] Mount the new disk on NetBSD read-write, create and write a file, unmount, run `apfs_audit.py`, then mount it on the Mac. The first NetBSD commit walks the empty free-queue trees and the pool ring; that path has not been run on a formatter-made disk.
+- [ ] Unverified guesses: `apfs_fs_alloc_count` and `total_blocks_alloced` are set to 6 (the volume's own blocks); `nx_newest_mounted_version` is left 0; the container is formatted at XID 1 where macOS ends its format at XID 2; `apfs_next_doc_id` is 3 and `write_generation_counter` is 1. Compare them with a fresh macOS format and with `fsck_apfs` output.
+- [ ] Ring and pool sizes are an approximation of macOS's (data ring blocks/256 clamped to 32..16384, pool 3 x (chunks + CIBs)). macOS's own rule for the data ring is unknown; it gave 1892 blocks on a 2 GB disk and 9488 on a 14.5 GB one.
+- [ ] No EFI system partition is created. I believe macOS mounts an external APFS partition without one, but I have not tested it; a disk formatted by Disk Utility has one.
+- [ ] Case-sensitive volumes (there is no option for them) and containers larger than about 3 TiB (they need a chunk-info address block tier) are not supported.
+- [ ] Unit test in C for the formatter's layout (`compute_layout`) and node builder: free-space fields add up, key and value areas do not overlap, and every checksum is valid.

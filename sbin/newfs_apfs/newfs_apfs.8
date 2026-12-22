@@ -1,6 +1,6 @@
 .\"	$NetBSD$
 .\"
-.Dd December 6, 2026
+.Dd December 22, 2026
 .Dt NEWFS_APFS 8
 .Os
 .Sh NAME
@@ -29,11 +29,14 @@ If not specified, "Untitled" is used.
 .El
 .Pp
 This implementation creates a 4 KiB-block, single-volume APFS container.
-The volume is unencrypted and unsealed.
+The volume is unencrypted, unsealed and case-insensitive, which is the
+default that macOS uses.
 The container uses the largest whole number of 4 KiB blocks that fits in the
 APFS partition. Any remainder smaller than 4 KiB is ignored.
-Multi-volume, encrypted, sealed, and other block-size configurations are not
-supported. The maximum size is limited by the Space Manager CIB address table.
+Multi-volume, encrypted, sealed, case-sensitive and other block-size
+configurations are not supported. The maximum size is limited by the Space
+Manager chunk-info block address table, which is about 3 TiB.
+The volume name is checked before anything is written to the target.
 .Pp
 The container is always written inside an APFS partition described by a GUID
 Partition Table (GPT). See the
@@ -46,6 +49,34 @@ Only run
 .Nm
 on a target whose contents may be destroyed. An I/O error can leave the target
 unmountable.
+.Sh CONTAINER LAYOUT
+The container is laid out the way macOS lays out a container that it formats
+itself, so that macOS can mount it and so that the NetBSD APFS driver can
+keep writing to it.
+In block order, a container holds:
+.Bl -bullet
+.It
+block 0, a copy of the container superblock;
+.It
+the checkpoint descriptor ring (8, 24 or 100 blocks, depending on the size of
+the container), which holds the first checkpoint map and container superblock;
+.It
+the checkpoint data ring, which holds the checkpoint's ephemeral objects: the
+Space Manager, the reaper and the two free queue trees;
+.It
+the internal pool bitmap ring (16 copies of the pool bitmap) and the internal
+pool, which holds the Space Manager's chunk-info blocks and chunk bitmaps;
+.It
+the main area, which holds the container and volume object maps, the volume
+superblock, and the root, extent reference and snapshot metadata trees of
+the volume.
+.El
+.Pp
+The volume superblock and the file system tree root are virtual objects with
+object identifiers 1026 and 1028, found through the object maps.
+The file system tree starts with the root directory (inode 2) and the
+private directory (inode 3), and the two directory records that name them.
+UUIDs are stored in network byte order, as macOS stores them.
 .Sh PARTITION TABLE
 .Nm
 inspects the first two sectors of the target before writing anything:
