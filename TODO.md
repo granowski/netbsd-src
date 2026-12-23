@@ -294,3 +294,28 @@ Result and evidence: `documentations/macos-compat-testing.md`, section "Result o
 - [ ] Nodes edited in place (parent child-pointer swaps) inherit the table of the copied node; nodes written by the old driver keep their old tables until rewritten. Decide whether to rewrite them at mount.
 - [ ] `apfs_audit.py` does not walk the snapshot metadata tree or snapshot extents. On a macOS-written disk `fsck_apfs` reports under-allocation at blocks 2000 (old volume superblock) and 3300 that the audit misses. Add the walk, and check whether the 3 over-allocated blocks macOS itself leaves (2005, 2021 to 2022 on that disk) should be reported as a note rather than a LEAK.
 - [x] `apfs_mac_test.sh` mounted the Mac's own volume when the image's container failed to load (`Container ERROR -69808`). Fixed; the script now reports no volume.
+
+## Mac run 2026-12-23 (second): container still rejected after the table fix
+
+Evidence and offline comparison: `documentations/macos-compat-testing.md`, section "Second Mac run". Disk copy: `~/apfs-compat/sdc-2g-xid3-stageC.img`. All lint rules pass, every block is accounted for, node bookkeeping matches macOS; no new structural fault found offline.
+
+- [ ] Run `apfs_mac_test.sh -n run` on the saved image and send `fsck.txt` and the `apfs` log. The first `fsck_apfs` error names the next fault. Do not guess further until then.
+- [ ] Format a zeroed image with the fixed `newfs_apfs` and run the same test, to rule out the leftover macOS objects in the data ring of a reused disk.
+- [ ] `newfs_apfs` zeroes the descriptor ring but not the checkpoint data ring or the metadata area. Decide whether to zero the data ring (a reused disk keeps checksum-valid objects up to XID 318 there).
+- [ ] Volume counters (`apfs_fs_alloc_count`, `apfs_total_blocks_alloced`, `apfs_num_directories`) on a fresh format are 6, 6 and 0 against macOS's values after use; compare with a macOS-formatted disk at XID 1 to see what macOS writes at format time (no such disk survives; format a new one).
+- [ ] Reaper at format time has no reap list entry and `nr_xid` 0; macOS checkpoints have `nr_xid` equal to a past XID. Compare with a fresh macOS format.
+
+## Mac run 2026-12-23 (third): container loads; longest key and stale omap records (fixed, not run in a kernel or on a Mac)
+
+Evidence and analysis: `documentations/macos-compat-testing.md`, section "Third Mac run". `fsck_apfs -n` now accepts the container, space manager and object maps and reports two volume faults: `bt_longest_key (expected 25, actual 24)` in the fsroot, and under-allocated blocks 0x7b8 and 0x7bb (old volume superblock and file tree root, still referenced by XID 1 object map records after the driver freed them).
+
+Changed: `apfs_btree_info_note` (root `bt_longest_key`/`bt_longest_val` only grow, in `apfs_btree_insert_record` and `apfs_btree_root_adjust_key`), `apfs_omap_prune_old` (called by `apfs_omap_update`), a 64-bit key count update in the physical-tree parent path. Tests: `tests/fs/apfs/run_t_omap_prune.sh`, audit self-test, audit rules `BTN-INFO` and `OMAP-STALE`.
+
+- [ ] Rebuild the kernel, format a fresh disk with `newfs_apfs`, mount, create a file, unmount, dump, then run `apfs_audit.py` (no `BTN-INFO`, no `OMAP-STALE`, every block accounted for) and `apfs_mac_test.sh -n run` on the Mac.
+- [ ] Prune only runs when an omap has no snapshots. A macOS volume with snapshots keeps every record; check what the driver does to such an omap, and that old versions it still needs for a snapshot are not freed.
+- [ ] Records already left by the old driver are pruned only when the same object is updated again. Objects that are never updated keep nothing stale, but a disk written by the old driver keeps its stale records for oids the new commit does not touch. Decide whether to prune at mount.
+- [ ] `apfs_omap_prune_old` removes one record per tree update (each removal copies the tree path and queues the old nodes). Measure the cost on an omap with many old records, and check the free-queue spill list handles the extra frees.
+- [ ] The test cuts the helpers out of the driver and mocks the B-tree. Add a test of the whole omap path (`apfs_btree_remove_record` of a record in a multi-node physical tree) when a B-tree host harness exists.
+- [ ] `bt_longest_val` is raised to the longest value written. `fsck_apfs` did not yet check it (it stops at the first error): confirm macOS agrees with "longest ever stored".
+- [ ] `apfs_audit.py` still misses the old volume superblock block 2000 that `fsck_apfs` called under-allocated on the macOS-formatted disk; block 3300 is now found by `OMAP-STALE`.
+- [ ] Deletes do not lower `bt_longest_key` (spec: longest ever stored). Check against a macOS tree after a delete.

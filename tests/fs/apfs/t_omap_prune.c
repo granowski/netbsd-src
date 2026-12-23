@@ -1,0 +1,226 @@
+/*	$NetBSD$	*/
+
+/*
+ * Host-side test of two small helpers of the APFS driver:
+ *
+ *  - apfs_omap_prune_old: after a new object-map record is inserted, the
+ *    records of older XIDs for the same object are removed. The driver frees
+ *    the block of every replaced object version, so a record left behind
+ *    points at a free block, and fsck_apfs reports "underallocation
+ *    detected" (seen on a NetBSD-written disk: oid 1026 at XID 1 -> block
+ *    1976, oid 1028 at XID 1 -> block 1979).
+ *  - apfs_btree_info_note: the longest key and value of a root only grow
+ *    (fsck_apfs: "invalid btn_btree.bt_longest_key (expected 25, actual 24)").
+ *
+ * run_t_omap_prune.sh cuts the code out of sys/fs/apfs/apfs_subr.c (between
+ * the APFS_OMP_* markers); this file includes the result. The B-tree is
+ * replaced by a sorted array with the same search rule (the record at or
+ * below the key) and an exact remove.
+ */
+
+#include "hoststub.h"
+#include "../../../sys/fs/apfs/apfs.h"
+
+static int failures;
+static int checks;
+
+#define CHECK(cond) do {						\
+	checks++;							\
+	if (!(cond)) {							\
+		failures++;						\
+		printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);	\
+	}								\
+} while (0)
+
+struct rec {
+	uint64_t oid, xid, paddr;
+};
+
+static struct rec tree[64];
+static unsigned ntree;
+static int fail_remove_after;	/* remove fails once this many succeeded */
+static int removed;
+
+static void
+tree_reset(void)
+{
+	ntree = 0;
+	fail_remove_after = -1;
+	removed = 0;
+}
+
+static void
+tree_add(uint64_t oid, uint64_t xid, uint64_t paddr)
+{
+	unsigned i = ntree++;
+
+	while (i > 0 && (tree[i - 1].oid > oid ||
+	    (tree[i - 1].oid == oid && tree[i - 1].xid > xid))) {
+		tree[i] = tree[i - 1];
+		i--;
+	}
+	tree[i].oid = oid;
+	tree[i].xid = xid;
+	tree[i].paddr = paddr;
+}
+
+/* The record at or below the key; ENOENT when there is none. */
+int
+apfs_btree_search(struct apfsmount *amp, oid_t omap_oid, oid_t tree_oid,
+    void *key, size_t key_len, void *val, size_t val_size, void *found_key,
+    size_t found_key_size, size_t *found_val_size)
+{
+	omap_key_t *k = key;
+	omap_key_t *fk = found_key;
+	omap_val_t *fv = val;
+	uint64_t oid = le64toh(k->ok_oid), xid = le64toh(k->ok_xid);
+	int best = -1;
+
+	(void)amp; (void)omap_oid; (void)tree_oid; (void)key_len;
+	(void)val_size; (void)found_key_size; (void)found_val_size;
+	for (unsigned i = 0; i < ntree; i++) {
+		if (tree[i].oid < oid ||
+		    (tree[i].oid == oid && tree[i].xid <= xid))
+			best = (int)i;
+	}
+	if (best < 0)
+		return ENOENT;
+	fk->ok_oid = htole64(tree[best].oid);
+	fk->ok_xid = htole64(tree[best].xid);
+	memset(fv, 0, sizeof(*fv));
+	fv->ov_paddr = htole64(tree[best].paddr);
+	return 0;
+}
+
+int
+apfs_btree_remove_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
+    const void *key, size_t key_len)
+{
+	const omap_key_t *k = key;
+	uint64_t oid = le64toh(k->ok_oid), xid = le64toh(k->ok_xid);
+
+	(void)tx; (void)omap_oid; (void)tree_oid; (void)key_len;
+	if (fail_remove_after >= 0 && removed >= fail_remove_after)
+		return EIO;
+	for (unsigned i = 0; i < ntree; i++) {
+		if (tree[i].oid == oid && tree[i].xid == xid) {
+			memmove(&tree[i], &tree[i + 1],
+			    (ntree - i - 1) * sizeof(tree[0]));
+			ntree--;
+			removed++;
+			return 0;
+		}
+	}
+	return ENOENT;
+}
+
+#include "omp.inc"
+
+static bool
+has(uint64_t oid, uint64_t xid)
+{
+	for (unsigned i = 0; i < ntree; i++)
+		if (tree[i].oid == oid && tree[i].xid == xid)
+			return true;
+	return false;
+}
+
+int
+main(void)
+{
+	struct apfsmount amp;
+	apfs_tx_t tx;
+	oid_t root = 1999;
+	btree_info_t info;
+
+	memset(&amp, 0, sizeof(amp));
+	memset(&tx, 0, sizeof(tx));
+	tx.tx_amp = &amp;
+
+	/*
+	 * The XID 3 object map of a NetBSD-formatted disk, after the commit
+	 * inserted its new records: only the newest record of each object may
+	 * stay.
+	 */
+	tree_reset();
+	tx.tx_xid = 3;
+	tree_add(1028, 1, 1979);
+	tree_add(1028, 2, 1991);
+	tree_add(1028, 3, 1998);
+	tree_add(1026, 1, 1976);
+	tree_add(1026, 2, 1994);
+	tree_add(1026, 3, 2004);
+	CHECK(apfs_omap_prune_old(&tx, &root, 1028) == 0);
+	CHECK(!has(1028, 1) && !has(1028, 2) && has(1028, 3));
+	CHECK(removed == 2);
+	/* Other objects are not touched. */
+	CHECK(has(1026, 1) && has(1026, 2) && has(1026, 3));
+	CHECK(apfs_omap_prune_old(&tx, &root, 1026) == 0);
+	CHECK(!has(1026, 1) && !has(1026, 2) && has(1026, 3));
+	CHECK(ntree == 2);
+
+	/* Pruning again changes nothing. */
+	CHECK(apfs_omap_prune_old(&tx, &root, 1028) == 0);
+	CHECK(removed == 4 && ntree == 2);
+
+	/* A neighbouring oid below and above stays. */
+	tree_reset();
+	tx.tx_xid = 5;
+	tree_add(1027, 1, 100);
+	tree_add(1028, 2, 200);
+	tree_add(1028, 5, 300);
+	tree_add(1029, 1, 400);
+	CHECK(apfs_omap_prune_old(&tx, &root, 1028) == 0);
+	CHECK(has(1027, 1) && has(1029, 1) && has(1028, 5) && !has(1028, 2));
+
+	/* An object with only its new record has nothing to prune. */
+	tree_reset();
+	tx.tx_xid = 2;
+	tree_add(1030, 2, 500);
+	CHECK(apfs_omap_prune_old(&tx, &root, 1030) == 0);
+	CHECK(removed == 0 && ntree == 1);
+
+	/* Nothing precedes XID 1. */
+	tree_reset();
+	tx.tx_xid = 1;
+	tree_add(1030, 1, 500);
+	CHECK(apfs_omap_prune_old(&tx, &root, 1030) == 0 && ntree == 1);
+
+	/* A record of a later XID is never removed. */
+	tree_reset();
+	tx.tx_xid = 3;
+	tree_add(1028, 2, 1991);
+	tree_add(1028, 3, 1998);
+	tree_add(1028, 4, 2001);
+	CHECK(apfs_omap_prune_old(&tx, &root, 1028) == 0);
+	CHECK(!has(1028, 2) && has(1028, 3) && has(1028, 4));
+
+	/* A failing remove is returned, and nothing more is removed. */
+	tree_reset();
+	tx.tx_xid = 4;
+	tree_add(1028, 1, 10);
+	tree_add(1028, 2, 20);
+	tree_add(1028, 4, 40);
+	fail_remove_after = 1;
+	CHECK(apfs_omap_prune_old(&tx, &root, 1028) == EIO);
+	CHECK(removed == 1 && ntree == 2 && has(1028, 4));
+
+	/* The longest key and value only grow. */
+	memset(&info, 0, sizeof(info));
+	info.bt_longest_key = htole32(24);
+	info.bt_longest_val = htole32(116);
+	apfs_btree_info_note(&info, 25, 160);
+	CHECK(le32toh(info.bt_longest_key) == 25);
+	CHECK(le32toh(info.bt_longest_val) == 160);
+	apfs_btree_info_note(&info, 17, 18);
+	CHECK(le32toh(info.bt_longest_key) == 25);
+	CHECK(le32toh(info.bt_longest_val) == 160);
+	apfs_btree_info_note(&info, 25, 160);
+	CHECK(le32toh(info.bt_longest_key) == 25);
+	apfs_btree_info_note(&info, 26, 0);
+	CHECK(le32toh(info.bt_longest_key) == 26);
+	CHECK(le32toh(info.bt_longest_val) == 160);
+
+	printf("%d checks, %d failure(s)\n", checks, failures);
+	return failures ? 1 : 0;
+}

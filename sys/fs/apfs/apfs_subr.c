@@ -2830,15 +2830,34 @@ apfs_btree_free_path_nodes(apfs_tx_t *tx, const apfs_btree_path_t *path,
 	return 0;
 }
 
+/* APFS_OMP_BEGIN: cut out and tested by tests/fs/apfs/run_t_omap_prune.sh */
+/*
+ * Raise the longest key and value recorded in a root's btree_info. The spec
+ * defines them as the longest ever stored, so they never shrink; fsck_apfs
+ * rejects a root whose longest key is shorter than a key in the tree
+ * ("invalid btn_btree.bt_longest_key").
+ */
+static void
+apfs_btree_info_note(btree_info_t *info, size_t key_len, size_t val_len)
+{
+	if (key_len > le32toh(info->bt_longest_key))
+		info->bt_longest_key = htole32((uint32_t)key_len);
+	if (val_len > le32toh(info->bt_longest_val))
+		info->bt_longest_val = htole32((uint32_t)val_len);
+}
+/* APFS_OMP_END */
+
 /*
  * A leaf below the root of an object-map-mapped tree is republished through
  * the object map alone, so the root's btree_info key count is not touched.
  * Copy the root to a new block with the key count changed by delta (+1 for
- * an insert, -1 for a delete) and publish it at the transaction XID.
+ * an insert, -1 for a delete) and publish it at the transaction XID. The
+ * longest key and value are raised to the sizes given.
  */
 static int
 apfs_btree_root_adjust_key(apfs_tx_t *tx, oid_t omap_oid, uint32_t tree_flags,
-    oid_t root_oid, apfs_paddr_t root_paddr, int delta)
+    oid_t root_oid, apfs_paddr_t root_paddr, int delta, size_t key_len,
+    size_t val_len)
 {
 	uint64_t keys;
 	struct apfsmount *amp = tx->tx_amp;
@@ -2874,6 +2893,7 @@ apfs_btree_root_adjust_key(apfs_tx_t *tx, oid_t omap_oid, uint32_t tree_flags,
 	else
 		keys += 1;
 	rinfo->bt_key_count = htole64(keys);
+	apfs_btree_info_note(rinfo, key_len, val_len);
 	type = le32toh(node->btn_o.o_type);
 	subtype = le32toh(node->btn_o.o_subtype);
 	apfs_obj_init(&node->btn_o, root_oid, tx->tx_xid, type, subtype);
@@ -2939,6 +2959,7 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 			}
 			memcpy(&info, (char *)node + amp->am_block_size - sizeof(info), sizeof(info));
 			tree_flags = le32toh(info.bt_flags);
+			apfs_btree_info_note(&info, key_len, val_len);
 		}
 
 		path.bp_entries[path.bp_depth].pe_paddr = curr_paddr;
@@ -3118,7 +3139,8 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 			if (leaf_depth > 0 && !is_replace)
 				error = apfs_btree_root_adjust_key(tx, omap_oid,
 				    tree_flags, path.bp_entries[0].pe_oid,
-				    path.bp_entries[0].pe_paddr, 1);
+				    path.bp_entries[0].pe_paddr, 1, key_len,
+				    val_len);
 			return error;
 		}
 
@@ -3177,7 +3199,8 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 			if (p_flags & BTNODE_ROOT) {
 				btree_info_t *p_info = (btree_info_t *)((char *)new_parent + amp->am_block_size - sizeof(btree_info_t));
 				if (!is_replace)
-					p_info->bt_key_count = htole32(le32toh(p_info->bt_key_count) + 1);
+					p_info->bt_key_count = htole64(le64toh(p_info->bt_key_count) + 1);
+				apfs_btree_info_note(p_info, key_len, val_len);
 			}
 
 			parent_type = (parent_type & ~OBJECT_TYPE_MASK) |
@@ -3890,7 +3913,7 @@ apfs_btree_remove_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 		if (leaf_depth > 0) {
 			error = apfs_btree_root_adjust_key(tx, omap_oid,
 			    tree_flags, path.bp_entries[0].pe_oid,
-			    path.bp_entries[0].pe_paddr, -1);
+			    path.bp_entries[0].pe_paddr, -1, 0, 0);
 			if (error != 0)
 				return error;
 		}
@@ -4051,6 +4074,46 @@ apfs_tx_stage_omap(apfs_tx_t *tx, oid_t oid, apfs_paddr_t paddr)
 	return 0;
 }
 
+/* APFS_OMP_BEGIN */
+/*
+ * Remove the records of an older XID for an object from an omap tree. The
+ * driver queues the block of every replaced object version for freeing, so a
+ * record left behind would point at a freed block, which fsck_apfs reports as
+ * "underallocation detected". Without snapshots nothing reads an older
+ * version through this omap: an older checkpoint has its own omap copy. Only
+ * call this for an omap that has no snapshots.
+ */
+static int
+apfs_omap_prune_old(apfs_tx_t *tx, oid_t *tree_oid, oid_t oid)
+{
+	struct apfsmount *amp = tx->tx_amp;
+	omap_key_t key, found_key;
+	omap_val_t found_val;
+	int error;
+
+	if (tx->tx_xid <= 1)
+		return 0;
+	for (;;) {
+		key.ok_oid = htole64(oid);
+		key.ok_xid = htole64(tx->tx_xid - 1);
+		error = apfs_btree_search(amp, 0, *tree_oid, &key, sizeof(key),
+		    &found_val, sizeof(found_val), &found_key,
+		    sizeof(found_key), NULL);
+		if (error == ENOENT)
+			return 0;
+		if (error != 0)
+			return error;
+		if (le64toh(found_key.ok_oid) != oid ||
+		    le64toh(found_key.ok_xid) >= tx->tx_xid)
+			return 0;
+		error = apfs_btree_remove_record(tx, 0, tree_oid, &found_key,
+		    sizeof(found_key));
+		if (error != 0)
+			return error;
+	}
+}
+/* APFS_OMP_END */
+
 int
 apfs_omap_update(apfs_tx_t *tx, oid_t omap_oid, oid_t oid,
     apfs_paddr_t paddr)
@@ -4064,7 +4127,7 @@ apfs_omap_update(apfs_tx_t *tx, oid_t omap_oid, oid_t oid,
 	apfs_paddr_t omap_paddr, new_omap_paddr, cont_paddr;
 	oid_t tree_oid, cont_oid, new_omap_oid;
 	uint32_t object_type, object_subtype;
-	bool is_container, reuse;
+	bool is_container, reuse, has_snaps;
 	int error;
 
 	if (tx == NULL || tx->tx_amp == NULL ||
@@ -4110,6 +4173,8 @@ apfs_omap_update(apfs_tx_t *tx, oid_t omap_oid, oid_t oid,
 		return EINVAL;
 	}
 	tree_oid = le64toh(omap->omap_tree_oid);
+	has_snaps = le32toh(omap->omap_snap_count) != 0 ||
+	    le64toh(omap->omap_snapshot_tree_oid) != 0;
 	object_type = le32toh(omap->omap_o.o_type);
 	object_subtype = le32toh(omap->omap_o.o_subtype);
 	if (tree_oid == 0) {
@@ -4143,6 +4208,16 @@ apfs_omap_update(apfs_tx_t *tx, oid_t omap_oid, oid_t oid,
 	    sizeof(key), &val, sizeof(val));
 	if (error != 0)
 		goto out;
+	if (!has_snaps) {
+		error = apfs_omap_prune_old(tx, &tree_oid, oid);
+		if (error != 0) {
+			printf("apfs: DATA NOT WRITTEN: omap_update xid=0x%llx "
+			    "oid=%llu cannot prune old records error=%d\n",
+			    (unsigned long long)tx->tx_xid,
+			    (unsigned long long)oid, error);
+			goto out;
+		}
+	}
 	APFS_TRACE("omap_update xid=0x%llx omap_oid=%llu oid=%llu paddr=%lld tree_oid=%llu\n",
 	    (unsigned long long)tx->tx_xid, (unsigned long long)omap_oid,
 	    (unsigned long long)oid, (long long)paddr, (unsigned long long)tree_oid);

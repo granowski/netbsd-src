@@ -212,6 +212,38 @@ def lint_fq_trees(sm):
     return e
 
 
+def check_tree_info(trees):
+    """BTN-INFO: errors for tree roots whose btree_info records a longest key
+    or value shorter than one the tree holds. The spec defines them as the
+    longest ever stored; fsck_apfs 12.7.6 reports \"invalid
+    btn_btree.bt_longest_key (expected 25, actual 24)\" for the first.
+    trees holds (owner, root paddr, recorded key, longest key, recorded value,
+    longest value). A longer record than the live maximum is legal."""
+    e = []
+    for owner, p, rk, mk, rv, mv in trees:
+        if rk < mk:
+            e.append("%s: root at block %d records longest key %d, the tree "
+                     "holds a key of %d bytes" % (owner, p, rk, mk))
+        if rv < mv:
+            e.append("%s: root at block %d records longest value %d, the "
+                     "tree holds a value of %d bytes" % (owner, p, rv, mv))
+    return e
+
+
+def check_omap_stale(stale, fl):
+    """OMAP-STALE: errors for superseded object-map records whose block is
+    free in the bitmap. The driver frees every replaced object version, so a
+    record left behind points at a free block; fsck_apfs reports
+    \"underallocation detected\" for it. stale holds (owner, oid, xid, paddr);
+    fl is the per-block flag array."""
+    e = []
+    for owner, oid, xid, paddr in stale:
+        if paddr < len(fl) and not fl[paddr] & (F_ALLOC | F_RESV):
+            e.append("%s object map: oid %d at xid %d maps to block %d, which "
+                     "is free" % (owner, oid, xid, paddr))
+    return e
+
+
 def lint_node_tables(nodes, bs):
     """BTN-TABLE: errors for tree nodes whose table of contents is smaller
     than macOS reserves. nodes holds (owner, paddr, flags, nkeys, table_len,
@@ -353,6 +385,8 @@ class Audit:
     def __init__(self, img, want_xid=None, verbose=False, lint=False):
         self.lint = lint
         self.node_log = []
+        self.tree_info = []
+        self.omap_stale = []
         self.img = img
         self.want_xid = want_xid
         self.verbose = verbose
@@ -515,6 +549,8 @@ class Audit:
             raise AuditError("%s: block %d is not a tree root" %
                              (owner, root_paddr))
         info = (u32(b, self.bs - 40 + 8), u32(b, self.bs - 40 + 12))
+        rec_lk, rec_lv = u32(b, self.bs - 40 + 16), u32(b, self.bs - 40 + 20)
+        max_k = max_v = 0
         stack = [root_paddr]
         seen = set()
         while stack:
@@ -535,6 +571,8 @@ class Audit:
                                   u16(b, 46), info))
             if flags & 2:
                 for k, v in ents:
+                    max_k = max(max_k, len(k))
+                    max_v = max(max_v, len(v))
                     on_leaf(k, v)
             else:
                 for k, v in ents:
@@ -544,6 +582,8 @@ class Audit:
                                      "resolve" % (owner, u64(v, 0), p))
                         continue
                     stack.append(child)
+        self.tree_info.append((owner, root_paddr, rec_lk, max_k, rec_lv,
+                               max_v))
 
     def load_omap(self, omap_paddr, owner):
         """Return {oid: (xid, paddr, size)} of the live mappings."""
@@ -566,7 +606,9 @@ class Audit:
             if cur is not None:
                 stale[0] += 1
                 if cur[0] > xid:
+                    self.omap_stale.append((owner, oid, xid, paddr))
                     return
+                self.omap_stale.append((owner, oid, cur[0], cur[1]))
             entries[oid] = (xid, paddr, size, flags)
 
         self.walk(tree, lambda oid: oid, "%s omap" % owner, leaf)
@@ -895,6 +937,10 @@ class Audit:
             self.audit_volume(i, container_omap[oid][1])
         for oid, (typ, sub, size, paddr) in self.cpm.items():
             self.mark(paddr, ceil_div(size, self.bs), F_REACH)
+        for text in check_tree_info(self.tree_info):
+            self.problem("BTN-INFO " + text)
+        for text in check_omap_stale(self.omap_stale, self.fl):
+            self.problem("OMAP-STALE " + text)
         orphans = [oid for oid in self.cpm if oid not in self.eph_used]
         for oid in sorted(orphans):
             typ, sub, size, paddr = self.cpm[oid]
@@ -1396,6 +1442,27 @@ def selftest():
                                4096)) == 1,
           "lint: a variable-size node with under 64 bytes of table is "
           "flagged")
+    # BTN-INFO fixtures: the fsroot of the stage C image (fsck_apfs 12.7.6:
+    # "invalid btn_btree.bt_longest_key (expected 25, actual 24)").
+    check(len(check_tree_info([("fs", 2001, 24, 25, 116, 160)])) == 2,
+          "btn-info: a root with a short longest key and value is flagged")
+    check(check_tree_info([("fs", 2001, 25, 25, 160, 160),
+                           ("omap", 5, 16, 16, 16, 16),
+                           ("fs", 9, 40, 25, 200, 160)]) == [],
+          "btn-info: equal or longer records pass")
+    # OMAP-STALE fixtures: oid 1026 at XID 1 -> block 1976 and oid 1028 at
+    # XID 1 -> block 1979, freed by the driver, with their records kept.
+    fl = bytearray(3000)
+    fl[1991] = F_ALLOC
+    fl[2004] = F_ALLOC
+    fl[7] = F_RESV
+    stale = [("container", 1026, 1, 1976), ("volume 0", 1028, 1, 1979),
+             ("volume 0", 1028, 2, 1991), ("volume 0", 1028, 9, 7)]
+    res = check_omap_stale(stale, fl)
+    check(len(res) == 2 and "1976" in res[0] and "1979" in res[1],
+          "omap-stale: records that map to free blocks are flagged")
+    check(check_omap_stale([("volume 0", 1, 1, 5000)], fl) == [],
+          "omap-stale: a block beyond the flag array is not flagged")
     print("%d failure(s)" % fails)
     return 1 if fails else 0
 
