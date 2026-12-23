@@ -53,9 +53,15 @@ struct genfs_node { int gn_dummy; };
 static inline void *
 kmem_zalloc(size_t size, int flags)
 {
-	void *p = calloc(1, size);
+	void *p;
 
 	(void)flags;
+	/* The kernel asserts on a zero-size kmem request. */
+	if (size == 0) {
+		fprintf(stderr, "kmem_alloc(0): the kernel would panic\n");
+		abort();
+	}
+	p = calloc(1, size);
 	if (p == NULL)
 		abort();
 	return p;
@@ -64,7 +70,10 @@ kmem_zalloc(size_t size, int flags)
 static inline void
 kmem_free(void *p, size_t size)
 {
-	(void)size;
+	if (size == 0) {
+		fprintf(stderr, "kmem_free(size 0): the kernel would panic\n");
+		abort();
+	}
 	free(p);
 }
 

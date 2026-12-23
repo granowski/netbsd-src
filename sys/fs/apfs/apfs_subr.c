@@ -2780,20 +2780,6 @@ apfs_btree_write_node_entries(struct apfsmount *amp, void *node_buf, uint16_t fl
 }
 /* APFS_BTN_END */
 
-static void
-apfs_btree_free_entry_refs(struct apfs_btree_entry_ref *entries, uint32_t count)
-{
-	if (entries == NULL)
-		return;
-	for (uint32_t k = 0; k < count; k++) {
-		if (entries[k].key != NULL && entries[k].key_len > 0)
-			kmem_free(entries[k].key, entries[k].key_len);
-		if (entries[k].val != NULL && entries[k].val_len > 0)
-			kmem_free(entries[k].val, entries[k].val_len);
-	}
-	kmem_free(entries, sizeof(*entries) * count);
-}
-
 /*
  * Queue a tree node block that a copy-on-write update replaced. The block
  * still belongs to the previous checkpoint, so the space manager releases it
@@ -2832,6 +2818,35 @@ apfs_btree_free_path_nodes(apfs_tx_t *tx, const apfs_btree_path_t *path,
 
 /* APFS_OMP_BEGIN: cut out and tested by tests/fs/apfs/run_t_omap_prune.sh */
 /*
+ * The entry array of a node rewrite. A node that loses its last record has
+ * no entries, and kmem_alloc and kmem_free must never be given a size of
+ * zero (the kernel asserts on it), so an empty array is NULL. Every user
+ * of the array already accepts NULL for a count of zero.
+ */
+static struct apfs_btree_entry_ref *
+apfs_btree_entries_alloc(uint32_t count)
+{
+	if (count == 0)
+		return NULL;
+	return kmem_alloc(sizeof(struct apfs_btree_entry_ref) * count,
+	    KM_SLEEP);
+}
+
+static void
+apfs_btree_free_entry_refs(struct apfs_btree_entry_ref *entries, uint32_t count)
+{
+	if (entries == NULL)
+		return;
+	for (uint32_t k = 0; k < count; k++) {
+		if (entries[k].key != NULL && entries[k].key_len > 0)
+			kmem_free(entries[k].key, entries[k].key_len);
+		if (entries[k].val != NULL && entries[k].val_len > 0)
+			kmem_free(entries[k].val, entries[k].val_len);
+	}
+	kmem_free(entries, sizeof(*entries) * count);
+}
+
+/*
  * Raise the longest key and value recorded in a root's btree_info. The spec
  * defines them as the longest ever stored, so they never shrink; fsck_apfs
  * rejects a root whose longest key is shorter than a key in the tree
@@ -2844,6 +2859,24 @@ apfs_btree_info_note(btree_info_t *info, size_t key_len, size_t val_len)
 		info->bt_longest_key = htole32((uint32_t)key_len);
 	if (val_len > le32toh(info->bt_longest_val))
 		info->bt_longest_val = htole32((uint32_t)val_len);
+}
+
+/*
+ * The oid for a rewritten tree node. A node of an object-map-mapped tree
+ * keeps its virtual oid. A node of a physical tree (the object map tree
+ * itself) is named by the block it lives in, and macOS rejects the
+ * container ("wrong object - wanted oid X ... got oid Y") when the oid in
+ * the header differs from the address the node was read from. Every
+ * copy-on-write rewrite moves a node, so it must be re-stamped.
+ */
+static oid_t
+apfs_btree_node_oid(uint32_t tree_flags, oid_t omap_oid, oid_t tree_oid,
+    oid_t virt_oid, apfs_paddr_t paddr)
+{
+	if ((tree_flags & BTREE_PHYSICAL) == 0 && omap_oid != 0 &&
+	    tree_oid != omap_oid)
+		return virt_oid;
+	return (oid_t)paddr;
 }
 /* APFS_OMP_END */
 
@@ -3113,11 +3146,10 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 		btree_node_phys_t *new_leaf = (btree_node_phys_t *)new_bp->b_data;
 		leaf_type = (leaf_type & ~OBJECT_TYPE_MASK) |
 		    ((leaf_flags & BTNODE_ROOT) ? OBJ_BTREE : OBJ_BTREE_NODE);
-		/* A physical node's oid is its own block address. */
 		apfs_obj_init(&new_leaf->btn_o,
-		    ((tree_flags & BTREE_PHYSICAL) == 0 && omap_oid != 0 &&
-		    *tree_oid != omap_oid) ? leaf_oid : (oid_t)new_leaf_paddr,
-		    tx->tx_xid, leaf_type, leaf_subtype);
+		    apfs_btree_node_oid(tree_flags, omap_oid, *tree_oid,
+		    leaf_oid, new_leaf_paddr), tx->tx_xid, leaf_type,
+		    leaf_subtype);
 		apfs_obj_set_cksum(amp, new_leaf);
 		error = apfs_bwrite(amp, new_leaf_paddr, new_bp);
 		if (error != 0) {
@@ -3840,7 +3872,8 @@ apfs_btree_remove_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 	}
 
 	uint32_t new_nkeys = old_nkeys - 1;
-	struct apfs_btree_entry_ref *all_entries = kmem_alloc(sizeof(*all_entries) * new_nkeys, KM_SLEEP);
+	struct apfs_btree_entry_ref *all_entries =
+	    apfs_btree_entries_alloc(new_nkeys);
 	for (uint32_t i = 0; i < new_nkeys; i++) {
 		uint32_t src_i = (i < del_idx) ? i : i + 1;
 		const void *k_ptr, *v_ptr;
@@ -3895,7 +3928,9 @@ apfs_btree_remove_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 	btree_node_phys_t *new_leaf = (btree_node_phys_t *)new_bp->b_data;
 	leaf_type = (leaf_type & ~OBJECT_TYPE_MASK) |
 	    ((leaf_flags & BTNODE_ROOT) ? OBJ_BTREE : OBJ_BTREE_NODE);
-	apfs_obj_init(&new_leaf->btn_o, leaf_oid, tx->tx_xid, leaf_type, leaf_subtype);
+	apfs_obj_init(&new_leaf->btn_o,
+	    apfs_btree_node_oid(tree_flags, omap_oid, *tree_oid, leaf_oid,
+	    new_leaf_paddr), tx->tx_xid, leaf_type, leaf_subtype);
 	apfs_obj_set_cksum(amp, new_leaf);
 
 	error = apfs_bwrite(amp, new_leaf_paddr, new_bp);

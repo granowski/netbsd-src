@@ -244,6 +244,16 @@ def check_omap_stale(stale, fl):
     return e
 
 
+def check_phys_oid(log):
+    """PHYS-OID: errors for physical objects (object map blocks and the nodes
+    of object map trees) whose header oid differs from the block they were
+    read from. A physical object is named by its address; macOS rejects the
+    container ("wrong object - wanted oid X ... got oid Y", error 92) when
+    they differ. log holds (owner, paddr, header oid)."""
+    return ["%s at block %d has header oid %d" % (owner, paddr, oid)
+            for owner, paddr, oid in log if oid != paddr]
+
+
 def lint_node_tables(nodes, bs):
     """BTN-TABLE: errors for tree nodes whose table of contents is smaller
     than macOS reserves. nodes holds (owner, paddr, flags, nkeys, table_len,
@@ -385,6 +395,7 @@ class Audit:
     def __init__(self, img, want_xid=None, verbose=False, lint=False):
         self.lint = lint
         self.node_log = []
+        self.phys_log = []
         self.tree_info = []
         self.omap_stale = []
         self.img = img
@@ -567,6 +578,8 @@ class Audit:
                 self.claim(p, 1, "%s node" % owner)
                 self.meta_seen.add(p)
             flags, level, ents = parse_node(b, self.bs, info)
+            if owner.endswith(" omap"):
+                self.phys_log.append((owner, p, u64(b, 8)))
             self.node_log.append((owner, p, flags, u32(b, 36), u16(b, 42),
                                   u16(b, 46), info))
             if flags & 2:
@@ -593,6 +606,8 @@ class Audit:
                          (owner, omap_paddr))
         self.claim(omap_paddr, 1, "%s omap" % owner)
         self.meta_seen.add(omap_paddr)
+        self.phys_log.append(("%s omap object" % owner, omap_paddr,
+                              u64(b, 8)))
         tree = u64(b, 48)
         entries = {}
         stale = [0]
@@ -941,6 +956,8 @@ class Audit:
             self.problem("BTN-INFO " + text)
         for text in check_omap_stale(self.omap_stale, self.fl):
             self.problem("OMAP-STALE " + text)
+        for text in check_phys_oid(self.phys_log):
+            self.problem("PHYS-OID " + text)
         orphans = [oid for oid in self.cpm if oid not in self.eph_used]
         for oid in sorted(orphans):
             typ, sub, size, paddr = self.cpm[oid]
@@ -1136,6 +1153,12 @@ class Audit:
         rule("BTN-TABLE", "B-tree nodes reserve a table of contents sized "
              "for a full node (macOS: 448 bytes object map, 576 free "
              "queue); fsck_apfs: invalid btn_table_space", e[:12])
+
+        # PHYS-OID
+        e = check_phys_oid(self.phys_log)
+        rule("PHYS-OID", "physical objects (object map blocks and tree "
+             "nodes) carry their own block address as oid; macOS: wrong "
+             "object - wanted oid X, got oid Y", e[:12])
 
         # CP-ORDER
         idx = u32(self.sb, 144)
@@ -1436,6 +1459,15 @@ def selftest():
                                 ("omap", 2005, 7, 3, 12, 3892, (16, 16))],
                                4096)) == 2,
           "lint: the driver's exact-size tables are flagged")
+    # PHYS-OID fixtures: the failure macOS reported on a driver-written disk,
+    # an object map tree node copied from block 0x3bc9 to 0x3bca that still
+    # said 0x3bc9, and the correct case.
+    check(check_phys_oid([("volume 0 omap", 0x3bc9, 0x3bc9),
+                          ("container omap object", 0x3bbd, 0x3bbd)]) == [],
+          "phys-oid: oid equal to the block address passes")
+    res = check_phys_oid([("volume 0 omap", 0x3bca, 0x3bc9)])
+    check(len(res) == 1 and "15306" in res[0] and "15305" in res[0],
+          "phys-oid: a copied node that kept its old oid is flagged")
     check(lint_node_tables([("omap", 9, 7, 111, 4, 0, (16, 16))], 4096) == [],
           "lint: a full node may give the table room back")
     check(len(lint_node_tables([("fs", 5, 3, 4, 32, 3000, (0, 0))],

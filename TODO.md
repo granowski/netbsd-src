@@ -319,3 +319,31 @@ Changed: `apfs_btree_info_note` (root `bt_longest_key`/`bt_longest_val` only gro
 - [ ] `bt_longest_val` is raised to the longest value written. `fsck_apfs` did not yet check it (it stops at the first error): confirm macOS agrees with "longest ever stored".
 - [ ] `apfs_audit.py` still misses the old volume superblock block 2000 that `fsck_apfs` called under-allocated on the macOS-formatted disk; block 3300 is now found by `OMAP-STALE`.
 - [ ] Deletes do not lower `bt_longest_key` (spec: longest ever stored). Check against a macOS tree after a delete.
+
+## Kernel panic on the first create after `newfs_apfs` (2026-12-23, fixed, not run in a kernel)
+
+Symptom: a fresh `newfs_apfs` disk (250 MB, case-sensitive, still at XID 1 afterwards), then writing `something-larger-than-normal.txt` crashed and rebooted the machine. No panic text or kernel log was available, so the cause is inferred from the code and the disk, not observed. The file name is not the trigger.
+
+Cause: `apfs_omap_update` runs several times in one create. After `apfs_omap_prune_old` (added last session) the volume object map holds one record, the new one. The next `apfs_omap_update` in the same transaction removes that same-XID record before re-inserting it, so `apfs_btree_remove_record` rewrote a node with zero entries and called `kmem_alloc(0)`; `apfs_btree_free_entry_refs` then called `kmem_free(.., 0)`. The kernel asserts on both. Before the pruning the tree kept the XID 1 record, so the removal never emptied the node.
+
+Changed: new `apfs_btree_entries_alloc` (NULL for a count of zero) used by `apfs_btree_remove_record`; the host test stand-ins (`hoststub.h`) now abort on a zero-size `kmem` request like the kernel; `t_omap_prune.c` checks the helpers.
+
+- [ ] Rebuild the kernel, format a fresh disk, create a file with a long name, and confirm there is no panic. If it still panics, send the console panic line and backtrace.
+- [ ] Check that `apfs_btree_insert_record` works on an empty root leaf (the state after the removal), on a real kernel. The host test does not cover it.
+- [ ] `apfs_omap_update` removes and re-inserts the same-XID record on every call in a transaction. Replace this with the equal-key replace of `apfs_btree_insert_record` to save two block copies per call.
+- [ ] Audit every other `kmem_alloc`/`kmem_free` whose size can be zero (for example sizes taken from a record length) and add a host test with the strict stand-ins.
+- [ ] Test the whole omap path on a multi-record physical tree when a B-tree host harness exists.
+
+## macOS rejected XIDs 2 and 3: physical node oid differs from its block (2026-12-23, fixed, not run in a kernel)
+
+Symptom: the disk mounted on macOS, but the file with the 63 character name was missing. `~/Downloads/logstuff.txt` (15.5 GB container, 3,789,686 blocks, volume SIXTEEN): for XID 3 and XID 2 macOS logs `wrong object - wanted oid 0x3bca type 0x40000002:0xb xid 0 - got oid 0x3bc9 type 0x40000002:0xb xid 3` (and 0x3bbe / 0x3bbd for XID 2), then `failed to fix up checkpoint data: 92`, and falls back to XID 1, which is the freshly formatted state. The file name length is not involved. The mount worked only because macOS reloaded the XID 1 checkpoint as an unclean unmount.
+
+Cause (read from the code and the log; the failing disk was not attached, so not seen on disk): `apfs_btree_remove_record` rewrote a node of a physical tree (the object map tree) into a new block but stamped it with the old oid (`leaf_oid`). The object map's `om_tree_oid` points at the new block (0x3bca) while the header says the old one (0x3bc9). The create path now removes and re-inserts a same-XID object map record (`apfs_omap_prune_old`, `apfs_omap_update`), so every create reaches that code. An older image (`sdc2-xid3-stageB.img`, old driver) shows the same shape in unreachable blocks: block 0x3bc3 holds oid 0x3bc0, block 0x3bb9 holds oid 0x3bb7.
+
+Changed: new `apfs_btree_node_oid` (in the host-tested APFS_OMP block of `apfs_subr.c`) used by the insert and the remove paths; the remove path was the only one that did not re-stamp. `tests/fs/apfs/t_omap_prune.c` has 5 new checks, 4 of which fail on the old logic. `apfs_audit.py` has a new `PHYS-OID` problem and lint rule (13 rules now) with self-test fixtures; it is silent on `/dev/sdc`, `/dev/sdd` and the stage B image, none of which has the faulty node in a reachable checkpoint.
+
+- [ ] Rebuild the kernel, format a fresh disk, create a file with a long name, unmount, dump it and run `apfs_audit.py --macos-lint` (expect `PHYS-OID` to pass), then `apfs_mac_test.sh -f <name> -n run`. The apfs log should no longer show `wrong object` or `failed to fix up checkpoint data`.
+- [ ] The log also says `fs_alloc_count mismatch ... fs_alloc_count 6 != count 11` (sanity_check_alloced_blocks) on XID 1 of this disk. It came from the formatted disk, not from NetBSD's commits. Compare the volume's `apfs_fs_alloc_count` written by `newfs_apfs` with what macOS counts (root nodes, extent tree, omap, snapshot metadata, user data).
+- [ ] The log also says `best valid checkpoint xid 1 is less than max free queue oldest xid 3 seen in checkpoint 3`. After the first driver commit the free queue's oldest XID is the commit's own XID. Compare with macOS, which keeps older XIDs.
+- [ ] Add a host test for `apfs_btree_remove_record` on a physical tree with a mock B-tree (the test only covers the oid helper).
+- [ ] Review every other place that copies a whole node with `memcpy` (parent propagation in insert and remove) for the same stamping rule. They call `apfs_obj_init` with the new block address today.

@@ -24,6 +24,14 @@
 static int failures;
 static int checks;
 
+/* The same layout as in apfs_subr.c (APFS_BTN block). */
+struct apfs_btree_entry_ref {
+	void *key;
+	size_t key_len;
+	void *val;
+	size_t val_len;
+};
+
 #define CHECK(cond) do {						\
 	checks++;							\
 	if (!(cond)) {							\
@@ -204,6 +212,48 @@ main(void)
 	fail_remove_after = 1;
 	CHECK(apfs_omap_prune_old(&tx, &root, 1028) == EIO);
 	CHECK(removed == 1 && ntree == 2 && has(1028, 4));
+
+	/*
+	 * A node that loses its last record has no entries. The kernel
+	 * asserts on kmem_alloc(0) and kmem_free(.., 0); the stand-ins
+	 * abort, so reaching them fails this test.
+	 */
+	{
+		struct apfs_btree_entry_ref *e;
+
+		CHECK(apfs_btree_entries_alloc(0) == NULL);
+		apfs_btree_free_entry_refs(NULL, 0);
+		e = apfs_btree_entries_alloc(2);
+		CHECK(e != NULL);
+		e[0].key = kmem_alloc(16, KM_SLEEP);
+		e[0].key_len = 16;
+		e[0].val = kmem_alloc(8, KM_SLEEP);
+		e[0].val_len = 8;
+		e[1].key = NULL;
+		e[1].key_len = 0;
+		e[1].val = NULL;
+		e[1].val_len = 0;
+		apfs_btree_free_entry_refs(e, 2);
+	}
+
+	/*
+	 * A rewritten node of a physical tree (the object map tree) takes the
+	 * address of its new block as oid. The old remove path kept the old
+	 * oid, so a node copied from block 0x3bc9 to 0x3bca still said
+	 * 0x3bc9, and macOS refused the container with "wrong object - wanted
+	 * oid 0x3bca ... got oid 0x3bc9". A tree mapped through an object map
+	 * keeps its virtual oid.
+	 */
+	CHECK(apfs_btree_node_oid(BTREE_PHYSICAL, 0, 0x3bc9, 0x3bc9, 0x3bca)
+	    == 0x3bca);
+	CHECK(apfs_btree_node_oid(BTREE_PHYSICAL, 0x3bbd, 0x3bc9, 0x3bc9,
+	    0x3bca) == 0x3bca);
+	CHECK(apfs_btree_node_oid(0, 0x3bbd, 0x404, 0x404, 0x3bca) == 0x404);
+	/* A tree with no object map is addressed physically too. */
+	CHECK(apfs_btree_node_oid(0, 0, 0x404, 0x404, 0x3bca) == 0x3bca);
+	/* The object map tree itself, reached through its own oid. */
+	CHECK(apfs_btree_node_oid(0, 0x3bbd, 0x3bbd, 0x3bbd, 0x3bca)
+	    == 0x3bca);
 
 	/* The longest key and value only grow. */
 	memset(&info, 0, sizeof(info));
