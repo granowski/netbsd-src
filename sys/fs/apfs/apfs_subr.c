@@ -5313,6 +5313,145 @@ apfs_fq_leaf_capacity(struct apfsmount *amp)
 	return (amp->am_block_size - overhead) / per_entry;
 }
 
+
+/*
+ * Write one free-queue tree, a single root leaf, at paddr as ephemeral object
+ * oid. The tree may be empty (n == 0): macOS keeps a tree for each of the two
+ * queue slots in every checkpoint it writes, and so does this driver, so a
+ * queue never loses its tree object when it has no entries.
+ */
+static int
+apfs_fq_write_tree(struct apfsmount *amp, apfs_tx_t *tx, apfs_paddr_t paddr,
+    oid_t oid, const apfs_free_span_t *spans, uint32_t n)
+{
+	spaceman_free_queue_key_t *fq_keys = NULL;
+	uint64_t *fq_vals = NULL;
+	struct apfs_btree_entry_ref *fq_refs = NULL;
+	struct buf *bp;
+	btree_info_t fq_info;
+	int error;
+
+	if (n > 0) {
+		fq_keys = kmem_alloc(sizeof(*fq_keys) * n, KM_SLEEP);
+		fq_vals = kmem_alloc(sizeof(*fq_vals) * n, KM_SLEEP);
+		fq_refs = kmem_alloc(sizeof(*fq_refs) * n, KM_SLEEP);
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		fq_keys[i].sfqk_xid = htole64(tx->tx_xid);
+		fq_keys[i].sfqk_paddr =
+		    (apfs_paddr_t)htole64((uint64_t)spans[i].fs_paddr);
+		fq_vals[i] = htole64(spans[i].fs_count);
+		fq_refs[i].key = &fq_keys[i];
+		fq_refs[i].key_len = sizeof(fq_keys[i]);
+		fq_refs[i].val = &fq_vals[i];
+		fq_refs[i].val_len = sizeof(fq_vals[i]);
+	}
+
+	memset(&fq_info, 0, sizeof(fq_info));
+	/*
+	 * macOS writes its free-queue trees with these three flags (0xe).
+	 * Entries here carry explicit lengths, which a tree that allows
+	 * ghosts also holds.
+	 */
+	fq_info.bt_flags = htole32(BTREE_SEQUENTIAL_INSERT |
+	    BTREE_ALLOW_GHOSTS | BTREE_EPHEMERAL);
+	fq_info.bt_node_size = htole32(amp->am_block_size);
+	fq_info.bt_key_size = htole32(sizeof(spaceman_free_queue_key_t));
+	fq_info.bt_val_size = htole32(sizeof(uint64_t));
+	fq_info.bt_longest_key = htole32(sizeof(spaceman_free_queue_key_t));
+	fq_info.bt_longest_val = htole32(sizeof(uint64_t));
+	fq_info.bt_key_count = htole64(n);
+	fq_info.bt_node_count = htole64(1);
+
+	error = apfs_getblk(amp, paddr, &bp);
+	if (error == 0) {
+		error = apfs_btree_write_node_entries(amp, bp->b_data,
+		    BTNODE_ROOT | BTNODE_LEAF | BTNODE_FIXED_KV_SIZE, 0,
+		    fq_refs, n, &fq_info);
+		if (error != 0) {
+			brelse(bp, 0);
+		} else {
+			btree_node_phys_t *fq_node =
+			    (btree_node_phys_t *)bp->b_data;
+
+			apfs_obj_init(&fq_node->btn_o, oid, tx->tx_xid,
+			    OBJ_BTREE | OBJ_EPHEMERAL,
+			    OBJECT_TYPE_SPACEMAN_FREE_QUEUE);
+			apfs_obj_set_cksum(amp, fq_node);
+			error = apfs_bwrite(amp, paddr, bp);
+		}
+	}
+	if (n > 0) {
+		kmem_free(fq_keys, sizeof(*fq_keys) * n);
+		kmem_free(fq_vals, sizeof(*fq_vals) * n);
+		kmem_free(fq_refs, sizeof(*fq_refs) * n);
+	}
+	if (error != 0)
+		printf("apfs: DATA NOT WRITTEN: xid=0x%llx cannot write "
+		    "free-queue tree oid %llu at block %lld entries=%u "
+		    "error=%d\n", (unsigned long long)tx->tx_xid,
+		    (unsigned long long)oid, (long long)paddr, n, error);
+	return error;
+}
+
+/* APFS_SM_FQ_BEGIN: extracted verbatim by tests/fs/apfs/t_spaceman_fq.c */
+/*
+ * Node limits macOS records for the two free-queue slots: the pool queue
+ * (slot 0) and the main queue (slot 1). The limit belongs to the slot, so
+ * it is carried forward from the previous space manager. A value of 0 means
+ * the slot was never set (a space manager written by an older driver), and
+ * the macOS value is used.
+ */
+#define APFS_FQ_LIMIT_POOL	1
+#define APFS_FQ_LIMIT_MAIN	512
+
+/*
+ * Set the free-queue slots of the space manager block being written.
+ *
+ * Slots 0 (pool queue) and 1 (main queue) always name a tree, whether or
+ * not they have entries, and keep their node limit. Every macOS-written
+ * checkpoint examined has both trees. A slot that could not be released
+ * (legacy_kept) is left as it was. fq1_count is the number of blocks held
+ * by the main queue's tree in this checkpoint (0 when it is empty).
+ */
+static void
+apfs_sm_fq_slots_set(spaceman_phys_t *new_sm, const spaceman_phys_t *old_sm,
+    const bool legacy_kept[3], oid_t fq0_oid, oid_t fq1_oid,
+    uint64_t fq1_count, xid_t xid)
+{
+	/*
+	 * Reaped queues are cleared; a queue that could not be read is kept
+	 * as it was, to be tried again at the next commit.
+	 */
+	for (int k = 0; k < 3; k++) {
+		if (!legacy_kept[k])
+			memset(&new_sm->sm_fq[k], 0, sizeof(new_sm->sm_fq[k]));
+	}
+	/*
+	 * The node limit belongs to the queue slot, not to one tree, so carry
+	 * it forward (or take macOS's value when the slot never had one).
+	 */
+	if (!legacy_kept[0]) {
+		new_sm->sm_fq[0].sfq_tree_node_limit =
+		    old_sm->sm_fq[0].sfq_tree_node_limit != 0 ?
+		    old_sm->sm_fq[0].sfq_tree_node_limit :
+		    htole16(APFS_FQ_LIMIT_POOL);
+		new_sm->sm_fq[0].sfq_tree_oid = htole64(fq0_oid);
+	}
+	if (!legacy_kept[1]) {
+		new_sm->sm_fq[1].sfq_tree_node_limit =
+		    old_sm->sm_fq[1].sfq_tree_node_limit != 0 ?
+		    old_sm->sm_fq[1].sfq_tree_node_limit :
+		    htole16(APFS_FQ_LIMIT_MAIN);
+		new_sm->sm_fq[1].sfq_tree_oid = htole64(fq1_oid);
+		if (fq1_count > 0) {
+			new_sm->sm_fq[1].sfq_count = htole64(fq1_count);
+			new_sm->sm_fq[1].sfq_oldest_xid = htole64(xid);
+		}
+	}
+}
+/* APFS_SM_FQ_END */
+
 int
 apfs_spaceman_tx_update(apfs_tx_t *tx)
 {
@@ -5320,8 +5459,8 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 	struct buf *smbp = NULL, *bp = NULL;
 	spaceman_phys_t *sm, *sm_copy = NULL, *new_sm = NULL;
 	apfs_paddr_t sm_paddr, new_sm_paddr;
-	apfs_paddr_t fq_paddr = 0;
-	oid_t fq_oid = 0;
+	apfs_paddr_t fq_paddr = 0, fq0_paddr = 0;
+	oid_t fq_oid = 0, fq0_oid = 0;
 	struct apfs_sm_stage st;
 	struct apfs_fq_reap *reap = NULL;
 	bool legacy_kept[3] = { false, false, false };
@@ -5520,7 +5659,21 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 			tx->tx_fq_in_tree = (total < fq_cap) ? total : fq_cap;
 	}
 
-	if (tx->tx_fq_in_tree > 0) {
+	/*
+	 * Every checkpoint carries a tree for the pool queue (slot 0) and one
+	 * for the main queue (slot 1), even when a queue is empty. This driver
+	 * never queues pool frees (it clears pool blocks in the pool bitmap),
+	 * so its slot 0 tree is always empty. A queue that could not be
+	 * released stays as it is and gets no new tree.
+	 */
+	if (!legacy_kept[0]) {
+		fq0_oid = le64toh(amp->am_nx.nx_next_oid);
+		amp->am_nx.nx_next_oid = htole64(fq0_oid + 1);
+		error = apfs_tx_alloc_ephemeral(tx, &fq0_paddr);
+		if (error != 0)
+			goto out;
+	}
+	if (!legacy_kept[1]) {
 		fq_oid = le64toh(amp->am_nx.nx_next_oid);
 		amp->am_nx.nx_next_oid = htole64(fq_oid + 1);
 		error = apfs_tx_alloc_ephemeral(tx, &fq_paddr);
@@ -5588,30 +5741,11 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 	    (old_sm_free + total_freed - total_allocated) : 0;
 	new_sm->sm_dev[0].sm_free_count = htole64(new_sm_free_val);
 
-	/*
-	 * Reaped queues are cleared; a queue that could not be read is kept
-	 * as it was, to be tried again at the next commit.
-	 */
-	for (int k = 0; k < 3; k++) {
-		if (!legacy_kept[k])
-			memset(&new_sm->sm_fq[k], 0, sizeof(new_sm->sm_fq[k]));
-	}
-	/*
-	 * The node limit belongs to the queue slot, not to one tree. macOS
-	 * records 512 for the main queue and keeps it when the queue is empty,
-	 * so carry the value forward instead of zeroing it with the slot.
-	 */
-	if (!legacy_kept[1])
-		new_sm->sm_fq[1].sfq_tree_node_limit =
-		    sm->sm_fq[1].sfq_tree_node_limit;
-	if (tx->tx_fq_in_tree > 0) {
-		uint64_t frees_sum = 0;
-		for (uint32_t i = 0; i < tx->tx_fq_in_tree; i++)
-			frees_sum += tx->tx_fq_spans[i].fs_count;
-		new_sm->sm_fq[1].sfq_count = htole64(frees_sum);
-		new_sm->sm_fq[1].sfq_tree_oid = htole64(fq_oid);
-		new_sm->sm_fq[1].sfq_oldest_xid = htole64(tx->tx_xid);
-	}
+	uint64_t frees_sum = 0;
+	for (uint32_t i = 0; i < tx->tx_fq_in_tree; i++)
+		frees_sum += tx->tx_fq_spans[i].fs_count;
+	apfs_sm_fq_slots_set(new_sm, sm, legacy_kept, fq0_oid, fq_oid,
+	    frees_sum, tx->tx_xid);
 	/*
 	 * Oldest XID among the queues this checkpoint keeps. Slot 0 is the
 	 * pool queue and does not hold back ring reuse (see mount).
@@ -5649,66 +5783,18 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 	if (error != 0)
 		goto out;
 
-	/* 3b. Write the free-queue B-tree root holding the freed extents */
-	if (tx->tx_fq_in_tree > 0) {
-		uint32_t fq_n = tx->tx_fq_in_tree;
-		spaceman_free_queue_key_t *fq_keys;
-		uint64_t *fq_vals;
-		struct apfs_btree_entry_ref *fq_refs;
-		const apfs_free_span_t *spans = tx->tx_fq_spans;
-		btree_info_t fq_info;
-
-		fq_keys = kmem_alloc(sizeof(*fq_keys) * fq_n, KM_SLEEP);
-		fq_vals = kmem_alloc(sizeof(*fq_vals) * fq_n, KM_SLEEP);
-		fq_refs = kmem_alloc(sizeof(*fq_refs) * fq_n, KM_SLEEP);
-
-		for (uint32_t i = 0; i < fq_n; i++) {
-			fq_keys[i].sfqk_xid = htole64(tx->tx_xid);
-			fq_keys[i].sfqk_paddr = (apfs_paddr_t)htole64((uint64_t)spans[i].fs_paddr);
-			fq_vals[i] = htole64(spans[i].fs_count);
-			fq_refs[i].key = &fq_keys[i];
-			fq_refs[i].key_len = sizeof(fq_keys[i]);
-			fq_refs[i].val = &fq_vals[i];
-			fq_refs[i].val_len = sizeof(fq_vals[i]);
-		}
-
-		memset(&fq_info, 0, sizeof(fq_info));
-		/*
-		 * macOS writes its free-queue trees with these three flags
-		 * (0xe). Entries here carry explicit lengths, which a tree
-		 * that allows ghosts also holds.
-		 */
-		fq_info.bt_flags = htole32(BTREE_SEQUENTIAL_INSERT |
-		    BTREE_ALLOW_GHOSTS | BTREE_EPHEMERAL);
-		fq_info.bt_node_size = htole32(amp->am_block_size);
-		fq_info.bt_key_size = htole32(sizeof(fq_keys[0]));
-		fq_info.bt_val_size = htole32(sizeof(fq_vals[0]));
-		fq_info.bt_longest_key = htole32(sizeof(fq_keys[0]));
-		fq_info.bt_longest_val = htole32(sizeof(fq_vals[0]));
-		fq_info.bt_key_count = htole64(fq_n);
-		fq_info.bt_node_count = htole64(1);
-
-		error = apfs_getblk(amp, fq_paddr, &bp);
-		if (error == 0) {
-			error = apfs_btree_write_node_entries(amp, bp->b_data,
-			    BTNODE_ROOT | BTNODE_LEAF | BTNODE_FIXED_KV_SIZE, 0,
-			    fq_refs, fq_n, &fq_info);
-			if (error != 0) {
-				brelse(bp, 0);
-			} else {
-				btree_node_phys_t *fq_node =
-				    (btree_node_phys_t *)bp->b_data;
-
-				apfs_obj_init(&fq_node->btn_o, fq_oid, tx->tx_xid,
-				    OBJ_BTREE | OBJ_EPHEMERAL,
-				    OBJECT_TYPE_SPACEMAN_FREE_QUEUE);
-				apfs_obj_set_cksum(amp, fq_node);
-				error = apfs_bwrite(amp, fq_paddr, bp);
-			}
-		}
-		kmem_free(fq_keys, sizeof(*fq_keys) * fq_n);
-		kmem_free(fq_vals, sizeof(*fq_vals) * fq_n);
-		kmem_free(fq_refs, sizeof(*fq_refs) * fq_n);
+	/*
+	 * 3b. Write the free-queue trees: the pool queue's (always empty here)
+	 * and the main queue's, which holds this checkpoint's freed extents.
+	 */
+	if (!legacy_kept[0]) {
+		error = apfs_fq_write_tree(amp, tx, fq0_paddr, fq0_oid, NULL, 0);
+		if (error != 0)
+			goto out;
+	}
+	if (!legacy_kept[1]) {
+		error = apfs_fq_write_tree(amp, tx, fq_paddr, fq_oid,
+		    tx->tx_fq_spans, tx->tx_fq_in_tree);
 		if (error != 0)
 			goto out;
 	}
@@ -5726,7 +5812,8 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 	for (int k = 0; k < 3; k++) {
 		oid_t old_oid = le64toh(sm->sm_fq[k].sfq_tree_oid);
 
-		if (old_oid != 0 && old_oid != fq_oid && !legacy_kept[k])
+		if (old_oid != 0 && old_oid != fq_oid && old_oid != fq0_oid &&
+		    !legacy_kept[k])
 			apfs_tx_remove_mapping(tx, 0, old_oid);
 	}
 	/*
@@ -5740,8 +5827,8 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 		for (uint32_t i = 0; i < tx->tx_map_count; ) {
 			if (le32toh(tx->tx_mappings[i].cpm_subtype) ==
 			    OBJECT_TYPE_SPACEMAN_FREE_QUEUE &&
-			    (tx->tx_fq_in_tree == 0 ||
-			    le64toh(tx->tx_mappings[i].cpm_oid) != fq_oid)) {
+			    le64toh(tx->tx_mappings[i].cpm_oid) != fq_oid &&
+			    le64toh(tx->tx_mappings[i].cpm_oid) != fq0_oid) {
 				for (uint32_t j = i + 1; j < tx->tx_map_count; j++)
 					tx->tx_mappings[j - 1] = tx->tx_mappings[j];
 				tx->tx_map_count--;
@@ -5751,8 +5838,15 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 		}
 	}
 
-	/* 5. Register free-queue B-tree root mapping in transaction */
-	if (tx->tx_fq_in_tree > 0) {
+	/* 5. Register the free-queue B-tree root mappings in the transaction */
+	if (!legacy_kept[0]) {
+		error = apfs_tx_add_mapping(tx, OBJ_BTREE | OBJ_EPHEMERAL,
+		    OBJECT_TYPE_SPACEMAN_FREE_QUEUE, amp->am_block_size, 0,
+		    fq0_oid, fq0_paddr);
+		if (error != 0)
+			goto out;
+	}
+	if (!legacy_kept[1]) {
 		error = apfs_tx_add_mapping(tx, OBJ_BTREE | OBJ_EPHEMERAL,
 		    OBJECT_TYPE_SPACEMAN_FREE_QUEUE, amp->am_block_size, 0,
 		    fq_oid, fq_paddr);

@@ -239,3 +239,46 @@ Audit results on the macOS-written volumes (2026-12-22):
 - [ ] `newfs_apfs -s` output has not been mounted on a Mac or checked with `fsck_apfs -n`. Host checks only: `apfs_audit.py` reports every block accounted for at sizes from 1 MB to 20 GB, and the volume differs from the default image only in the incompatible flag, checksums, UUIDs and timestamps.
 - [ ] `t_names.c` is a host program, not an ATF test. Turn it into an ATF test or a rump test when the tree can build it, and add the kernel-level tests listed above.
 - [ ] `tests/sbin/newfs_apfs/t_newfs_apfs.sh` (20 cases, 5 of them for `-s`) was run through a stand-in for `atf-sh` on a Linux host, not under real ATF.
+
+## Merge of trunk into `apfs-ai-driver` (2026-12-22)
+
+Trunk added Amiga PFS (`amigapfs`) in the same places this branch registers APFS, and both claimed disklabel filesystem type 34. Amiga PFS keeps 34 (it is trunk's). APFS is now type 35 in `sys/sys/disklabel.h` (`FS_APFS`, via the `x(APFS, 35, ...)` entry), so its `DKW_PTYPE_APFS` mapping in `getfstypename.c` follows.
+
+- [ ] Check outside this tree for anything that assumed `FS_APFS` is 34 (disklabel images, partition tools). Nothing in this tree does.
+- [ ] Build a kernel and the release sets from the merged tree (the set lists, `MKAPFS` and `MKAMIGAPFS` in `share/mk/bsd.own.mk`, `sys/fs/Makefile`). Only the APFS driver files were compile-checked on the host.
+
+## macOS compatibility bisect: stage A and stage B findings (2026-12-22)
+
+Protocol and results: `documentations/macos-compat-testing.md`. Image: `~/apfs-compat/sdc2-xid3-stageB.img` (first 1 GiB of `sdc2`, XID 3, never mounted by macOS, SHA-256 in the page).
+
+Found offline (`apfs_audit.py --macos-lint`, 11 rules, silent on 35 macOS checkpoints of `apfs-disk.img`, on `sdc.img` XID 258 and on `sdd-master.img` XID 670):
+
+- Stage A (`newfs_apfs` XID 1, 1/2/15 GB) passes all rules. Its reaper block equals macOS's. Observed only; no Mac has loaded it.
+- Stage B (XIDs 2 and 3, kernel driver commits) fails `SM-FQ-TREES`: `sm_fq[0]` has tree oid 0 and node limit 0, where stage A and every macOS checkpoint keep tree 1027 with node limit 1. Cause: `apfs_spaceman_tx_update` zeroes every queue slot after reaping and writes a tree only for slot 1.
+- macOS's queues are never empty (about 90 pool entries, 300 to 700 main entries, oldest XID about 30 commits back), so the empty case is unobserved.
+
+Open items:
+
+- [ ] Run stage A, B and C on a Mac (`apfs_mac_test.sh run`, `fsck_apfs -n`, `apfs` log) and send back the files listed in the protocol page. Until then every finding above is "observed" or "model", not proven.
+- [ ] Decide whether `sm_fq[0]` and `sm_fq[1]` must always have a tree. Check a macOS checkpoint whose pool queue is empty, if one exists, or ask the Mac (`fsck_apfs -n`).
+- [ ] `spaceman_sanity_check:279` in `Junk2.txt.rtf` is for a 131072-block container that is not on the disk we hold. Repeat the test to get a log that matches an image.
+- [ ] The `SM-FQ-TREES` rule is a guess from observation; keep it labelled as a model until a Mac confirms it.
+
+### Fix for the dropped pool-queue tree (2026-12-22, compiles, host-tested, not run in a kernel)
+
+`apfs_spaceman_tx_update` now writes a free-queue tree for both slot 0 (pool queue, node limit 1) and slot 1 (main queue, node limit 512) at every commit, empty or not, through `apfs_fq_write_tree`, and sets the slots in `apfs_sm_fq_slots_set`. Host test: `tests/fs/apfs/run_t_spaceman_fq.sh` (24 checks, 13 fail on the old logic).
+
+- [ ] Kernel build, boot and a write/unmount on a fresh `newfs_apfs` disk, then `apfs_audit.py --macos-lint` on the dump. `SM-FQ-TREES` must pass at XID 2 and 3, and the audit must still say every block is accounted for (each commit now uses one more checkpoint data ring slot and one more oid per commit).
+- [ ] Mac run of stage A, B and C (`documentations/macos-compat-testing.md`). Not a proof that this fix is the macOS rejection reason: it is a model finding.
+- [ ] Each commit takes two new oids (`nx_next_oid`) for the two trees. macOS keeps the same tree oid (1027, 1029) for the life of the container. Decide whether to reuse the old oid, which would also stop `nx_next_oid` growing by two per commit.
+- [ ] macOS delays pool frees by about 30 commits (its pool queue always holds about 90 entries). The driver reaps the pool queue at once. Whether `spaceman_sanity_check` cares is unknown.
+- [ ] The host test cuts `apfs_sm_fq_slots_set` out of the driver. `apfs_fq_write_tree` (an empty tree, `n == 0`) has no host test; add one that builds the node and checks the free-space fields add up.
+- [ ] `t_spaceman_fq.c` and `run_t_spaceman_fq.sh` are host programs, not ATF tests. Turn them into ATF tests when the tree can build them.
+
+### Hand-over of the macOS retest (2026-12-22)
+
+The retest checklist and the fallback bisect of `f120a9ce0da` are in `documentations/macos-compat-testing.md`.
+
+- [ ] Run the stage A, B and C checklist on a Mac and send the files it lists.
+- [ ] If stage C fails on a directory record: compare the key bytes with a macOS-written one, then bisect with the name-handling files of `f120a9ce0da` reverted, as written on that page.
+- [ ] Hidden macOS rules still unknown: `spaceman_sanity_check:279` (for a disk we do not have), the empty free-queue case, the 30-commit delay of pool frees.

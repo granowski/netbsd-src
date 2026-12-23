@@ -15,6 +15,9 @@ notes, not an APFS format specification.
   and writing file data.
 - [Locking and stall diagnosis](locking-and-stalls.md): lock ownership,
   allocation flow, known wait points, and how to interpret the traces.
+- [macOS compatibility test protocol](macos-compat-testing.md): the stages
+  (A, B, C), the NetBSD-side dump, the Mac-side `apfs_mac_test.sh` run and
+  the files to send back, so each macOS log is paired with its disk image.
 - [Browser guide](web/guide/index.html): standalone HTML pages with UML-style
   object and sequence diagrams for learning the implementation in a browser.
 - [Implementation objects](web/guide/objects.html): browser guide to kernel

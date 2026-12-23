@@ -198,6 +198,33 @@ def pool_account(count, used, live, queued):
     }
 
 
+def lint_fq_trees(sm):
+    """SM-FQ-TREES: errors for a space manager block whose pool queue (slot
+    0) or main queue (slot 1) has no tree. Every macOS-written checkpoint
+    examined has both trees, but each also had pending entries in both
+    queues, so what macOS does with an empty queue is unobserved. This is a
+    model rule from observation, not a known macOS rule."""
+    e = []
+    for k in (0, 1):
+        if u64(sm, 200 + 40 * k + 8) == 0:
+            e.append("queue %d has no tree (oid 0); every macOS checkpoint "
+                     "seen has one" % k)
+    return e
+
+
+def lint_cpm_order(order, data_base, idx, blocks):
+    """CP-ORDER: errors for checkpoint map entries (oid, paddr) that are not
+    in data ring order starting at slot idx."""
+    e = []
+    blocks = max(blocks, 1)
+    for k, (oid, pa) in enumerate(order):
+        want = data_base + (idx + k) % blocks
+        if pa != want:
+            e.append("entry %d (oid %d) at block %d, expected %d" %
+                     (k, oid, pa, want))
+    return e
+
+
 def ranges(fl, pred):
     """Coalesce the blocks of fl for which pred(flags) holds into ranges."""
     out = []
@@ -294,7 +321,8 @@ def find_partition(img):
 
 
 class Audit:
-    def __init__(self, img, want_xid=None, verbose=False):
+    def __init__(self, img, want_xid=None, verbose=False, lint=False):
+        self.lint = lint
         self.img = img
         self.want_xid = want_xid
         self.verbose = verbose
@@ -406,6 +434,8 @@ class Audit:
                 paddr = u64(b, o + 32)
                 self.cpm[oid] = (typ, sub, size, paddr)
                 order.append((oid, paddr))
+        self.cpm_order = order
+        self.cpm_nmaps = nmaps
         self.check_cpm_order(order)
         if nmaps == 0:
             raise AuditError("no checkpoint map for xid %d" % self.xid)
@@ -559,8 +589,12 @@ class Audit:
 
         total_free = 0
         used_bits = 0
+        self.chunk_recs = []
+        self.cib_addrs = list(cib_list)
+        self.cib_counts = []
         for ca in cib_list:
             cb = self.img.read(ca)
+            self.cib_counts.append(u32(cb, 36))
             if not checksum_ok(cb):
                 self.problem("chunk info block %d has a bad checksum" % ca)
             self.claim(ca, 1, "chunk info block")
@@ -569,6 +603,7 @@ class Audit:
             for i in range(u32(cb, 36)):
                 o = 40 + 32 * i
                 xid, addr, nb, nfree, bm = struct.unpack_from("<QQIIQ", cb, o)
+                self.chunk_recs.append((xid, addr, nb, nfree, bm))
                 if ip_base <= bm < ip_base + ip_count:
                     self.pool_live.add(bm - ip_base)
                 if bm == 0:
@@ -614,6 +649,7 @@ class Audit:
 
     def load_free_queues(self):
         queued = 0
+        self.fq_info = {}
         for k in range(3):
             o = 200 + 40 * k
             count, tree_oid, oldest = struct.unpack_from("<QQQ", self.sm, o)
@@ -630,11 +666,15 @@ class Audit:
             got = [0]
 
             wrong = [0]
+            minxid = [None]
 
-            def leaf(key, val, got=got, wrong=wrong, k=k):
+            def leaf(key, val, got=got, wrong=wrong, k=k, minxid=minxid):
                 paddr = u64(key, 8)
                 n = u64(val, 0) if len(val) >= 8 else 1
                 got[0] += n
+                kx = u64(key, 0)
+                if minxid[0] is None or kx < minxid[0]:
+                    minxid[0] = kx
                 self.mark(paddr, n, F_QUEUE)
                 inside = (self.ip_base <= paddr and
                           paddr + n <= self.ip_base + self.ip_count)
@@ -646,6 +686,7 @@ class Audit:
                     wrong[0] += n
 
             self.walk(root, self.eph, "free queue %d" % k, leaf)
+            self.fq_info[k] = (got[0], minxid[0])
             if wrong[0]:
                 self.problem("WRONG-QUEUE free queue %d holds %d block(s) of "
                              "the wrong kind (slot 0 is for internal pool "
@@ -829,7 +870,260 @@ class Audit:
                       "0x%x) at block %d is in the checkpoint map but nothing "
                       "refers to it; it uses a data ring slot" %
                       (oid, typ, sub, paddr))
-        return self.report()
+        rc = self.report()
+        if self.lint:
+            rc |= self.macos_lint()
+        return rc
+
+    # ---- macOS rule lint (a model, not macOS's verdict) -------------
+    def macos_lint(self):
+        """Check the space manager and checkpoint rules macOS applies when it
+        loads a checkpoint (spaceman_sanity_check and the checkpoint loader).
+        The rules are inferred from macOS's log messages and from
+        macOS-written checkpoints; they are a model. fsck_apfs -n on a Mac is
+        the authority. Prints one line per rule."""
+        bs = self.bs
+        b = self.sm
+        sm_xid = u64(b, 16)
+        rules = []
+
+        def rule(name, what, errs):
+            rules.append((name, what, errs))
+
+        # SM-OBJECT: the space manager object header
+        e = []
+        paddr = self.cpm[self.spaceman_oid][3]
+        if u32(b, 24) != 0x80000005:
+            e.append("o_type 0x%x, expected 0x80000005" % u32(b, 24))
+        if u64(b, 8) != self.spaceman_oid:
+            e.append("o_oid %d, expected %d" % (u64(b, 8), self.spaceman_oid))
+        if sm_xid != self.xid:
+            e.append("o_xid %d, checkpoint xid is %d" % (sm_xid, self.xid))
+        if not checksum_ok(b):
+            e.append("bad checksum")
+        sstruct = u32(b, 340)
+        if sstruct == 0 or sstruct > bs:
+            e.append("sm_struct_size %d" % sstruct)
+        rule("SM-OBJECT", "space manager header: type, oid, xid, checksum "
+             "(block %d)" % paddr, e)
+
+        # SM-GEOMETRY
+        e = []
+        bpc, cpc, cpcab = u32(b, 36), u32(b, 40), u32(b, 44)
+        if u32(b, 32) != bs:
+            e.append("sm_block_size %d, container block size %d" %
+                     (u32(b, 32), bs))
+        if bpc != bs * 8:
+            e.append("blocks per chunk %d, expected %d" % (bpc, bs * 8))
+        if cpc != (bs - 40) // 32:
+            e.append("chunks per chunk-info block %d, expected %d" %
+                     (cpc, (bs - 40) // 32))
+        if cpcab != (bs - 40) // 8:
+            e.append("chunk-info blocks per address block %d, expected %d" %
+                     (cpcab, (bs - 40) // 8))
+        d0 = struct.unpack_from("<QQIIQ", b, 48)
+        d1 = struct.unpack_from("<QQIIQ", b, 96)
+        nb_total = u64(self.sb, 40)
+        if d0[0] != nb_total:
+            e.append("device 0 has %d blocks, container has %d" %
+                     (d0[0], nb_total))
+        if bpc and d0[1] != ceil_div(d0[0], bpc):
+            e.append("device 0 chunk count %d, expected %d" %
+                     (d0[1], ceil_div(d0[0], bpc)))
+        if cpc and d0[2] != ceil_div(d0[1], cpc):
+            e.append("device 0 chunk-info block count %d, expected %d" %
+                     (d0[2], ceil_div(d0[1], cpc)))
+        if any(d1):
+            e.append("device 1 is not empty: %r" % (d1,))
+        rule("SM-GEOMETRY", "block, chunk and chunk-info counts match the "
+             "container size", e)
+
+        # SM-CHUNKS: the chunk records
+        e = []
+        recs = self.chunk_recs
+        if len(recs) != d0[1]:
+            e.append("%d chunk record(s), device says %d chunks" %
+                     (len(recs), d0[1]))
+        if sum(self.cib_counts) != d0[1]:
+            e.append("chunk-info blocks hold %d chunk(s), device says %d" %
+                     (sum(self.cib_counts), d0[1]))
+        for i, (xid, addr, nb, nfree, bm) in enumerate(recs):
+            want_nb = min(bpc, d0[0] - i * bpc)
+            if addr != i * bpc:
+                e.append("chunk %d starts at block %d, expected %d" %
+                         (i, addr, i * bpc))
+            if nb != want_nb:
+                e.append("chunk %d has %d blocks, expected %d" %
+                         (i, nb, want_nb))
+            if nfree > nb:
+                e.append("chunk %d free count %d exceeds %d blocks" %
+                         (i, nfree, nb))
+            if xid > sm_xid:
+                e.append("chunk %d record xid %d is newer than the space "
+                         "manager xid %d" % (i, xid, sm_xid))
+            if bm >= nb_total:
+                e.append("chunk %d bitmap block %d is outside the container"
+                         % (i, bm))
+        rule("SM-CHUNKS", "chunk records: count, address, size, free count, "
+             "xid, bitmap address", e[:12])
+
+        # SM-FREE
+        e = []
+        csum = sum(r[3] for r in recs)
+        if d0[4] != csum:
+            e.append("device 0 free count %d, chunk records add up to %d" %
+                     (d0[4], csum))
+        rule("SM-FREE", "device free count equals the sum of the chunk free "
+             "counts", e)
+
+        # SM-POOL
+        e = []
+        ip_count = u64(b, 152)
+        bm_size, ring_blocks = u32(b, 160), u32(b, 164)
+        bm_base, ip_base = u64(b, 168), u64(b, 176)
+        head, tail = struct.unpack_from("<HH", b, 320)
+        xid_off, idx_off, next_off = struct.unpack_from("<III", b, 324)
+        if ip_count:
+            if bm_size != ceil_div(ip_count, bs * 8):
+                e.append("pool bitmap is %d block(s), %d pool blocks need %d"
+                         % (bm_size, ip_count, ceil_div(ip_count, bs * 8)))
+            if bm_size == 0 or ring_blocks % bm_size:
+                e.append("ring of %d block(s) is not a multiple of %d" %
+                         (ring_blocks, bm_size))
+            else:
+                slots = ring_blocks // bm_size
+                if ip_base + ip_count > nb_total or \
+                        bm_base + ring_blocks > nb_total:
+                    e.append("pool or pool bitmap ring lies outside the "
+                             "container")
+                elif max(xid_off, idx_off) + 8 > bs or \
+                        next_off + 2 * slots > bs:
+                    e.append("ring state offsets lie outside the block")
+                else:
+                    cur = u64(b, idx_off)
+                    nxt = list(struct.unpack_from("<%dH" % slots, b,
+                                                  next_off))
+                    err = pool_ring_check(slots, cur, head, tail, nxt)
+                    if err:
+                        e.append("ring: " + err)
+                    if u64(b, xid_off) > sm_xid:
+                        e.append("pool bitmap xid %d is newer than the space "
+                                 "manager xid %d" % (u64(b, xid_off), sm_xid))
+        rule("SM-POOL", "internal pool geometry and bitmap ring state", e)
+
+        # SM-FQ: the free queues
+        e = []
+        for k in range(3):
+            o = 200 + 40 * k
+            count, tree_oid, oldest = struct.unpack_from("<QQQ", b, o)
+            limit = u16(b, o + 24)
+            if tree_oid == 0:
+                if count:
+                    e.append("queue %d: count %d with no tree" % (k, count))
+                if oldest:
+                    e.append("queue %d: no tree but oldest xid %d" %
+                             (k, oldest))
+                continue
+            if tree_oid not in self.cpm:
+                e.append("queue %d: tree oid %d is not in the checkpoint "
+                         "map" % (k, tree_oid))
+                continue
+            got, minxid = self.fq_info.get(k, (0, None))
+            if got != count:
+                e.append("queue %d: count %d, tree holds %d block(s)" %
+                         (k, count, got))
+            if got and oldest != minxid:
+                e.append("queue %d: oldest xid %d, tree's oldest is %s" %
+                         (k, oldest, minxid))
+            if oldest > sm_xid:
+                e.append("queue %d: oldest xid %d is newer than the space "
+                         "manager xid %d" % (k, oldest, sm_xid))
+            if limit == 0:
+                e.append("queue %d: tree node limit is 0" % k)
+        rule("SM-FQ", "free queues: count, tree in the checkpoint map, oldest "
+             "xid, node limit", e)
+
+        # SM-FQ-TREES: model rule from observation only. Every macOS-written
+        # checkpoint examined keeps a tree for the pool queue (slot 0, node
+        # limit 1) and for the main queue (slot 1, node limit 512), with
+        # about 90 and 300 to 700 entries pending. None has an empty queue,
+        # so the empty case is unobserved. The reference does not say macOS
+        # requires a tree.
+        e = lint_fq_trees(b)
+        rule("SM-FQ-TREES", "slots 0 and 1 have free-queue trees (every "
+             "macOS checkpoint seen does; empty queues never seen)", e)
+
+        # CP-ORDER
+        idx = u32(self.sb, 144)
+        blocks = max(self.data_blocks, 1)
+        e = lint_cpm_order(self.cpm_order, self.data_base, idx, blocks)
+        rule("CP-ORDER", "checkpoint map entry k is data ring slot "
+             "nx_xp_data_index + k", e[:12])
+
+        # CP-COVER
+        e = []
+        dlen = u32(self.sb, 148)
+        dnext = u32(self.sb, 132)
+        cover = sum(ceil_div(self.cpm[o][2], bs) for o, _ in self.cpm_order)
+        if cover != dlen:
+            e.append("map entries cover %d block(s), nx_xp_data_len is %d" %
+                     (cover, dlen))
+        if idx >= blocks:
+            e.append("data index %d outside a ring of %d" % (idx, blocks))
+        if dnext != (idx + dlen) % blocks:
+            e.append("nx_xp_data_next %d, expected %d" %
+                     (dnext, (idx + dlen) % blocks))
+        didx, dl = u32(self.sb, 136), u32(self.sb, 140)
+        dn = u32(self.sb, 128)
+        dblocks = max(self.desc_blocks, 1)
+        if dn != (didx + dl) % dblocks:
+            e.append("nx_xp_desc_next %d, expected %d" %
+                     (dn, (didx + dl) % dblocks))
+        if dl != self.cpm_nmaps + 1:
+            e.append("descriptor area holds %d block(s), expected %d map "
+                     "block(s) plus the superblock" % (dl, self.cpm_nmaps))
+        rule("CP-COVER", "checkpoint map covers exactly nx_xp_data_len blocks; "
+             "ring indexes agree", e)
+
+        # CP-EPH: every ephemeral object
+        e = []
+        for oid, (typ, sub, size, pa) in sorted(self.cpm.items()):
+            ob = self.img.read(pa)
+            if not checksum_ok(ob):
+                e.append("oid %d at block %d: bad checksum" % (oid, pa))
+            if u64(ob, 16) != self.xid:
+                e.append("oid %d at block %d: o_xid %d, checkpoint xid %d" %
+                         (oid, pa, u64(ob, 16), self.xid))
+            if u64(ob, 8) != oid:
+                e.append("oid %d at block %d: header oid %d" %
+                         (oid, pa, u64(ob, 8)))
+            if u32(ob, 24) != typ or u32(ob, 28) != sub:
+                e.append("oid %d: header type 0x%x/0x%x, map says 0x%x/0x%x"
+                         % (oid, u32(ob, 24), u32(ob, 28), typ, sub))
+        rule("CP-EPH", "each ephemeral object: checksum, o_xid equals the "
+             "checkpoint xid, oid and type match the map", e)
+
+        # CP-REQUIRED
+        e = []
+        for nm, oid in (("space manager", self.spaceman_oid),
+                        ("reaper", self.reaper_oid)):
+            if oid not in self.cpm:
+                e.append("%s oid %d is not in the checkpoint map" % (nm, oid))
+        rule("CP-REQUIRED", "space manager and reaper are in the checkpoint "
+             "map", e)
+
+        print("macos-lint (a model of macOS's rules, not macOS's verdict), "
+              "checkpoint xid %d:" % self.xid)
+        failed = 0
+        for name, what, errs in rules:
+            print("  %-4s %-11s %s" % ("FAIL" if errs else "pass", name,
+                                       what))
+            for t in errs:
+                print("         - " + t)
+            if errs:
+                failed += 1
+        print("LINT RESULT: %d of %d rule(s) failed" % (failed, len(rules)))
+        return 1 if failed else 0
 
     def report(self):
         res = account(self.fl)
@@ -1020,6 +1314,30 @@ def selftest():
           "NFC and NFD spellings hash the same")
     uni = check_drec_key(drec_key(2, "\u00e9", 0x12345 << 10 | 3), False)
     check(uni is not None and uni[1], "a non-ASCII mismatch is only a note")
+    # macOS-rule lint helpers. The fixtures are the observed shapes: macOS
+    # keeps trees 1027 and 1029 for slots 0 and 1 (empty or not); the driver's
+    # first commit once left slot 0 with oid 0; sdd-master.img XID 672 listed
+    # its checkpoint map entries out of ring order.
+    sm = bytearray(4096)
+    struct.pack_into("<QQQHxxxxxxxx", sm, 200, 0, 1027, 0, 1)
+    struct.pack_into("<QQQHxxxxxxxx", sm, 240, 0, 1029, 0, 512)
+    check(lint_fq_trees(bytes(sm)) == [], "lint: empty queues that keep "
+          "their trees pass (macOS and newfs_apfs XID 1)")
+    struct.pack_into("<QQQHxxxxxxxx", sm, 200, 0, 0, 0, 0)
+    res = lint_fq_trees(bytes(sm))
+    check(len(res) == 1 and "queue 0" in res[0], "lint: a pool queue whose "
+          "tree was dropped is flagged (stage B, XID 2)")
+    struct.pack_into("<QQQHxxxxxxxx", sm, 240, 0, 0, 0, 0)
+    check(len(lint_fq_trees(bytes(sm))) == 2, "lint: both queues without "
+          "trees are flagged")
+    check(lint_cpm_order([(1024, 4976), (1025, 4977), (1027, 4978)], 4000,
+          976, 1000) == [], "lint: map entries in ring order pass")
+    bad = lint_cpm_order([(1024, 4978), (1025, 4976), (1027, 4980),
+                          (1044, 4977), (1184, 4979)], 4000, 976, 1000)
+    check(len(bad) == 5, "lint: the XID 672 order from sdd-master.img is "
+          "flagged")
+    check(lint_cpm_order([(1, 4999), (2, 4000)], 4000, 999, 1000) == [],
+          "lint: ring order wraps at the end of the data area")
     print("%d failure(s)" % fails)
     return 1 if fails else 0
 
@@ -1032,6 +1350,9 @@ def main():
     ap.add_argument("--xid", type=lambda s: int(s, 0), default=None,
                     help="audit the newest checkpoint not newer than XID")
     ap.add_argument("--verbose", action="store_true")
+    ap.add_argument("--macos-lint", action="store_true",
+                    help="also check the space manager and checkpoint "
+                    "rules macOS applies (a model, not macOS's verdict)")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
     if args.selftest:
@@ -1049,7 +1370,7 @@ def main():
                                      "partition in a GPT; use --offset")
                 print("APFS partition found at byte offset %d" % off)
                 img.off = off
-        return Audit(img, args.xid, args.verbose).run()
+        return Audit(img, args.xid, args.verbose, args.macos_lint).run()
     except (AuditError, OSError, struct.error) as e:
         print("cannot audit: %s" % e, file=sys.stderr)
         return 2
