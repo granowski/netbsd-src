@@ -282,3 +282,15 @@ The retest checklist and the fallback bisect of `f120a9ce0da` are in `documentat
 - [ ] Run the stage A, B and C checklist on a Mac and send the files it lists.
 - [ ] If stage C fails on a directory record: compare the key bytes with a macOS-written one, then bisect with the name-handling files of `f120a9ce0da` reverted, as written on that page.
 - [ ] Hidden macOS rules still unknown: `spaceman_sanity_check:279` (for a disk we do not have), the empty free-queue case, the 30-commit delay of pool frees.
+
+## Mac run 2026-12-23: B-tree table of contents (fixed, not run in a kernel or on a Mac)
+
+Result and evidence: `documentations/macos-compat-testing.md`, section "Result of the first Mac run". `fsck_apfs -n` on `newfs_apfs` output and on driver commits fails with `invalid btn_table_space` (macOS reserves a full-node table of contents: 448 bytes object map, 576 bytes free queue). Fixed in `newfs_apfs.c` (`build_node`) and `apfs_subr.c` (`apfs_btree_table_len`). Host test `tests/fs/apfs/run_t_btree_node.sh`, lint rule `BTN-TABLE`.
+
+- [ ] Rebuild the kernel and `newfs_apfs`, format a 2 GB disk, run `fsck_apfs -n` on it (stage A) and again after a NetBSD write (stages B and C). `fsck_apfs` stops at the first bad node, so more defects may be behind this one.
+- [ ] The variable-size rule (file tree: multiple of 64 bytes, at least 64) is observed on macOS disks, not proven; check what `fsck_apfs` says about file-tree nodes.
+- [ ] `apfs_btree_table_len` takes the key and value size of a fixed-size node from the first entry when no `btree_info_t` is passed. A non-root fixed node of an empty tree has no record to read; add a test for ghost entries (value length 0) in a free-queue leaf.
+- [ ] ATF test for `newfs_apfs`: assert 448 and 576 byte tables in the object-map and free-queue roots (the host test covers only the driver writer; `apfs_audit.py --macos-lint` checks `newfs_apfs` output by hand).
+- [ ] Nodes edited in place (parent child-pointer swaps) inherit the table of the copied node; nodes written by the old driver keep their old tables until rewritten. Decide whether to rewrite them at mount.
+- [ ] `apfs_audit.py` does not walk the snapshot metadata tree or snapshot extents. On a macOS-written disk `fsck_apfs` reports under-allocation at blocks 2000 (old volume superblock) and 3300 that the audit misses. Add the walk, and check whether the 3 over-allocated blocks macOS itself leaves (2005, 2021 to 2022 on that disk) should be reported as a note rather than a LEAK.
+- [x] `apfs_mac_test.sh` mounted the Mac's own volume when the image's container failed to load (`Container ERROR -69808`). Fixed; the script now reports no volume.

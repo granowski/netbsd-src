@@ -940,7 +940,17 @@ build_node(uint8_t *block, uint64_t oid, uint32_t type, uint32_t subtype,
 	size_t key_area, keys_len = 0, vals_len = 0;
 	size_t longest_key = 0, longest_val = 0;
 
-	if (table_len < APFS_TOC_MIN)
+	/*
+	 * macOS reserves the table of contents for a full node, and fsck_apfs
+	 * rejects a smaller one ("invalid btn_table_space"). Fixed-size
+	 * records: (node size - 56) / (key + value + 4) entries, 448 bytes
+	 * for the object map and 576 for a free queue. Variable-size
+	 * records: eight entries.
+	 */
+	if (fixed)
+		table_len = ((APFS_BLOCK_SIZE - sizeof(*node)) /
+		    (fixed_key + fixed_val + toc_size)) * toc_size;
+	else if (table_len < APFS_TOC_MIN)
 		table_len = APFS_TOC_MIN;
 	key_area = sizeof(*node) + table_len;
 

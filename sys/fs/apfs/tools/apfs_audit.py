@@ -212,6 +212,35 @@ def lint_fq_trees(sm):
     return e
 
 
+def lint_node_tables(nodes, bs):
+    """BTN-TABLE: errors for tree nodes whose table of contents is smaller
+    than macOS reserves. nodes holds (owner, paddr, flags, nkeys, table_len,
+    free_len, info) for every node walked. macOS-formatted disks have 448
+    bytes in every object-map node and 576 in every free-queue node, which
+    is (node size - 56) / (key + value + 4) entries of 4 bytes, however few
+    keys the node holds; fsck_apfs 12.7.6 reports \"invalid btn_table_space\"
+    for less. A node with no free space left is exempt (the table gave way
+    to the entries). Variable-size nodes: at least 64 bytes, a multiple of
+    8 entries, observed only."""
+    e = []
+    for owner, p, flags, nkeys, tl, free, info in nodes:
+        if free == 0:
+            continue
+        if flags & 4:
+            ksz, vsz = info
+            if ksz == 0:
+                continue
+            cap = ((bs - 56) // (ksz + vsz + 4)) * 4
+            if tl < cap:
+                e.append("%s: node at block %d has a %d byte table, macOS "
+                         "reserves %d (%d + %d byte records)" %
+                         (owner, p, tl, cap, ksz, vsz))
+        elif tl < 64:
+            e.append("%s: node at block %d has a %d byte table, macOS "
+                     "reserves at least 64" % (owner, p, tl))
+    return e
+
+
 def lint_cpm_order(order, data_base, idx, blocks):
     """CP-ORDER: errors for checkpoint map entries (oid, paddr) that are not
     in data ring order starting at slot idx."""
@@ -323,6 +352,7 @@ def find_partition(img):
 class Audit:
     def __init__(self, img, want_xid=None, verbose=False, lint=False):
         self.lint = lint
+        self.node_log = []
         self.img = img
         self.want_xid = want_xid
         self.verbose = verbose
@@ -501,6 +531,8 @@ class Audit:
                 self.claim(p, 1, "%s node" % owner)
                 self.meta_seen.add(p)
             flags, level, ents = parse_node(b, self.bs, info)
+            self.node_log.append((owner, p, flags, u32(b, 36), u16(b, 42),
+                                  u16(b, 46), info))
             if flags & 2:
                 for k, v in ents:
                     on_leaf(k, v)
@@ -1053,6 +1085,12 @@ class Audit:
         rule("SM-FQ-TREES", "slots 0 and 1 have free-queue trees (every "
              "macOS checkpoint seen does; empty queues never seen)", e)
 
+        # BTN-TABLE
+        e = lint_node_tables(self.node_log, bs)
+        rule("BTN-TABLE", "B-tree nodes reserve a table of contents sized "
+             "for a full node (macOS: 448 bytes object map, 576 free "
+             "queue); fsck_apfs: invalid btn_table_space", e[:12])
+
         # CP-ORDER
         idx = u32(self.sb, 144)
         blocks = max(self.data_blocks, 1)
@@ -1338,6 +1376,26 @@ def selftest():
           "flagged")
     check(lint_cpm_order([(1, 4999), (2, 4000)], 4000, 999, 1000) == [],
           "lint: ring order wraps at the end of the data area")
+    # BTN-TABLE fixtures: the table sizes decoded from a macOS-formatted
+    # disk (448 object map, 576 free queue) and the sizes fsck_apfs 12.7.6
+    # rejected on newfs_apfs output (64) and on driver commits (8, 12).
+    # Tuple: (owner, paddr, flags, nkeys, table_len, free_len, (ksz, vsz)).
+    check(lint_node_tables([("omap", 1990, 7, 12, 448, 3136, (16, 16)),
+                            ("fq", 28, 7, 0, 576, 3424, (16, 8))], 4096) == [],
+          "lint: macOS table sizes pass")
+    check(len(lint_node_tables([("omap", 1975, 7, 1, 64, 3904, (16, 16))],
+                               4096)) == 1,
+          "lint: newfs_apfs's 64 byte object-map table is flagged")
+    check(len(lint_node_tables([("omap", 1995, 7, 2, 8, 3928, (16, 16)),
+                                ("omap", 2005, 7, 3, 12, 3892, (16, 16))],
+                               4096)) == 2,
+          "lint: the driver's exact-size tables are flagged")
+    check(lint_node_tables([("omap", 9, 7, 111, 4, 0, (16, 16))], 4096) == [],
+          "lint: a full node may give the table room back")
+    check(len(lint_node_tables([("fs", 5, 3, 4, 32, 3000, (0, 0))],
+                               4096)) == 1,
+          "lint: a variable-size node with under 64 bytes of table is "
+          "flagged")
     print("%d failure(s)" % fails)
     return 1 if fails else 0
 

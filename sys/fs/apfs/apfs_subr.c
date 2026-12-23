@@ -2636,12 +2636,74 @@ out:
 	return error;
 }
 
+/* APFS_BTN_BEGIN: cut out and tested by tests/fs/apfs/run_t_btree_node.sh */
 struct apfs_btree_entry_ref {
 	void *key;
 	size_t key_len;
 	void *val;
 	size_t val_len;
 };
+
+/*
+ * Size of the table of contents of a node. macOS reserves room for a full
+ * node, not for the entries a node holds: fsck_apfs rejects a smaller table
+ * ("invalid btn_table_space"). On a 4096-byte node that is 448 bytes for the
+ * 16 + 16 byte object-map records and 576 bytes for the 16 + 8 byte
+ * free-queue records, which is (node size - 56) / (key + value + 4) entries
+ * of 4 bytes. A node whose records have variable sizes grows its table in
+ * steps of eight entries, with a minimum of eight. The table never takes room
+ * the entries need, so a nearly full node is written as before.
+ */
+static uint32_t
+apfs_btree_table_len(struct apfsmount *amp, uint16_t flags,
+    const struct apfs_btree_entry_ref *entries, uint32_t nentries,
+    const btree_info_t *info)
+{
+	const bool fixed = (flags & BTNODE_FIXED_KV_SIZE) != 0;
+	const uint32_t toc_size = fixed ? sizeof(btree_toc_fixed_entry_t) :
+	    sizeof(btree_toc_entry_t);
+	const uint32_t hdr = sizeof(btree_node_phys_t);
+	uint32_t data_end = amp->am_block_size -
+	    ((flags & BTNODE_ROOT) ? sizeof(btree_info_t) : 0);
+	uint32_t min_len = nentries * toc_size;
+	uint32_t want, avail;
+	uint64_t used = 0;
+
+	if (fixed) {
+		uint32_t ksz = 0, vsz = 0;
+
+		if (info != NULL) {
+			ksz = le32toh(info->bt_key_size);
+			vsz = le32toh(info->bt_val_size);
+		}
+		if ((ksz == 0 || vsz == 0) && nentries > 0) {
+			ksz = entries[0].key_len;
+			vsz = entries[0].val_len;
+		}
+		if (ksz == 0 || amp->am_block_size <= hdr)
+			return min_len;
+		want = ((amp->am_block_size - hdr) / (ksz + vsz + toc_size)) *
+		    toc_size;
+	} else {
+		want = ((nentries + 7) / 8) * 8 * toc_size;
+		if (want < 8 * toc_size)
+			want = 8 * toc_size;
+	}
+	if (want < min_len)
+		want = min_len;
+
+	for (uint32_t i = 0; i < nentries; i++)
+		used += (uint64_t)entries[i].key_len + entries[i].val_len;
+	if (used + hdr >= data_end)
+		return min_len;
+	avail = data_end - hdr - (uint32_t)used;
+	if (want > avail) {
+		want = (avail / toc_size) * toc_size;
+		if (want < min_len)
+			want = min_len;
+	}
+	return want;
+}
 
 static int
 apfs_btree_write_node_entries(struct apfsmount *amp, void *node_buf, uint16_t flags,
@@ -2654,9 +2716,8 @@ apfs_btree_write_node_entries(struct apfsmount *amp, void *node_buf, uint16_t fl
 	node->btn_level = htole16(level);
 	node->btn_nkeys = htole32(nentries);
 
-	uint32_t toc_size = (flags & BTNODE_FIXED_KV_SIZE) ?
-	    sizeof(btree_toc_fixed_entry_t) : sizeof(btree_toc_entry_t);
-	uint32_t table_len = nentries * toc_size;
+	uint32_t table_len = apfs_btree_table_len(amp, flags, entries, nentries,
+	    info);
 	node->btn_table_space_off = htole16(0);
 	node->btn_table_space_len = htole16(table_len);
 
@@ -2717,6 +2778,7 @@ apfs_btree_write_node_entries(struct apfsmount *amp, void *node_buf, uint16_t fl
 
 	return 0;
 }
+/* APFS_BTN_END */
 
 static void
 apfs_btree_free_entry_refs(struct apfs_btree_entry_ref *entries, uint32_t count)

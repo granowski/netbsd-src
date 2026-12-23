@@ -219,8 +219,17 @@ find_volumes()
 	local disk line
 	disk=${IMGDISK#/dev/}
 	line=$(awk -v img="$disk" '
+	# A container macOS cannot load is listed as "Container ERROR -69808",
+	# with its disk in the "APFS Container Reference" line. Reset the name
+	# at every container heading so a failed container is never mistaken
+	# for the one listed before it.
+	/^\+-- Container/ { cont = "" }
 	match($0, /\+-- Container disk[0-9]+/) {
 		split(substr($0, RSTART, RLENGTH), a, " "); cont = a[3]
+	}
+	match($0, /APFS Container Reference: +disk[0-9]+/) {
+		split(substr($0, RSTART, RLENGTH), a, " ")
+		if (cont == "") cont = a[4]
 	}
 	match($0, /\+-< Physical Store disk[0-9]+(s[0-9]+)?/) {
 		split(substr($0, RSTART, RLENGTH), a, " "); st = a[4]
