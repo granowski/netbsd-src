@@ -70,7 +70,14 @@
 #define APFS_PRIVATE_DIR_INO	3
 #define APFS_MIN_USER_INO	16
 #define APFS_MIN_DOC_ID		3
-#define APFS_VOL_OWN_BLOCKS	6
+/*
+ * Blocks counted in apfs_fs_alloc_count: the volume object map and its tree
+ * node, and the root, extent-reference and snapshot trees. The volume
+ * superblock itself is not counted: macOS's twogiga.img holds 239 volume
+ * blocks (222 data, 12 file-tree nodes, 1 each of the other four and the
+ * superblock) and stores 238, and fsck_apfs expects 5 on a fresh volume.
+ */
+#define APFS_VOL_OWN_BLOCKS	5
 #define APFS_WRITER_ID		"newfs_apfs (NetBSD)"
 #define APFS_NX_EPHEMERAL_INFO_OFF	1312
 #define APFS_NX_EPH_INFO0	((8ULL << 32) | (4ULL << 16) | 1ULL)
@@ -861,6 +868,7 @@ struct layout {
 	uint64_t	cib_count;
 	uint32_t	desc_blocks;
 	uint32_t	data_blocks;
+	uint32_t	fq_main_limit;
 	uint64_t	desc_base;
 	uint64_t	data_base;
 	uint64_t	ipbm_base;
@@ -1046,6 +1054,21 @@ compute_layout(uint64_t block_count, struct layout *l)
 	l->data_blocks = (uint32_t)MIN(MAX(block_count / 256, (uint64_t)32),
 	    (uint64_t)16384);
 
+	/*
+	 * sfq_tree_node_limit of the main free queue. macOS scales it with
+	 * the container and caps it at 512: 15 at 2 chunks (64086 blocks),
+	 * 213 at 15 chunks (482806 blocks), 512 at 116 chunks. The line is
+	 * fitted to those two small sizes, not derived; the kernel check
+	 * that rejected a fixed 512 on the 15 chunk container is not
+	 * documented.
+	 */
+	if (l->chunk_count <= 2)
+		l->fq_main_limit = 15;
+	else
+		l->fq_main_limit = (uint32_t)MIN(
+		    15 + ((l->chunk_count - 2) * 198 + 6) / 13,
+		    (uint64_t)512);
+
 	l->desc_base = APFS_DESC_BASE;
 	l->data_base = l->desc_base + l->desc_blocks;
 	l->ipbm_base = l->data_base + l->data_blocks;
@@ -1217,7 +1240,8 @@ format_apfs(int fd, uint64_t block_count, const char *volname)
 	put16(block, offsetof(spaceman_phys_t, free_queues) + 24, 1);
 	put64(block, offsetof(spaceman_phys_t, free_queues) + 40 + 8,
 	    APFS_OID_FQ_MAIN);
-	put16(block, offsetof(spaceman_phys_t, free_queues) + 40 + 24, 512);
+	put16(block, offsetof(spaceman_phys_t, free_queues) + 40 + 24,
+	    (uint16_t)l.fq_main_limit);
 	sm->ip_bm_free_head = htole16(1);
 	sm->ip_bm_free_tail = htole16(APFS_IP_BM_SLOTS - 1);
 	sm->ip_bm_xid_offset = htole32(APFS_SM_RING_XID_OFF);

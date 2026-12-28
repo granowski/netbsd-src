@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>APFS Driver: Checkpoint Rings and Their Sizes</title>
+  <link rel="stylesheet" href="../../style.css">
+</head>
+<body>
+<header>
+  <h1>Checkpoint Rings and Their Sizes</h1>
+  <p>NetBSD APFS driver: what the checkpoint descriptor ring and the checkpoint data ring hold, what has to fit in them, why their sizes matter, and what the formatter does today.</p>
+  <nav>
+    <a href="../index.html">Back to APFS driver index</a>
+  </nav>
+</header>
+
+<main>
+
+<section id="summary">
+  <h2>Short answers</h2>
+  <ul>
+    <li><strong>What are the rings?</strong> Two reserved regions of the container. The <em>descriptor ring</em> holds, for each commit, the checkpoint-map block(s) and one copy of the container superblock. The <em>data ring</em> holds a full copy of every ephemeral object (space manager, reaper, free-queue tree nodes) for each commit. Both are used as circles: when the end is reached, writing continues at the start.</li>
+    <li><strong>Why do they exist?</strong> A commit never overwrites the previous checkpoint. It writes a complete new one beside it, and the new checkpoint only becomes real when its container superblock is written last. If power fails first, the old checkpoint is still intact. The rings are where those side-by-side copies live.</li>
+    <li><strong>What do their sizes decide?</strong> How many old checkpoints survive for crash recovery, and whether a commit can find room at all. If the data ring cannot hold the old and the new set of ephemeral objects at once, the commit fails. If the descriptor ring is small, old checkpoints are overwritten sooner, which in turn limits how long freed blocks must be held back (see the reclaim gate).</li>
+    <li><strong>Should a size be tied to the disk size?</strong> No. The requirements below do not mention the disk size. The disk size only changes how much headroom you can afford. The formatter should compute the sizes from the requirements and clamp them to what the disk can spare. The current formatter uses size bands and a divisor instead, which is a calibration on two disk sizes, not a design (see <a href="#formatter-today">What the formatter does today</a>).</li>
+  </ul>
+</section>
+
+<section id="layout">
+  <h2>Where the rings are</h2>
+  <p>
+    Block 0 holds a copy of the container superblock. It names both rings with <code>nx_xp_desc_base</code>, <code>nx_xp_desc_blocks</code>, <code>nx_xp_data_base</code>
+    and <code>nx_xp_data_blocks</code>. On the disks decoded so far the order is: block 0, the descriptor ring, the data ring, the internal-pool bitmap ring, the
+    internal pool, then the main area. (The order is observed on macOS-formatted disks. The Apple reference does not prescribe it.)
+  </p>
+  <figure class="diagram">
+    <img src="../images/checkpoint-rings.svg" alt="The descriptor ring with map and superblock pairs per checkpoint, and the data ring with copies of the ephemeral objects">
+    <figcaption>One commit writes one new slot group in each ring. The old group stays until it is overwritten on a later lap.</figcaption>
+  </figure>
+</section>
+
+<section id="descriptor-ring">
+  <h2>The descriptor ring</h2>
+  <p>
+    <strong>Spec.</strong> The area contains <code>checkpoint_map_phys_t</code> and <code>nx_superblock_t</code> blocks. To mount, read every slot, take the container
+    superblock with the highest XID that is not malformed, and use its <code>nx_xp_desc_*</code> and <code>nx_xp_data_*</code> fields to find that checkpoint's map blocks
+    and objects. The area is a ring buffer stored as an array, so reading a checkpoint backward from its superblock can wrap around.
+  </p>
+  <p>
+    <strong>One checkpoint in the ring</strong> is <code>ceil(entries / 101)</code> checkpoint-map blocks followed by one superblock. 101 is the number of
+    <code>checkpoint_mapping_t</code> entries (40 bytes each) that fit in a 4096-byte block after the 40-byte header. A container with at most 101 ephemeral objects
+    therefore uses 2 slots per checkpoint. The driver writes the new group at <code>(old index + old length) mod ring size</code>
+    (<code>apfs_tx_commit</code>, <code>sys/fs/apfs/apfs_subr.c</code>), and refuses with <code>ENOSPC</code> if <code>old length + new length</code> exceeds the ring.
+  </p>
+  <p>
+    <strong>What the size decides.</strong> With 2 slots per checkpoint a ring of <em>R</em> blocks holds about <em>R/2</em> checkpoints. The newest is the one in use. The
+    others are the fall-back points if the newest turns out malformed, which is exactly what macOS did on the NetBSD-written disks (it rejected XIDs and mounted an older one).
+    A larger ring means more fall-back points. A ring that is too small (fewer than 2 checkpoints, 4 slots) cannot commit at all.
+  </p>
+</section>
+
+<section id="data-ring">
+  <h2>The data ring</h2>
+  <p>
+    <strong>Spec.</strong> The checkpoint data area contains the ephemeral objects: in-memory state that is written to disk only as part of a checkpoint and read back at mount.
+    Each checkpoint lists them in its checkpoint-map blocks.
+  </p>
+  <p>
+    <strong>What macOS requires of the layout</strong> (observed in macOS's own error text, then fixed in the driver): the objects of one checkpoint must sit in consecutive
+    slots starting at <code>nx_xp_data_index</code>, and entry <em>k</em> of the checkpoint map must be the object in slot <code>index + k</code>. Every object's <code>o_xid</code>
+    must equal the checkpoint's XID, even if the object did not change. See <a href="commit-path.html">commit-path.html</a>.
+  </p>
+  <p>
+    <strong>What has to fit.</strong> The driver copies the whole set into new slots on every commit and keeps the previous set alive until the new superblock is written. So at
+    commit time the ring must hold the old set <em>and</em> the new one: <code>old_len + new_count + 1 &lt;= nx_xp_data_blocks</code>
+    (<code>apfs_tx_alloc_ephemeral</code>). One set is the space manager, the reaper, the reap list if any, and every node of every free-queue tree. The free-queue trees are the
+    only part that varies. Their size is bounded by <code>sfq_tree_node_limit</code> in each <code>spaceman_free_queue_t</code> (observed on macOS: 1 for the pool queue, 512 for the main queue).
+    So the worst case for one set is about 2 + 1 + 512, and the ring must hold about twice that, plus the headroom you want for more than one old checkpoint.
+  </p>
+  <p>
+    <strong>The reference ties the two together.</strong> <code>nx_ephemeral_info[0]</code> in the container superblock records how the data area's size was chosen:
+    <code>(min_block_count &lt;&lt; 32) | ((NX_MAX_FILE_SYSTEM_EPH_STRUCTS &amp; 0xFFFF) &lt;&lt; 16) | NX_EPH_INFO_VERSION_1</code>. For a container larger than 128 MiB,
+    <code>min_block_count</code> is <code>NX_EPH_MIN_BLOCK_COUNT</code> (8). Otherwise it is the main free queue's <code>sfq_tree_node_limit</code>. The page does not say what
+    the formula for the data area is, only that a small container ties it to the queue's node limit. <code>newfs_apfs</code> writes this field with the &gt;128 MiB value, which matches the macOS-formatted disks.
+  </p>
+</section>
+
+<section id="reclaim-gate">
+  <h2>Why the ring size is tied to the free queues (the reclaim gate)</h2>
+  <p>
+    A block freed by one commit is not released at once. It waits in a free queue until no checkpoint that might still be mounted can reference it. The checkpoints that might be
+    mounted are the ones still in the descriptor ring. The driver therefore refuses to overwrite a ring slot whose checkpoint is not older than the oldest XID in the free queues
+    the new checkpoint keeps (<code>tx_fq_oldest</code> in <code>apfs_tx_commit</code>). If the check fails, the commit stops with <code>ENOSPC</code> and prints
+    <code>apfs: DATA NOT WRITTEN: tx_commit ... blocks reclaim</code>.
+  </p>
+  <p>
+    That is how a small ring caused the "filesystem full" error on the 2 GB disk: its descriptor ring is 24 blocks (about 12 checkpoints). macOS's pending-free queue on that disk held entries
+    older than that, and the ring had already wrapped, so every slot looked still in use. The fix computed the gate from the queues of the <em>new</em> checkpoint, not the one read at mount.
+    The general lesson is that the delay macOS applies to its own frees (about 30 commits was observed) and the number of checkpoints the ring keeps must be consistent with each other.
+    Whether the driver's gate is exactly the right invariant is still open in <code>TODO.md</code>.
+  </p>
+</section>
+
+<section id="requirements">
+  <h2>Size-independent requirements</h2>
+  <p>Everything here follows from the structures above. None of it names a disk size.</p>
+  <table>
+    <thead><tr><th>Ring</th><th>Requirement</th><th>Source</th></tr></thead>
+    <tbody>
+      <tr><td>Descriptor</td><td><code>blocks &gt;= 2 x (ceil(max objects / 101) + 1)</code>, so the old and the new checkpoint fit. Add the number of fall-back checkpoints wanted.</td><td>driver (<code>apfs_tx_commit</code>)</td></tr>
+      <tr><td>Data</td><td><code>blocks &gt;= 2 x (2 + 1 + max free-queue nodes)</code>. Add headroom for more than one old set.</td><td>driver (<code>apfs_tx_alloc_ephemeral</code>)</td></tr>
+      <tr><td>Both</td><td>Slots stay inside the ring (modulo its size), so any base and any size work.</td><td>driver</td></tr>
+      <tr><td>Both</td><td>The ring must not overlap block 0, the pool bitmap ring, the pool or the main area.</td><td>layout</td></tr>
+      <tr><td>Both</td><td>The fall-back depth of the descriptor ring must not be shorter than the free-queue delay in use.</td><td>reclaim gate</td></tr>
+      <tr><td>Container</td><td><code>nx_ephemeral_info[0]</code> matches how the data area was sized.</td><td>Apple reference</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section id="measured">
+  <h2>What has been measured</h2>
+  <table>
+    <thead><tr><th>Disk</th><th>Blocks</th><th>Descriptor ring</th><th>Data ring</th><th>Notes</th></tr></thead>
+    <tbody>
+      <tr><td>macOS-formatted, 14.5 GB (<code>sdd-master.img</code>)</td><td>3,789,686</td><td>100</td><td>9,488</td><td>main queue limit 512, pool queue limit 1</td></tr>
+      <tr><td><code>newfs_apfs</code>, 14.5 GB (<code>sdc2-xid3-stageB.img</code>)</td><td>3,789,686</td><td>100</td><td>14,803</td><td>block count / 256. A different 14.5 GB disk from the same formatter code mounted on macOS at XID 1 (its ring sizes were not recorded)</td></tr>
+      <tr><td><code>newfs_apfs</code>, 1.8 GB (<code>/dev/sdc</code>)</td><td>482,806</td><td>24</td><td>1,885</td><td>block count / 256; macOS kernel rejected the space manager (see below)</td></tr>
+      <tr><td>macOS-formatted, 1.8 GB (<code>twogiga.img</code>, <code>2GIG-fresh-formatted-case-sensitive.img</code>)</td><td>482,806</td><td>24</td><td>1,892</td><td>main queue limit 213, pool 48 blocks; both disks agree</td></tr>
+      <tr><td>macOS-formatted, 250 MB (<code>wristband-mac-formatted-initial-mounted.img</code>)</td><td>64,086</td><td>8</td><td>332</td><td>main queue limit 15, pool 9 blocks</td></tr>
+    </tbody>
+  </table>
+  <p>
+    Two macOS-formatted disks give two data points: 24 and 100 for the descriptor ring, and 9,488 for the data ring at the large size. A divisor of 256 reproduces neither the macOS
+    value at 14.5 GB (it gives 14,803) nor anything known at other sizes. The macOS kernel accepted the macOS value (9,488). It also accepted a 14.5 GB disk from this formatter, whose
+    data ring the formula sets to 14,803 (not recorded for that disk, so this is inferred). If so, the data ring size is not checked against a formula. Neither observation shows which sizes are too small.
+  </p>
+</section>
+
+<section id="formatter-today">
+  <h2>What the formatter does today</h2>
+  <p>
+    <code>compute_layout</code> in <code>sbin/newfs_apfs/newfs_apfs.c</code> picks <code>desc_blocks</code> by size band (8 blocks below 32,768 container blocks, 24 below 1,048,576, otherwise 100) and
+    <code>data_blocks = clamp(block_count / 256, 32, 16384)</code>. The bands and the divisor are calibration on the two disk sizes above. They are not derived from the requirements in the table, and
+    nothing checks them against the queue node limit that bounds the worst case. This should be replaced by a calculation from the requirements, with the disk size used only to cap the result.
+    That change is recorded in <code>TODO.md</code>; it has not been made.
+  </p>
+</section>
+
+<section id="open">
+  <h2>Open questions</h2>
+  <ul>
+    <li><strong>Likely lead (not confirmed):</strong> the main free queue's <code>sfq_tree_node_limit</code>. macOS writes 15, 213 and 512 at 2, 15 and 116 chunks; <code>newfs_apfs</code> wrote 512 everywhere, and this is the only static difference in the space manager of a 1.8 GB container. The formatter now scales it (a line fitted to two sizes). Only a Mac mount of a fresh image will show whether this is rule 279.</li>
+    <li>The macOS kernel (version 1934.141.2) rejected the space manager of every checkpoint (XIDs 1 to 7) on a 1.8 GB disk written by this formatter, with <code>spaceman_sanity_check:279</code>, while it accepted a 14.5 GB disk from the same formatter code. All bytes of the space manager, chunk-info block and bitmaps that the offline audit and a field-by-field diff could compare match the macOS pattern, and <code>fsck_apfs -n</code> accepted the same layout earlier. The rule behind line 279 is not documented. A ring or queue-limit size that fails an unpublished minimum at this size is one candidate, not a finding.</li>
+    <li>Whether the descriptor ring and data ring need to hold a minimum number of checkpoints for macOS to accept a container.</li>
+    <li>How macOS derives its data ring size (9,488 at 3,789,686 blocks).</li>
+  </ul>
+</section>
+
+</main>
+</body>
+</html>

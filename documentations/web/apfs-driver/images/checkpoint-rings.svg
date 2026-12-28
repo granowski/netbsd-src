@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 470" font-family="sans-serif" font-size="13">
+  <title>The two checkpoint rings</title>
+  <rect x="0" y="0" width="900" height="470" fill="#ffffff"/>
+
+  <text x="20" y="26" font-size="16" font-weight="bold">Checkpoint descriptor ring (nx_xp_desc_base, nx_xp_desc_blocks)</text>
+  <text x="20" y="46" fill="#444">Each commit appends: checkpoint-map block(s), then one container superblock. Index and length say which slots are the newest checkpoint.</text>
+
+  <!-- descriptor ring: 12 slots -->
+  <g stroke="#333" stroke-width="1">
+    <rect x="20"  y="60" width="60" height="44" fill="#d9d9d9"/>
+    <rect x="80"  y="60" width="60" height="44" fill="#d9d9d9"/>
+    <rect x="140" y="60" width="60" height="44" fill="#d9d9d9"/>
+    <rect x="200" y="60" width="60" height="44" fill="#d9d9d9"/>
+    <rect x="260" y="60" width="60" height="44" fill="#cfe2f3"/>
+    <rect x="320" y="60" width="60" height="44" fill="#9fc5e8"/>
+    <rect x="380" y="60" width="60" height="44" fill="#cfe2f3"/>
+    <rect x="440" y="60" width="60" height="44" fill="#9fc5e8"/>
+    <rect x="500" y="60" width="60" height="44" fill="#ffe599"/>
+    <rect x="560" y="60" width="60" height="44" fill="#f6b26b"/>
+    <rect x="620" y="60" width="60" height="44" fill="#ffffff" stroke-dasharray="4 3"/>
+    <rect x="680" y="60" width="60" height="44" fill="#ffffff" stroke-dasharray="4 3"/>
+  </g>
+  <g text-anchor="middle" fill="#222">
+    <text x="50"  y="86">old</text>
+    <text x="110" y="86">old</text>
+    <text x="170" y="86">old</text>
+    <text x="230" y="86">old</text>
+    <text x="290" y="82">map</text><text x="290" y="97">xid n-1</text>
+    <text x="350" y="82">super</text><text x="350" y="97">xid n-1</text>
+    <text x="410" y="82">map</text><text x="410" y="97">xid n</text>
+    <text x="470" y="82">super</text><text x="470" y="97">xid n</text>
+    <text x="530" y="82">map</text><text x="530" y="97">new</text>
+    <text x="590" y="82">super</text><text x="590" y="97">new</text>
+    <text x="650" y="86">next</text>
+    <text x="710" y="86">next</text>
+  </g>
+  <text x="20" y="124" fill="#444">Grey: older checkpoints kept for crash recovery. Blue: the checkpoint macOS or the driver mounts from. Orange: the commit being written now.</text>
+  <text x="20" y="142" fill="#444">The ring wraps. A slot may be overwritten only after the checkpoint in it is no longer needed (see the reclaim gate below).</text>
+
+  <text x="20" y="190" font-size="16" font-weight="bold">Checkpoint data ring (nx_xp_data_base, nx_xp_data_blocks)</text>
+  <text x="20" y="210" fill="#444">Each commit writes a full copy of every ephemeral object, in consecutive slots, in the same order as the checkpoint map lists them.</text>
+
+  <g stroke="#333" stroke-width="1">
+    <rect x="20"  y="224" width="44" height="44" fill="#d9d9d9"/>
+    <rect x="64"  y="224" width="44" height="44" fill="#d9d9d9"/>
+    <rect x="108" y="224" width="44" height="44" fill="#d9d9d9"/>
+    <rect x="152" y="224" width="44" height="44" fill="#d9d9d9"/>
+    <rect x="196" y="224" width="44" height="44" fill="#d9d9d9"/>
+    <rect x="240" y="224" width="44" height="44" fill="#9fc5e8"/>
+    <rect x="284" y="224" width="44" height="44" fill="#9fc5e8"/>
+    <rect x="328" y="224" width="44" height="44" fill="#9fc5e8"/>
+    <rect x="372" y="224" width="44" height="44" fill="#9fc5e8"/>
+    <rect x="416" y="224" width="44" height="44" fill="#f6b26b"/>
+    <rect x="460" y="224" width="44" height="44" fill="#f6b26b"/>
+    <rect x="504" y="224" width="44" height="44" fill="#f6b26b"/>
+    <rect x="548" y="224" width="44" height="44" fill="#f6b26b"/>
+    <rect x="592" y="224" width="44" height="44" fill="#ffffff" stroke-dasharray="4 3"/>
+    <rect x="636" y="224" width="44" height="44" fill="#ffffff" stroke-dasharray="4 3"/>
+    <rect x="680" y="224" width="44" height="44" fill="#ffffff" stroke-dasharray="4 3"/>
+  </g>
+  <g text-anchor="middle" fill="#222" font-size="11">
+    <text x="262" y="250">space</text>
+    <text x="306" y="250">reaper</text>
+    <text x="350" y="250">fq tree</text>
+    <text x="394" y="250">fq tree</text>
+    <text x="438" y="250">space</text>
+    <text x="482" y="250">reaper</text>
+    <text x="526" y="250">fq tree</text>
+    <text x="570" y="250">fq tree</text>
+  </g>
+  <text x="20" y="288" fill="#444">Blue: the objects of the mounted checkpoint (nx_xp_data_index, nx_xp_data_len). Orange: the new copy. The driver needs room for both at once.</text>
+
+  <text x="20" y="330" font-size="16" font-weight="bold">What decides the sizes</text>
+  <g fill="#222">
+    <text x="20" y="352">1. Descriptor ring: room for (blocks per checkpoint) x (checkpoints you want to fall back to). One checkpoint = ceil(map entries / 101) map blocks + 1 superblock.</text>
+    <text x="20" y="372">2. Data ring: room for two full sets of ephemeral objects (old + new). One set = space manager + reaper + every free-queue tree node.</text>
+    <text x="20" y="392">3. Free-queue node limit (sfq_tree_node_limit, 512 on the main queue) bounds the worst case of item 2.</text>
+    <text x="20" y="412">4. Reclaim gate: the ring slot about to be overwritten must hold a checkpoint older than every XID still waiting in a free queue.</text>
+    <text x="20" y="432">5. Nothing in 1 to 4 names a disk size. Size only changes how much headroom the rings have.</text>
+  </g>
+</svg>

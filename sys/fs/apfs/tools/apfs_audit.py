@@ -55,6 +55,7 @@ F_QUEUE = 4     # queued in the free queue
 F_RESV = 8      # fixed region (ring, internal pool): not bitmap space
 F_DATA = 16     # claimed by file data (may legitimately be shared)
 
+J_TYPE_INODE = 3
 J_TYPE_FILE_EXTENT = 8
 J_TYPE_DIR_REC = 9
 APFS_INCOMPAT_CASE_INSENSITIVE = 0x1
@@ -84,6 +85,63 @@ def fletcher64(b):
     c1 = MASK32 - ((s1 + s2) % MASK32)
     c2 = MASK32 - ((s1 + c1) % MASK32)
     return (c2 << 32) | c1
+
+
+def fq_limit_model(chunks):
+    """Main free queue node limit macOS writes for a container of `chunks`
+    chunks. A line through the two small macOS disks seen, capped at 512."""
+    if chunks <= 2:
+        return 15
+    return min(512, 15 + ((chunks - 2) * 198 + 6) // 13)
+
+
+def lint_fq_limit(chunks, limit):
+    want = fq_limit_model(chunks)
+    if limit != want:
+        return ["main queue node limit %d, macOS writes %d for %d chunk(s)" %
+                (limit, want, chunks)]
+    return []
+
+
+def check_omap_oids(oids, next_oid):
+    """OMAP-OID: errors for object map records whose oid is at or above the
+    container's nx_next_oid. A virtual oid is handed out from nx_next_oid, so
+    a record above it names an object that was never allocated; macOS
+    rejects the checkpoint (omap_recent_sanity_callback returned 22 for oid
+    15303, a block address, on a container whose nx_next_oid was far lower).
+    macOS reference: nx_next_oid 1042, volume object map oids 1028 to 1041."""
+    bad = sorted(o for o in oids if o >= next_oid)
+    if not bad:
+        return []
+    return ["%d object map oid(s) at or above nx_next_oid %d (first %d)" %
+            (len(bad), next_oid, bad[0])]
+
+
+def check_vol_counters(vb, owned, modes):
+    """VOL-COUNTERS: errors for a volume superblock whose counters disagree
+    with what the trees hold. owned is the number of blocks the volume owns
+    (file data, tree nodes, object map; not the superblock itself, which
+    macOS leaves out of apfs_fs_alloc_count). modes maps the file type bits
+    of every user inode (id 16 and up) to a count. The root directory and
+    the private directory (ids 2 and 3) are not counted in
+    apfs_num_directories: on the macOS-formatted 2 GB disk the counter
+    is 15 for 17 directory inodes, and the file count (92) and the block
+    count (238 of 239 volume blocks) match a recount exactly."""
+    errs = []
+    if u64(vb, 88) != owned:
+        errs.append("apfs_fs_alloc_count is %d, the volume owns %d blocks" %
+                    (u64(vb, 88), owned))
+    other = sum(n for m, n in modes.items()
+                if m not in (0o100000, 0o040000, 0o120000))
+    want = (("apfs_num_files", 184, modes.get(0o100000, 0)),
+            ("apfs_num_directories", 192, modes.get(0o040000, 0)),
+            ("apfs_num_symlinks", 200, modes.get(0o120000, 0)),
+            ("apfs_num_other_fsobjects", 208, other))
+    for label, off, n in want:
+        if u64(vb, off) != n:
+            errs.append("%s is %d, the file tree holds %d" %
+                        (label, u64(vb, off), n))
+    return errs
 
 
 def checksum_ok(b):
@@ -403,6 +461,8 @@ class Audit:
         self.verbose = verbose
         self.problems = 0
         self.notes = []
+        self.vol_own = set()
+        self.vol_modes = {}
 
     # ---- helpers ----------------------------------------------------
     def problem(self, text):
@@ -413,6 +473,9 @@ class Audit:
         print("note: " + text)
 
     def claim(self, start, count, owner, data=False):
+        if owner.startswith("volume ") and not owner.endswith("superblock"):
+            # Blocks the volume owns, for the VOL-COUNTERS check
+            self.vol_own.update(range(start, start + count))
         for p in range(start, start + count):
             if p < 0 or p >= self.nblocks:
                 self.problem("%s references block %d outside the container" %
@@ -859,11 +922,15 @@ class Audit:
         self.vol_ci = (incompat & APFS_INCOMPAT_CASE_INSENSITIVE) != 0
         self.drec_checked = 0
         self.drec_unverified = 0
+        self.vol_own = set()
+        self.vol_modes = {}
         self.note("%s is %s (incompatible features 0x%x)" %
                   (name, "case-insensitive" if self.vol_ci
                    else "case-sensitive", incompat))
         omap_paddr = u64(vb, 128)
         live = self.load_omap(omap_paddr, name)
+        for text in check_omap_oids(live, u64(self.sb, 88)):
+            self.problem("OMAP-OID %s: %s" % (name, text))
         trees = (("root", u64(vb, 136), u32(vb, 116)),
                  ("extent ref", u64(vb, 144), u32(vb, 120)),
                  ("snapshot meta", u64(vb, 152), u32(vb, 124)))
@@ -889,12 +956,19 @@ class Audit:
         if u64(vb, 1024) or u64(vb, 1032):
             self.note("%s has an integrity or file extent tree that this "
                       "tool does not walk" % name)
+        for text in check_vol_counters(vb, len(self.vol_own),
+                                       self.vol_modes):
+            self.problem("VOL-COUNTERS %s: %s" % (name, text))
 
     def leaf_handler(self, label, name):
         bs = self.bs
         if label == "root":
             def leaf(k, v):
                 t = u64(k, 0) >> 60
+                if (t == J_TYPE_INODE and len(v) >= 82 and
+                        (u64(k, 0) & 0x0FFFFFFFFFFFFFFF) >= 16):
+                    fmt = u16(v, 80) & 0o170000
+                    self.vol_modes[fmt] = self.vol_modes.get(fmt, 0) + 1
                 if t == J_TYPE_DIR_REC:
                     self.drec_checked += 1
                     bad = check_drec_key(k, self.vol_ci)
@@ -1137,6 +1211,15 @@ class Audit:
                 e.append("queue %d: tree node limit is 0" % k)
         rule("SM-FQ", "free queues: count, tree in the checkpoint map, oldest "
              "xid, node limit", e)
+
+        # SM-FQ-LIMIT: model rule fitted to macOS-formatted disks. The main
+        # queue's sfq_tree_node_limit grows with the chunk count and is capped
+        # at 512: 15 at 2 chunks, 213 at 15 chunks, 512 at 116 chunks. The
+        # macOS kernel rejected a fixed 512 at 15 chunks (spaceman_sanity_check)
+        # but the cause is not proven.
+        e = lint_fq_limit(u64(b, 56), u16(b, 200 + 40 + 24))
+        rule("SM-FQ-LIMIT", "main free queue node limit follows the container "
+             "size as macOS writes it (15 at 2 chunks, 213 at 15, cap 512)", e)
 
         # SM-FQ-TREES: model rule from observation only. Every macOS-written
         # checkpoint examined keeps a tree for the pool queue (slot 0, node
@@ -1495,6 +1578,47 @@ def selftest():
           "omap-stale: records that map to free blocks are flagged")
     check(check_omap_stale([("volume 0", 1, 1, 5000)], fl) == [],
           "omap-stale: a block beyond the flag array is not flagged")
+    # SM-FQ-LIMIT: the three macOS-formatted sizes seen (2, 15 and 116 chunks)
+    check(fq_limit_model(2) == 15 and fq_limit_model(15) == 213 and
+          fq_limit_model(116) == 512,
+          "fq-limit: model reproduces the macOS values at 2, 15 and 116 chunks")
+    check(lint_fq_limit(15, 213) == [], "fq-limit: 213 at 15 chunks passes")
+    check(len(lint_fq_limit(15, 512)) == 1,
+          "fq-limit: a fixed 512 at 15 chunks is flagged")
+    check(lint_fq_limit(116, 512) == [], "fq-limit: the 512 cap passes")
+
+    # OMAP-OID: macOS keeps every object map oid below nx_next_oid.
+    check(check_omap_oids(range(1028, 1042), 1042) == [],
+          "omap-oid: the macOS reference oids 1028..1041 pass at 1042")
+    check(len(check_omap_oids([1028, 15303], 1108)) == 1,
+          "omap-oid: a block address as oid (15303) is flagged")
+    check(len(check_omap_oids([1042], 1042)) == 1,
+          "omap-oid: an oid equal to nx_next_oid is flagged")
+
+    # VOL-COUNTERS: macOS's 2 GB disk (238 counted blocks, 92 files, 15
+    # user directories, no symlinks) is clean; stale counters are flagged.
+    def vsb_counts(alloc, files, dirs, links, other):
+        vb = bytearray(4096)
+        struct.pack_into("<QQQQQ", vb, 88, alloc, 0, 0, 0, 0)
+        struct.pack_into("<QQQQ", vb, 184, files, dirs, links, other)
+        struct.pack_into("<Q", vb, 88, alloc)
+        return bytes(vb)
+    modes = {0o100000: 92, 0o040000: 15}
+    check(check_vol_counters(vsb_counts(238, 92, 15, 0, 0), 238, modes) == [],
+          "vol-counters: the macOS reference counts pass")
+    check(len(check_vol_counters(vsb_counts(239, 92, 15, 0, 0), 238,
+                                 modes)) == 1,
+          "vol-counters: counting the volume superblock is flagged")
+    check(len(check_vol_counters(vsb_counts(238, 93, 15, 0, 0), 238,
+                                 modes)) == 1,
+          "vol-counters: a stale file count is flagged")
+    modes_l = {0o100000: 2, 0o120000: 1}
+    check(check_vol_counters(vsb_counts(7, 2, 0, 1, 0), 7, modes_l) == [],
+          "vol-counters: a symlink is counted as a symlink")
+    check(len(check_vol_counters(vsb_counts(7, 3, 0, 0, 0), 7, modes_l)) == 2,
+          "vol-counters: a symlink counted as a file is flagged twice")
+    check(check_vol_counters(vsb_counts(5, 0, 0, 0, 0), 5, {}) == [],
+          "vol-counters: a fresh newfs_apfs volume (5 blocks) passes")
     print("%d failure(s)" % fails)
     return 1 if fails else 0
 

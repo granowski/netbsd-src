@@ -348,3 +348,127 @@ Changed: new `apfs_btree_node_oid` (in the host-tested APFS_OMP block of `apfs_s
 - [ ] The log also says `best valid checkpoint xid 1 is less than max free queue oldest xid 3 seen in checkpoint 3`. After the first driver commit the free queue's oldest XID is the commit's own XID. Compare with macOS, which keeps older XIDs.
 - [ ] Add a host test for `apfs_btree_remove_record` on a physical tree with a mock B-tree (the test only covers the oid helper).
 - [ ] Review every other place that copies a whole node with `memcpy` (parent propagation in insert and remove) for the same stamping rule. They call `apfs_obj_init` with the new block address today.
+
+## macOS kernel rejects every checkpoint of a 1.8 GB `newfs_apfs` disk; checkpoint ring sizes (2026-12-27, open, nothing changed in the driver or formatter)
+
+Evidence: `~/Downloads/latest-test-log.txt` (macOS 12, apfs 1934.141.2) and the live `/dev/sdc` (GPT partition 1, 482,806 blocks, XIDs 1 to 7, case-insensitive). For every XID from 7 down to 1 the kernel logs `Container corruption detected by spaceman_sanity_check:279` and `failed to load checkpoint data of type 0x80000005`, then `failed to find valid checkpoint: 2`. The same line rejected the formatted XID 1, so no driver commit is involved.
+
+Offline results (a model, not macOS's verdict):
+
+- `apfs_audit.py --macos-lint` passes all 13 rules at XID 1 and XID 7 and accounts for every block.
+- At XID 1 and XID 3 the space manager block, the chunk-info block, the chunk bitmap, the pool bitmap ring and the container superblock of `/dev/sdc` match `~/apfs-compat/sdc-2g-xid3-stageC.img` byte for byte, apart from UUIDs, checksums and the free counts a file create changes. The third Mac run showed `fsck_apfs -n` accepting that layout (user-space check). The kernel check is stricter or different.
+- The geometry itself is accepted by macOS: a macOS-formatted container with the same 482,806 blocks mounted at XID 200 in the 2026-12-22 log.
+- Checked and ruled out as the difference: `nx_ephemeral_info[0]` (`0x800040001`, as the reference prescribes for containers over 128 MiB and as macOS wrote), the pool free list, the datazone area (zero on macOS-written disks too), the reserve counters (zero on macOS disks), the fq tree limits (1 and 512 as macOS).
+- Not checked, because no copy survives: a freshly macOS-formatted 1.8 GB container. `~/Downloads/2GIGs/` is gone.
+
+- [ ] Decisive test: format the same 1.8 GB disk once with macOS (`diskutil eraseDisk APFS`), dump it before any mount, and diff the space manager, chunk-info block, pool bitmaps and container superblock against `/dev/sdc` at XID 1 (`/tmp/.../smx.py`-style dump; keep the scripts in `sys/fs/apfs/tools`).
+- [ ] Bisect on the same disk with the formatter: format at several sizes (for example by shrinking the GPT partition) and record which sizes the kernel accepts. The 14.5 GB case was accepted, the 1.8 GB case is not.
+- [ ] Capture the whole kernel log of a failing mount (not only the apfs lines) and run `fsck_apfs -n` on the same disk. `fsck_apfs` and the kernel do not apply the same rules.
+
+Checkpoint ring sizes (the new page `documentations/web/apfs-driver/pages/checkpoint-rings.html` explains the rings):
+
+- [ ] `compute_layout` in `sbin/newfs_apfs/newfs_apfs.c` picks the descriptor ring by size band (8, 24 or 100 blocks) and the data ring as block count / 256 clamped to 32..16384. Both are calibration on two disk sizes, not a derivation. macOS uses 9,488 data blocks at 3,789,686 blocks where the formula gives 14,803. Replace both with a calculation from the requirements (fall-back checkpoints x blocks per checkpoint; two full sets of ephemeral objects including `sfq_tree_node_limit` nodes) with the disk size only capping the result. Check the result against `nx_ephemeral_info[0]`.
+- [ ] Add a check to `apfs_audit.py --macos-lint` that the rings satisfy the requirements in the page (old and new checkpoint fit in each ring, no overlap with block 0, the pool or the main area).
+- [ ] Unit test for `compute_layout`: for a range of block counts (from the smallest accepted size to the largest the formatter supports) the rings satisfy the requirements and do not overlap.
+- [ ] Decide what the reclaim gate in `apfs_tx_commit` should guarantee, given a small descriptor ring (24 blocks keep about 12 checkpoints) and macOS's roughly 30-commit delay on its own frees.
+
+Earlier log (`~/Downloads/logs-for-latest-cs-write-activity.txt`, a 14.5 GB disk, XIDs up to 98):
+
+- macOS rejected XIDs 98 to 90 and mounted XID 89 or 94 as an unclean unmount, and later could not load the reaper (`0x80000011`) of XIDs 95 to 97. The failures are `omap_recent_sanity_callback` returning 22 for object map records (for example oid 15303 at XID 98, paddr 0x3bcc) and `obj_init: wrong object - wanted oid 0x3bd1 type 0x4000000b:0x0 xid 0 - got oid 0x3bd1 type 0x40000002:0xb xid 98`. The second one means an object expected to be an object map block (type `0xb`) is a B-tree root with the object-map subtype.
+- Hypothesis, not shown: B-tree nodes created by a split get their block address as oid (`apfs_btree_insert_record`, root split and non-root split), where the spec gives a new virtual object an oid from `nx_next_oid`. A conversion of the root-split path was started and reverted because no evidence tied it to these records, and converting only one of the split paths would leave two naming schemes.
+- [ ] Get `/dev/sdc2` of that disk (not attached now) and decode oid 15303 at XID 98 in the volume object map, and the object at 0x3bd1, to see which writer produced them. Check whether the kernel that wrote it included the `apfs_btree_node_oid` fix.
+
+## Main free-queue node limit: macOS scales it, we wrote a fixed 512 (2026-12-28, fix made, not yet confirmed on a Mac)
+
+Evidence (reference disks the user formatted on macOS, read offline): `~/Downloads/twogiga.img` (modern macOS, 482,806 blocks), `2GIG-fresh-formatted-case-sensitive.img` (older macOS, same size), `wristband-mac-formatted-initial-mounted.img` (older macOS, 64,086 blocks) and the earlier 14.5 GB `sdd-master.img`. Both 2 GB macOS disks have `sm_fq[1].sfq_tree_node_limit` 213. The wristband disk has 15. Only the 14.5 GB disk has 512.
+
+| Container | Chunks | Main queue limit | Data ring | Descriptor ring | Pool blocks |
+|---|---|---|---|---|---|
+| 64,086 blocks (macOS) | 2 | 15 | 332 | 8 | 9 |
+| 482,806 blocks (macOS, two disks) | 15 | 213 | 1,892 | 24 | 48 |
+| 482,806 blocks (`newfs_apfs`) | 15 | 512 (was) | 1,885 | 24 | 48 |
+| 3,789,686 blocks (macOS) | 116 | 512 | 9,488 | 100 | 351 |
+
+A byte diff of the space manager block of `twogiga.img` (XID 30) and of the `newfs_apfs` image (XID 1) shows these differences only: counters and XIDs, the pool bitmap ring state, and the main queue limit (213 against 512). Nothing else static differs. `newfs_apfs` wrote 512 for every size. The macOS kernel rejected the space manager of every checkpoint of a 1.8 GB `newfs_apfs` disk (`spaceman_sanity_check:279`) and accepted a 14.5 GB one, which is the size where 512 is also what macOS writes. This is the first difference found that fits that split. It is not proven to be the cause.
+
+Changed: `compute_layout` in `sbin/newfs_apfs/newfs_apfs.c` sets the limit from the chunk count (15 at 2 chunks or fewer, 213 at 15 chunks, cap 512; a line fitted to those two small sizes, not derived). `apfs_fq_limit_main` in `sys/fs/apfs/apfs_subr.c` uses the same rule when a disk's slot has no limit. An existing limit is always carried forward. `apfs_audit.py --macos-lint` has a new rule `SM-FQ-LIMIT` (14 rules now) and self-test fixtures. New tests: `fq_limit_scales` in `tests/sbin/newfs_apfs/t_newfs_apfs.sh` (fails against the old formatter) and extra checks in `tests/fs/apfs/t_spaceman_fq.c` (fails against the old fallback).
+
+Test image for the Mac: `~/apfs-compat/2gig-newfs-fqlimit213-fresh.img` (fresh `newfs_apfs -s -v TWOGIG`, XID 1, passes all 14 lint rules and the block audit). `~/apfs-compat/2gig-netbsd-fqlimit213.img` is the user's older NetBSD image with only the limit patched. It still has the old B-tree table length, so `BTN-TABLE` fails there; use the fresh one.
+
+- [ ] Mac test: run `apfs_mac_test.sh -n run 2gig-newfs-fqlimit213-fresh.img` and mount it. Compare with the earlier result for a 512 limit on the same size. Send `fsck.txt`, `apfs-log-*.txt` and `summary.txt`.
+- [ ] If it still fails with `spaceman_sanity_check:279`, the limit was not the rule. Next candidates: the data ring (macOS 1,892 blocks, we write 1,885 at this size), and the 7 blocks that shift the pool bitmap ring and pool base.
+- [ ] Format several sizes on macOS (for example 128 MiB, 256 MiB, 512 MiB, 1 GB, 4 GB, 8 GB), dump each before mounting and record the limit, data ring and descriptor ring. Two small points do not give a formula. Replace the fitted line in `compute_layout`, `apfs_fq_limit_main` and `fq_limit_model` in `apfs_audit.py` once the rule is known.
+- [ ] macOS's data ring (332, 1,892, 9,488 blocks) is not `blocks / 256` (we write 1,885 at the middle size). Compare the three points with the limit to see whether the data ring is derived from the limit.
+- [ ] `sdd-master.img` XID 672 was written by an old driver that zeroed the limit; a commit now heals it with the size-based value. Add a check of that on an image.
+
+
+## Volume counters are maintained inside the transaction (2026-12-28, changed, not run in a kernel or on a Mac)
+
+Evidence: Mac run `~/Downloads/run-20261228-143157/` (macOS 26.6.2, fresh `newfs_apfs -s` 2 GB image at XID 1): `fsck_apfs -n` is clean except `apfs_fs_alloc_count is not valid (expected 5, actual 6)`. The container, space manager, object maps and fsroot load, and the volume mounts. The driver never wrote the three volume block counters, so every commit left them stale.
+
+What macOS counts (read offline from `~/Downloads/twogiga.img`, macOS-formatted, XID 30): the volume owns 239 blocks (222 file data, 12 file-tree nodes, 1 extent-ref node, 1 snapshot node, 1 object map, 1 object map node, 1 volume superblock) and stores `apfs_fs_alloc_count` 238. So every volume block except the superblock is counted. A fresh volume owns 5 of them, which is what `fsck_apfs` expected. `apfs_num_files` (92) matches a recount; `apfs_num_directories` (15) counts only user directories (17 directory inodes minus the root and private directory). `apfs_total_blocks_alloced` 351 minus `_freed` 129 is 222, not 238, so those two follow a rule not yet understood; the driver keeps them as running event totals.
+
+Changed:
+- `newfs_apfs.c`: `APFS_VOL_OWN_BLOCKS` is 5, written to `apfs_fs_alloc_count` and `apfs_total_blocks_alloced` (the alloced value is a guess; macOS's value at format time is not known).
+- `apfs.h`, `apfs_subr.c`: `apfs_tx_t` has `tx_vol_alloced`, `tx_vol_freed` and `tx_uncounted`. `apfs_tx_alloc_block` and `apfs_free_queue_add` add to them, except for container-owned blocks (container object map in `apfs_omap_update`, and everything after `apfs_tx_stage_superblock` starts: volume superblock copy, space manager, checkpoint objects). `apfs_tx_stage_superblock` applies them with `apfs_sb_count_blocks` to the volume superblock it writes. `apfs_tx_abort` restores the superblock snapshot, so every counter rolls back.
+- Object counters, `apfs_sb_count_object`: symlinks use `apfs_num_symlinks` (was `apfs_num_files`); unlink picks the counter from the removed inode's file type; mkdir and rmdir use `apfs_num_directories`.
+- New `apfs_parent_adjust`: create, mkdir, symlink, unlink, rmdir and rename now update the parent directory's `nchildren`, `mod_time` and `change_time` in the same transaction (only create did before).
+- `apfs_audit.py`: new `VOL-COUNTERS` check (blocks owned, files, directories, symlinks, other) with self-test fixtures. Clean on `twogiga.img` and on fresh `newfs_apfs` images of 1, 2 and 15 GB, case-sensitive and not.
+- Tests: `tests/fs/apfs/run_t_vol_counters.sh` cuts `apfs_sb_count_blocks` and `apfs_sb_count_object` out of the driver (30 checks; 2 fail against a copy that counts symlinks as files).
+
+- [ ] Mac run: format with the new `newfs_apfs`, run `fsck_apfs -n`; the `apfs_fs_alloc_count` warning must be gone. Then write on NetBSD, dump, and run `apfs_audit.py` (`VOL-COUNTERS` must pass) and `fsck_apfs -n` again.
+- [ ] Disks written by older drivers keep stale counters. `VOL-COUNTERS` reports them; decide whether the driver should recompute at mount (needs a walk of the file tree) or only report.
+- [ ] `apfs_total_blocks_alloced` and `_freed`: macOS's values at format time and the rule behind `alloced - freed` (351 - 129 = 222 against 238 owned) are unknown. Format a disk on macOS and dump XID 1 and a few later XIDs.
+- [ ] `apfs_next_doc_id` and the inode write generation counter are not advanced. They are not due while the driver writes no document-id extended field; revisit if a macOS check names them.
+- [ ] A directory inode's `nchildren` counts entries; macOS also keeps `nlink` of a directory equal to it. Check against macOS after an `rmdir`.
+- [ ] `apfs_unlink_entry_tx` of a hard-linked inode (nlink above 1) only lowers `nlink`; the parent loses a child, the object counters stay. Confirm macOS counts a hard link once.
+- [ ] Host test that drives `apfs_tx_alloc_block` / `apfs_free_queue_add` with `tx_uncounted` set (the helpers are tested, the call-site wiring is not).
+- [ ] `apfs_btree_insert_record`, root split of a parent: three `apfs_tx_alloc_block` and three `apfs_getblk` results are discarded (lines near the parent split). Fixed in the split rework below.
+
+## Object ids the write path creates: audit (2026-12-28, read from the code, not run)
+
+| Object | Where | Oid source | Verdict |
+|---|---|---|---|
+| New inode, dstream id record, drec `file_id`, extent records | `apfs_create_file`, `apfs_create_dir`, `apfs_create_symlink` | `apfs_next_obj_id`, incremented in the same transaction, rolled back by `apfs_tx_abort` | correct |
+| Rewritten leaf, no split, virtual tree (file tree) | `apfs_btree_insert_record`, `apfs_btree_remove_record` | keeps its virtual oid (`apfs_btree_node_oid`), mapping through `apfs_omap_update` (prunes older records) | correct |
+| Rewritten root (key count, longest key) | `apfs_btree_root_adjust_key` | keeps the root's virtual oid, mapping through `apfs_omap_update` | correct |
+| Rewritten node of a physical tree (object map tree) | insert and remove paths | its own block address | correct |
+| Object map block copy | `apfs_omap_update` | its own block address; `nx_omap_oid` / `apfs_omap_oid` follow | correct |
+| Volume superblock copy | `apfs_tx_stage_superblock` | the volume's virtual oid, mapped in the container object map at the commit XID | correct |
+| Ephemeral objects | `apfs_tx_stage_ephemerals` | their own oids, stamped with the commit XID | correct |
+| New left and right node on a root split, virtual tree | `apfs_btree_insert_record` | block address in the header, in the object map record and in the parent's child pointer | **deviation** |
+| Left and right node on a non-root leaf split, virtual tree | same | block address; the old leaf's virtual oid is dropped, its object map record stays pointing at a freed block | **deviation** |
+| Copied parent on the path of a split, virtual tree | same, parent loop | block address in header, mapping and grandparent pointer | **deviation** |
+| Left, right and new root when a parent splits | same | block address | **deviation** |
+| Non-root parent that overflows | same | not implemented, returns `ENOSPC` after the leaf was written | open (fails loudly) |
+
+The deviations match the old macOS log (`~/Downloads/logs-for-latest-cs-write-activity.txt`, recorded above): object map records with oids such as 15303 (0x3BC7, a block address) were rejected by `omap_recent_sanity_callback`. A virtual oid must be below the container's `nx_next_oid`, and tree nodes take it from there: on macOS's `twogiga.img` `nx_next_oid` is 1042 and the volume object map holds oids 1028 to 1041, while `apfs_next_obj_id` (the inode counter) is 189, a separate namespace. Physical trees (object map tree, extent reference and snapshot trees if the volume declares them physical) correctly use the block address. The decisive test is a file-tree split on a real disk.
+
+Fixed (2026-12-28, not run in a kernel or on a Mac): new `apfs_btree_new_oid` in `apfs_subr.c` (in the host-tested APFS_OMP block). Every split site of `apfs_btree_insert_record` now takes the oid of a *new* node of a virtual tree from the container's `nx_next_oid` (persisted by the commit's copy of `am_nx`, restored by `apfs_tx_abort`), keeps the old oid for a node that replaces another (left half of a leaf split, copied parents), stores oids, not block addresses, in the parents' child pointers, and records every mapping through `apfs_btree_update_mapping`. Physical trees still use the block address. The ignored return values in the parent split are now checked. `apfs_audit.py` has a new `OMAP-OID` problem (object map oid at or above `nx_next_oid`; reproduces the old macOS rejection, silent on `twogiga.img` and fresh `newfs_apfs` images); `t_omap_prune.c` checks `apfs_btree_new_oid` (48 checks).
+
+- [ ] Real-disk test of a file-tree split: create enough long-named files in one directory to split the root leaf (a 4 KB node holds about 40 such records), unmount, dump, run `apfs_audit.py --macos-lint` (expect no `OMAP-OID`, `OMAP-STALE`, `PHYS-OID`), then `fsck_apfs -n` on the Mac.
+- [ ] Interior (non-root) node splits are still not implemented and fail with `ENOSPC` after the leaf was written and mapped; the transaction aborts, so nothing is published. Implement them so tree depth never limits the file count (`AGENTS.md`).
+- [ ] The root's `bt_node_count` is raised by 2 on a root split and by 1 per copied parent, but a split of a non-root leaf adds one node (the right half) and nothing updates the root count when the parent is not the root. `fsck_apfs` checks `bt_node_count`; verify on a disk with a depth-3 tree.
+- [ ] A host test that drives `apfs_btree_insert_record` through a leaf split on a mock tree (the oid rules are tested, the splice of pointers is not).
+- [ ] Extent-reference and snapshot trees: `newfs_apfs` writes them as physical trees. Confirm on a macOS disk, and that the driver never splits them.
+
+## The commit refuses to publish a checkpoint macOS would discard (2026-12-28, changed, not run in a kernel or on a Mac)
+
+New in `apfs_subr.c`: `apfs_tx_selfcheck` runs in `apfs_tx_commit` after the last staging step and before the checkpoint map is written. On a failed rule it logs `apfs: DATA NOT WRITTEN: tx_commit xid=... refused, rule failed: ...`, aborts the transaction and returns `EIO`; the previous checkpoint stays the newest. The rules are in `apfs_commit_rules` (host-tested, 24 checks, `tests/fs/apfs/run_t_commit_rules.sh`):
+
+- `nx_next_oid` and `apfs_next_obj_id` never go backwards;
+- every oid put in an object map by the transaction is below `nx_next_oid` (`tx_max_omap_oid`);
+- `apfs_total_blocks_alloced`, `apfs_total_blocks_freed` and `apfs_fs_alloc_count` moved by exactly the blocks the transaction allocated and freed (`tx_vol_alloced`, `tx_vol_freed`);
+- the volume and container superblocks name the object map copy this transaction wrote (`tx_vol_omap_paddr`, `tx_cont_omap_paddr`).
+
+`apfs_omap_update` also refuses (`EIO`, same log prefix) to record a mapping of a block the transaction did not allocate (`apfs_tx_owns_block`).
+
+- [ ] A false alarm would stop good writes, and none of this ran in a kernel. On the first write test watch the NetBSD log for `DATA NOT WRITTEN: tx_commit` and `omap_update ... did not write`; if one appears on a healthy disk, the rule is wrong, not the disk. Send the line.
+- [ ] A disk written by the old driver can hold node oids at or above `nx_next_oid` (the old split code used block addresses). A commit that updates such a node is refused, so that disk becomes unwritable until repaired. Decide whether a mount-time repair should raise `nx_next_oid` above the highest oid in the object map (macOS has already rejected such checkpoints).
+- [ ] Rules not checked yet: each object counter moved by the transaction's own created and removed object counts; every object map record points at a block that is still allocated at the commit; `bt_node_count` of every tree root.
+
+## Next live test (2026-12-28)
+
+- [x] Fresh `newfs_apfs -s` 2 GB image on macOS 26.6.2 (`~/Downloads/run-20261228-143157/`): `fsck_apfs -n` clean except `apfs_fs_alloc_count` (expected 5, actual 6); mounts. Recorded in `documentations/macos-compat-testing.md`, "Fourth Mac run".
+- [ ] Run the run sheet in `documentations/macos-compat-testing.md` ("Run sheet: format, write, unmount, dump, check, then a second session"): format, 50 long-named files, mkdir, symlink, delete, unmount, dump B, audit and lint, Mac `fsck_apfs -n` and file check, Mac write, NetBSD session 2 (dump C, D), Mac again. It tests everything marked "not run in a kernel or on a Mac" in the three 2026-12-28 sections above (counters, split oids, commit self-check).
+- [ ] Open after that run: interior node splits, mount-time repair of disks written by older drivers (stale counters, oids at or above `nx_next_oid`), the macOS rule for `apfs_total_blocks_alloced` and `_freed`, the spill list durability, and the unit tests listed in the sections above.

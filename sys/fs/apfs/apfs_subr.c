@@ -2880,60 +2880,40 @@ apfs_btree_node_oid(uint32_t tree_flags, oid_t omap_oid, oid_t tree_oid,
 }
 
 /*
- * A tree is virtual when its nodes are named by virtual oids that the volume
- * object map resolves. The object map tree itself (and a tree with no object
- * map) is physical: a node's oid is its block address.
+ * The oid of a node that this transaction creates (a split makes new ones).
+ * A node of the object map's own tree is a physical object, so its oid is
+ * its block address. A node of a tree that the object map maps is a virtual
+ * object: its oid comes from the container's nx_next_oid, which starts at
+ * 1024 and is a separate namespace from the inode numbers of
+ * apfs_next_obj_id. macOS keeps every volume object map oid below nx_next_oid
+ * (twogiga.img: nx_next_oid 1042, object map oids 1028 to 1041). Object map
+ * records for oids that are block addresses made it reject the checkpoint
+ * (omap_recent_sanity_callback). apfs_tx_abort restores nx_next_oid.
  */
-static bool
-apfs_btree_oid_is_virtual(uint32_t tree_flags, oid_t omap_oid, oid_t tree_oid)
+static int
+apfs_btree_new_oid(apfs_tx_t *tx, oid_t omap_oid, uint32_t tree_flags,
+    oid_t tree_oid, apfs_paddr_t paddr, oid_t *oidp)
 {
-	return (tree_flags & BTREE_PHYSICAL) == 0 && omap_oid != 0 &&
-	    tree_oid != omap_oid;
-}
+	struct apfsmount *amp = tx->tx_amp;
+	oid_t next;
 
-/*
- * The oid of a node a split creates. A new virtual object takes the
- * container's next oid (nx_next_oid, advanced here), as the spec requires.
- * The earlier code named the node after its block address, a number far
- * above nx_next_oid, and macOS refused every checkpoint that held such an
- * object map record (omap_recent_sanity_callback failed with EINVAL, so
- * macOS fell back to the checkpoint before the first split). A physical
- * node is named by its block address.
- */
-static oid_t
-apfs_btree_split_oid(uint32_t tree_flags, oid_t omap_oid, oid_t tree_oid,
-    uint64_t *next_oid, apfs_paddr_t paddr)
-{
-	if (!apfs_btree_oid_is_virtual(tree_flags, omap_oid, tree_oid))
-		return (oid_t)paddr;
-	return (oid_t)(*next_oid)++;
-}
-
-/*
- * The oid a rewritten node keeps when a split leaves it in place: the old
- * virtual oid, or the new block address in a physical tree.
- */
-static oid_t
-apfs_btree_keep_oid(uint32_t tree_flags, oid_t omap_oid, oid_t tree_oid,
-    oid_t old_oid, apfs_paddr_t paddr)
-{
-	if (!apfs_btree_oid_is_virtual(tree_flags, omap_oid, tree_oid))
-		return (oid_t)paddr;
-	return old_oid;
+	if ((tree_flags & BTREE_PHYSICAL) != 0 || omap_oid == 0 ||
+	    tree_oid == omap_oid) {
+		*oidp = (oid_t)paddr;
+		return 0;
+	}
+	next = le64toh(amp->am_nx.nx_next_oid);
+	if (next < 1024 || next == UINT64_MAX) {
+		printf("apfs: DATA NOT WRITTEN: btree xid=0x%llx container "
+		    "nx_next_oid %llu is not usable for a new node\n",
+		    (unsigned long long)tx->tx_xid, (unsigned long long)next);
+		return EINVAL;
+	}
+	amp->am_nx.nx_next_oid = htole64(next + 1);
+	*oidp = next;
+	return 0;
 }
 /* APFS_OMP_END */
-
-static oid_t
-apfs_btree_alloc_oid(struct apfsmount *amp, uint32_t tree_flags,
-    oid_t omap_oid, oid_t tree_oid, apfs_paddr_t paddr)
-{
-	uint64_t next = le64toh(amp->am_nx.nx_next_oid);
-	oid_t oid = apfs_btree_split_oid(tree_flags, omap_oid, tree_oid,
-	    &next, paddr);
-
-	amp->am_nx.nx_next_oid = htole64(next);
-	return oid;
-}
 
 /*
  * A leaf below the root of an object-map-mapped tree is republished through
@@ -3334,6 +3314,18 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 			return error;
 		}
 
+		/* The two halves are new nodes: virtual oids in a virtual tree */
+		oid_t left_oid, right_oid;
+		error = apfs_btree_new_oid(tx, omap_oid, tree_flags, *tree_oid,
+		    left_paddr, &left_oid);
+		if (error == 0)
+			error = apfs_btree_new_oid(tx, omap_oid, tree_flags,
+			    *tree_oid, right_paddr, &right_oid);
+		if (error != 0) {
+			apfs_btree_free_entry_refs(all_entries, new_nkeys);
+			return error;
+		}
+
 		struct buf *left_bp, *right_bp, *root_bp;
 		error = apfs_getblk(amp, left_paddr, &left_bp);
 		if (error != 0) {
@@ -3356,11 +3348,6 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 
 		uint16_t child_flags = (leaf_flags & ~BTNODE_ROOT) | BTNODE_LEAF;
 		uint32_t child_type = (leaf_type & ~OBJECT_TYPE_MASK) | OBJ_BTREE_NODE;
-
-		oid_t left_oid = apfs_btree_alloc_oid(amp, tree_flags, omap_oid,
-		    *tree_oid, left_paddr);
-		oid_t right_oid = apfs_btree_alloc_oid(amp, tree_flags, omap_oid,
-		    *tree_oid, right_paddr);
 
 		apfs_btree_write_node_entries(amp, left_bp->b_data, child_flags, 0,
 		    &all_entries[0], mid, NULL);
@@ -3465,6 +3452,21 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 			return error;
 		}
 
+		/*
+		 * The left half replaces the old leaf and keeps its oid; the
+		 * right half is a new node and takes a new virtual oid.
+		 */
+		oid_t left_oid = apfs_btree_node_oid(tree_flags, omap_oid,
+		    *tree_oid, leaf_oid, left_paddr);
+		oid_t right_oid;
+		error = apfs_btree_new_oid(tx, omap_oid, tree_flags, *tree_oid,
+		    right_paddr, &right_oid);
+		if (error != 0) {
+			brelse(new_bp, 0);
+			apfs_btree_free_entry_refs(all_entries, new_nkeys);
+			return error;
+		}
+
 		struct buf *right_bp;
 		error = apfs_getblk(amp, right_paddr, &right_bp);
 		if (error != 0) {
@@ -3479,7 +3481,7 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 		apfs_btree_write_node_entries(amp, new_bp->b_data, child_flags, 0,
 		    &all_entries[0], mid, NULL);
 		apfs_obj_init(&((btree_node_phys_t *)new_bp->b_data)->btn_o,
-		    (oid_t)left_paddr, tx->tx_xid, child_type, leaf_subtype);
+		    left_oid, tx->tx_xid, child_type, leaf_subtype);
 		apfs_obj_set_cksum(amp, new_bp->b_data);
 		error = apfs_bwrite(amp, left_paddr, new_bp);
 		if (error != 0) {
@@ -3491,7 +3493,7 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 		apfs_btree_write_node_entries(amp, right_bp->b_data, child_flags, 0,
 		    &all_entries[mid], new_nkeys - mid, NULL);
 		apfs_obj_init(&((btree_node_phys_t *)right_bp->b_data)->btn_o,
-		    (oid_t)right_paddr, tx->tx_xid, child_type, leaf_subtype);
+		    right_oid, tx->tx_xid, child_type, leaf_subtype);
 		apfs_obj_set_cksum(amp, right_bp->b_data);
 		error = apfs_bwrite(amp, right_paddr, right_bp);
 		if (error != 0) {
@@ -3499,10 +3501,10 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 			return error;
 		}
 		error = apfs_btree_update_mapping(tx, omap_oid, tree_flags,
-		    (oid_t)left_paddr, left_paddr, child_type, leaf_subtype);
+		    left_oid, left_paddr, child_type, leaf_subtype);
 		if (error == 0)
 			error = apfs_btree_update_mapping(tx, omap_oid, tree_flags,
-			    (oid_t)right_paddr, right_paddr, child_type,
+			    right_oid, right_paddr, child_type,
 			    leaf_subtype);
 		if (error != 0) {
 			apfs_btree_free_entry_refs(all_entries, new_nkeys);
@@ -3511,7 +3513,8 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 
 		/* Propagate split up to parent */
 		apfs_paddr_t child_paddr = left_paddr;
-		apfs_paddr_t split_right_paddr = right_paddr;
+		oid_t child_oid = left_oid;
+		oid_t split_right_oid = right_oid;
 		void *split_pivot_key = kmem_alloc(all_entries[mid].key_len, KM_SLEEP);
 		memcpy(split_pivot_key, all_entries[mid].key, all_entries[mid].key_len);
 		size_t split_pivot_key_len = all_entries[mid].key_len;
@@ -3538,8 +3541,8 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 			uint32_t new_p_nkeys = p_nkeys + (child_was_split ? 1 : 0);
 			struct apfs_btree_entry_ref *p_entries = kmem_alloc(sizeof(*p_entries) * new_p_nkeys, KM_SLEEP);
 
-			oid_t left_val = htole64((uint64_t)child_paddr);
-			oid_t right_val = htole64((uint64_t)split_right_paddr);
+			oid_t left_val = htole64((uint64_t)child_oid);
+			oid_t right_val = htole64((uint64_t)split_right_oid);
 
 			for (uint32_t j = 0; j < new_p_nkeys; j++) {
 				const void *k_ptr, *v_ptr;
@@ -3600,9 +3603,10 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 				btree_node_phys_t *new_parent = (btree_node_phys_t *)new_p_bp->b_data;
 				parent_type = (parent_type & ~OBJECT_TYPE_MASK) |
 				    ((p_flags & BTNODE_ROOT) ? OBJ_BTREE : OBJ_BTREE_NODE);
-				oid_t parent_oid = (p_flags & BTNODE_ROOT) != 0 &&
-				    (tree_flags & BTREE_PHYSICAL) == 0 ?
-				    *tree_oid : (oid_t)new_p_paddr;
+				/* A copied parent keeps its virtual oid */
+				oid_t parent_oid = apfs_btree_node_oid(tree_flags,
+				    omap_oid, *tree_oid, path.bp_entries[d].pe_oid,
+				    new_p_paddr);
 				apfs_obj_init(&new_parent->btn_o, parent_oid,
 				    tx->tx_xid, parent_type, parent_subtype);
 				apfs_obj_set_cksum(amp, new_parent);
@@ -3619,7 +3623,7 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 				if ((p_flags & BTNODE_ROOT) == 0) {
 					error = apfs_btree_update_mapping(tx,
 					    omap_oid, tree_flags,
-					    (oid_t)new_p_paddr, new_p_paddr,
+					    parent_oid, new_p_paddr,
 					    parent_type, parent_subtype);
 					if (error != 0) {
 						apfs_btree_free_entry_refs(p_entries,
@@ -3633,6 +3637,7 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 				}
 
 				child_paddr = new_p_paddr;
+				child_oid = parent_oid;
 				child_was_split = false;
 				apfs_btree_free_entry_refs(p_entries, new_p_nkeys);
 			} else {
@@ -3642,14 +3647,48 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 				uint32_t p_mid = new_p_nkeys / 2;
 				if (p_flags & BTNODE_ROOT) {
 					apfs_paddr_t p_left_paddr, p_right_paddr, p_root_paddr;
-					apfs_tx_alloc_block(tx, 1, &p_left_paddr);
-					apfs_tx_alloc_block(tx, 1, &p_right_paddr);
-					apfs_tx_alloc_block(tx, 1, &p_root_paddr);
+					oid_t p_left_oid, p_right_oid;
+					struct buf *p_left_bp = NULL, *p_right_bp = NULL;
+					struct buf *p_root_bp = NULL;
 
-					struct buf *p_left_bp, *p_right_bp, *p_root_bp;
-					apfs_getblk(amp, p_left_paddr, &p_left_bp);
-					apfs_getblk(amp, p_right_paddr, &p_right_bp);
-					apfs_getblk(amp, p_root_paddr, &p_root_bp);
+					error = apfs_tx_alloc_block(tx, 1, &p_left_paddr);
+					if (error == 0)
+						error = apfs_tx_alloc_block(tx, 1,
+						    &p_right_paddr);
+					if (error == 0)
+						error = apfs_tx_alloc_block(tx, 1,
+						    &p_root_paddr);
+					/* Both halves are new nodes: new virtual oids */
+					if (error == 0)
+						error = apfs_btree_new_oid(tx, omap_oid,
+						    tree_flags, *tree_oid, p_left_paddr,
+						    &p_left_oid);
+					if (error == 0)
+						error = apfs_btree_new_oid(tx, omap_oid,
+						    tree_flags, *tree_oid, p_right_paddr,
+						    &p_right_oid);
+					if (error == 0)
+						error = apfs_getblk(amp, p_left_paddr,
+						    &p_left_bp);
+					if (error == 0)
+						error = apfs_getblk(amp, p_right_paddr,
+						    &p_right_bp);
+					if (error == 0)
+						error = apfs_getblk(amp, p_root_paddr,
+						    &p_root_bp);
+					if (error != 0) {
+						if (p_left_bp != NULL)
+							brelse(p_left_bp, 0);
+						if (p_right_bp != NULL)
+							brelse(p_right_bp, 0);
+						apfs_btree_free_entry_refs(p_entries,
+						    new_p_nkeys);
+						kmem_free(split_pivot_key,
+						    split_pivot_key_len);
+						apfs_btree_free_entry_refs(all_entries,
+						    new_nkeys);
+						return error;
+					}
 
 					uint16_t p_child_flags = p_flags & ~BTNODE_ROOT;
 					uint32_t p_child_type = (parent_type & ~OBJECT_TYPE_MASK) | OBJ_BTREE_NODE;
@@ -3657,7 +3696,7 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 					apfs_btree_write_node_entries(amp, p_left_bp->b_data, p_child_flags, p_level,
 					    &p_entries[0], p_mid, NULL);
 					apfs_obj_init(&((btree_node_phys_t *)p_left_bp->b_data)->btn_o,
-					    (oid_t)p_left_paddr, tx->tx_xid, p_child_type, parent_subtype);
+					    p_left_oid, tx->tx_xid, p_child_type, parent_subtype);
 					apfs_obj_set_cksum(amp, p_left_bp->b_data);
 					error = apfs_bwrite(amp, p_left_paddr, p_left_bp);
 					if (error != 0) {
@@ -3675,7 +3714,7 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 					apfs_btree_write_node_entries(amp, p_right_bp->b_data, p_child_flags, p_level,
 					    &p_entries[p_mid], new_p_nkeys - p_mid, NULL);
 					apfs_obj_init(&((btree_node_phys_t *)p_right_bp->b_data)->btn_o,
-					    (oid_t)p_right_paddr, tx->tx_xid, p_child_type, parent_subtype);
+					    p_right_oid, tx->tx_xid, p_child_type, parent_subtype);
 					apfs_obj_set_cksum(amp, p_right_bp->b_data);
 					error = apfs_bwrite(amp, p_right_paddr, p_right_bp);
 					if (error != 0) {
@@ -3689,13 +3728,13 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 						return error;
 					}
 					error = apfs_btree_update_mapping(tx, omap_oid,
-					    tree_flags, (oid_t)p_left_paddr,
+					    tree_flags, p_left_oid,
 					    p_left_paddr, p_child_type,
 					    parent_subtype);
 					if (error == 0)
 						error = apfs_btree_update_mapping(tx,
 						    omap_oid, tree_flags,
-						    (oid_t)p_right_paddr,
+						    p_right_oid,
 						    p_right_paddr, p_child_type,
 						    parent_subtype);
 					if (error != 0) {
@@ -3714,8 +3753,8 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 					if (!is_replace)
 						p_root_info.bt_key_count = htole64(le64toh(info.bt_key_count) + 1);
 
-					oid_t p_left_val = htole64((uint64_t)p_left_paddr);
-					oid_t p_right_val = htole64((uint64_t)p_right_paddr);
+					oid_t p_left_val = htole64((uint64_t)p_left_oid);
+					oid_t p_right_val = htole64((uint64_t)p_right_oid);
 
 					struct apfs_btree_entry_ref p_root_entries[2];
 					p_root_entries[0].key = p_entries[0].key;
@@ -4209,6 +4248,83 @@ apfs_omap_prune_old(apfs_tx_t *tx, oid_t *tree_oid, oid_t oid)
 }
 /* APFS_OMP_END */
 
+/* APFS_COMMIT_CHECK_BEGIN: cut out and tested by tests/fs/apfs/run_t_commit_rules.sh */
+/*
+ * True if paddr is a block this transaction allocated. Every object map
+ * record of a commit must map a block the commit wrote; a record that names
+ * any other block is a stale or invented mapping.
+ */
+static bool
+apfs_tx_owns_block(apfs_tx_t *tx, apfs_paddr_t paddr)
+{
+	apfs_resv_entry_t *re;
+
+	LIST_FOREACH(re, &tx->tx_resv.rt_entries, re_link) {
+		if ((uint64_t)paddr >= re->re_paddr &&
+		    (uint64_t)paddr < re->re_paddr + re->re_block_count)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * The rules a commit must satisfy before its checkpoint is published. They
+ * are the faults macOS rejects, so a transaction that breaks one must not
+ * be written. Returns NULL when all hold, else a short description of the
+ * first rule that fails. before is the volume superblock at tx_begin, after
+ * the one the commit is about to write.
+ */
+static const char *
+apfs_commit_rules(const apfs_superblock_t *before,
+    const apfs_superblock_t *after, uint64_t nx_next_oid_before,
+    uint64_t nx_next_oid_after, uint64_t nx_omap_oid_after,
+    const apfs_tx_t *tx)
+{
+	uint64_t expect;
+
+	/* Object ids are only ever handed out, never taken back. */
+	if (nx_next_oid_after < nx_next_oid_before)
+		return "nx_next_oid went backwards";
+	if (le64toh(after->apfs_next_obj_id) <
+	    le64toh(before->apfs_next_obj_id))
+		return "apfs_next_obj_id went backwards";
+
+	/*
+	 * Every virtual oid in an object map was allocated: it is below the
+	 * container's next oid (omap_recent_sanity_callback rejects the rest).
+	 */
+	if (tx->tx_max_omap_oid != 0 &&
+	    tx->tx_max_omap_oid >= nx_next_oid_after)
+		return "an object map oid is at or above nx_next_oid";
+
+	/* The volume counters moved by exactly what this transaction did. */
+	if (le64toh(after->apfs_total_blocks_alloced) -
+	    le64toh(before->apfs_total_blocks_alloced) != tx->tx_vol_alloced)
+		return "apfs_total_blocks_alloced does not match the blocks "
+		    "the transaction allocated";
+	if (le64toh(after->apfs_total_blocks_freed) -
+	    le64toh(before->apfs_total_blocks_freed) != tx->tx_vol_freed)
+		return "apfs_total_blocks_freed does not match the blocks "
+		    "the transaction freed";
+	expect = le64toh(before->apfs_fs_alloc_count) + tx->tx_vol_alloced;
+	expect = tx->tx_vol_freed > expect ? 0 : expect - tx->tx_vol_freed;
+	if (le64toh(after->apfs_fs_alloc_count) != expect)
+		return "apfs_fs_alloc_count does not match the blocks the "
+		    "transaction allocated and freed";
+
+	/* The superblocks name the object maps this transaction wrote. */
+	if (tx->tx_vol_omap_paddr != 0 &&
+	    le64toh(after->apfs_omap_oid) != (uint64_t)tx->tx_vol_omap_paddr)
+		return "the volume superblock does not name the volume object "
+		    "map written by this transaction";
+	if (tx->tx_cont_omap_paddr != 0 &&
+	    nx_omap_oid_after != (uint64_t)tx->tx_cont_omap_paddr)
+		return "the container superblock does not name the container "
+		    "object map written by this transaction";
+	return NULL;
+}
+/* APFS_COMMIT_CHECK_END */
+
 int
 apfs_omap_update(apfs_tx_t *tx, oid_t omap_oid, oid_t oid,
     apfs_paddr_t paddr)
@@ -4232,6 +4348,16 @@ apfs_omap_update(apfs_tx_t *tx, oid_t omap_oid, oid_t oid,
 		return EINVAL;
 
 	amp = tx->tx_amp;
+
+	/* A mapping must name a block this transaction wrote. */
+	if (!apfs_tx_owns_block(tx, paddr)) {
+		printf("apfs: DATA NOT WRITTEN: omap_update xid=0x%llx "
+		    "oid=%llu maps block %lld that this transaction did not "
+		    "write\n", (unsigned long long)tx->tx_xid,
+		    (unsigned long long)oid, (long long)paddr);
+		return EIO;
+	}
+
 	error = apfs_omap_object_paddr(amp, tx, omap_oid, tx->tx_xid,
 	    &omap_paddr);
 	if (error != 0)
@@ -4279,6 +4405,14 @@ apfs_omap_update(apfs_tx_t *tx, oid_t omap_oid, oid_t oid,
 	omap_copy = kmem_alloc(amp->am_block_size, KM_SLEEP);
 	memcpy(omap_copy, bp->b_data, amp->am_block_size);
 	brelse(bp, 0);
+
+	/*
+	 * The container object map and its tree nodes belong to the
+	 * container, not the volume, so their blocks are not counted in the
+	 * volume's allocation counters. Undone at out.
+	 */
+	if (is_container)
+		tx->tx_uncounted++;
 
 	key.ok_oid = htole64(oid);
 	key.ok_xid = htole64(tx->tx_xid);
@@ -4376,9 +4510,13 @@ apfs_omap_update(apfs_tx_t *tx, oid_t omap_oid, oid_t oid,
 	 */
 	if (is_container) {
 		amp->am_nx.nx_omap_oid = htole64(new_omap_oid);
+		tx->tx_cont_omap_paddr = new_omap_paddr;
 	} else {
 		amp->am_sb.apfs_omap_oid = htole64(new_omap_oid);
+		tx->tx_vol_omap_paddr = new_omap_paddr;
 	}
+	if (oid > tx->tx_max_omap_oid)
+		tx->tx_max_omap_oid = oid;
 	if (is_container) {
 		apfs_tx_remove_mapping(tx, 0, cont_oid);
 		apfs_tx_remove_mapping(tx, 0, omap_oid);
@@ -4389,6 +4527,8 @@ apfs_omap_update(apfs_tx_t *tx, oid_t omap_oid, oid_t oid,
 	    (unsigned long long)omap_oid, (unsigned long long)new_omap_oid);
 
 out:
+	if (is_container)
+		tx->tx_uncounted--;
 	kmem_free(omap_copy, amp->am_block_size);
 	return error;
 }
@@ -4608,6 +4748,8 @@ apfs_free_queue_add(apfs_tx_t *tx, apfs_paddr_t paddr, uint64_t count)
 	/* The list grows on demand; a free is never refused or dropped. */
 	apfs_span_append(&tx->tx_frees, &tx->tx_free_count, &tx->tx_free_cap,
 	    paddr, count);
+	if (tx->tx_uncounted == 0)
+		tx->tx_vol_freed += count;
 	return 0;
 }
 
@@ -4625,6 +4767,8 @@ apfs_tx_alloc_block(apfs_tx_t *tx, uint64_t count, apfs_paddr_t *paddrp)
 	APFS_TRACE("tx_alloc xid=0x%llx result=%d paddr=%lld\n",
 	    (unsigned long long)tx->tx_xid, error,
 	    error == 0 ? (long long)*paddrp : -1LL);
+	if (error == 0 && tx->tx_uncounted == 0)
+		tx->tx_vol_alloced += count;
 	return error;
 }
 
@@ -5638,6 +5782,24 @@ apfs_fq_write_tree(struct apfsmount *amp, apfs_tx_t *tx, apfs_paddr_t paddr,
 #define APFS_FQ_LIMIT_MAIN	512
 
 /*
+ * The main queue's limit macOS writes grows with the container and is capped
+ * at 512: 15 at 2 chunks, 213 at 15 chunks, 512 at 116 chunks. This line is
+ * fitted to the two small sizes seen (it is not derived); a fixed 512 on a
+ * 15 chunk container was rejected by the macOS kernel. Used only when a slot
+ * has no limit; an existing limit is always carried forward.
+ */
+static uint16_t
+apfs_fq_limit_main(uint64_t chunks)
+{
+	uint64_t limit;
+
+	if (chunks <= 2)
+		return 15;
+	limit = 15 + ((chunks - 2) * 198 + 6) / 13;
+	return limit > APFS_FQ_LIMIT_MAIN ? APFS_FQ_LIMIT_MAIN : (uint16_t)limit;
+}
+
+/*
  * Set the free-queue slots of the space manager block being written.
  *
  * Slots 0 (pool queue) and 1 (main queue) always name a tree, whether or
@@ -5674,7 +5836,8 @@ apfs_sm_fq_slots_set(spaceman_phys_t *new_sm, const spaceman_phys_t *old_sm,
 		new_sm->sm_fq[1].sfq_tree_node_limit =
 		    old_sm->sm_fq[1].sfq_tree_node_limit != 0 ?
 		    old_sm->sm_fq[1].sfq_tree_node_limit :
-		    htole16(APFS_FQ_LIMIT_MAIN);
+		    htole16(apfs_fq_limit_main(
+		    le64toh(old_sm->sm_dev[0].sm_chunk_count)));
 		new_sm->sm_fq[1].sfq_tree_oid = htole64(fq1_oid);
 		if (fq1_count > 0) {
 			new_sm->sm_fq[1].sfq_count = htole64(fq1_count);
@@ -6100,6 +6263,67 @@ out:
 	return error;
 }
 
+/* APFS_VOL_CNT_BEGIN */
+/*
+ * Add the blocks a transaction gave to the volume (alloced) and took from it
+ * (freed) to the volume superblock counters. apfs_fs_alloc_count holds the
+ * blocks the volume owns now; apfs_total_blocks_alloced and _freed only grow.
+ * Returns false when the frees exceed the blocks the volume owned, in which
+ * case the allocation count is set to 0 instead of wrapping.
+ */
+static bool
+apfs_sb_count_blocks(apfs_superblock_t *sb, uint64_t alloced, uint64_t freed)
+{
+	uint64_t owned = le64toh(sb->apfs_fs_alloc_count) + alloced;
+	bool ok = true;
+
+	if (freed > owned) {
+		owned = 0;
+		ok = false;
+	} else
+		owned -= freed;
+	sb->apfs_fs_alloc_count = htole64(owned);
+	sb->apfs_total_blocks_alloced = htole64(
+	    le64toh(sb->apfs_total_blocks_alloced) + alloced);
+	sb->apfs_total_blocks_freed = htole64(
+	    le64toh(sb->apfs_total_blocks_freed) + freed);
+	return ok;
+}
+
+/*
+ * Change the object counter that matches a file type (S_IFMT bits) by +1 or
+ * -1: regular files, symlinks, directories (the root and private directories
+ * are not counted, as on macOS), or other objects. A counter never wraps
+ * below 0.
+ */
+static void
+apfs_sb_count_object(apfs_superblock_t *sb, uint16_t fmt, int delta)
+{
+	uint64_t *cnt, cur;
+
+	switch (fmt & S_IFMT) {
+	case S_IFREG:
+		cnt = &sb->apfs_num_files;
+		break;
+	case S_IFLNK:
+		cnt = &sb->apfs_num_symlinks;
+		break;
+	case S_IFDIR:
+		cnt = &sb->apfs_num_directories;
+		break;
+	default:
+		cnt = &sb->apfs_num_other_fsobjects;
+		break;
+	}
+	cur = le64toh(*cnt);
+	if (delta < 0)
+		cur = cur > 0 ? cur - 1 : 0;
+	else
+		cur++;
+	*cnt = htole64(cur);
+}
+/* APFS_VOL_CNT_END */
+
 static int
 apfs_tx_stage_superblock(apfs_tx_t *tx)
 {
@@ -6112,6 +6336,27 @@ apfs_tx_stage_superblock(apfs_tx_t *tx)
 	oid_t fs_oid, omap_oid;
 	uint32_t type, subtype;
 	int error;
+
+	/*
+	 * Every block the volume gained or lost in this transaction is
+	 * added to the volume's counters here, in the superblock this
+	 * transaction writes. All volume-owned allocations happen before
+	 * this point (file data, tree nodes, the volume object map); what
+	 * the rest of the commit allocates or frees (volume superblock
+	 * copy, container object map, space manager, checkpoint objects)
+	 * belongs to the container and is not counted. fs_alloc_count
+	 * follows macOS: every volume block except the superblock.
+	 */
+	tx->tx_uncounted++;
+	if (tx->tx_vol_alloced != 0 || tx->tx_vol_freed != 0) {
+		if (!apfs_sb_count_blocks(&amp->am_sb, tx->tx_vol_alloced,
+		    tx->tx_vol_freed))
+			printf("apfs: stage_superblock xid=0x%llx volume frees "
+			    "%llu exceed the blocks the volume owned, the "
+			    "allocation count is set to 0\n",
+			    (unsigned long long)tx->tx_xid,
+			    (unsigned long long)tx->tx_vol_freed);
+	}
 
 	if (memcmp(&tx->tx_sb_snapshot, &amp->am_sb,
 	    sizeof(amp->am_sb)) == 0)
@@ -6228,6 +6473,32 @@ apfs_tx_stage_superblock(apfs_tx_t *tx)
 	return error;
 }
 
+/*
+ * Refuse to publish a checkpoint that breaks a rule macOS enforces (see
+ * apfs_commit_rules). Nothing is on disk as a checkpoint yet, so the caller
+ * aborts the transaction and the previous checkpoint stays the newest one.
+ */
+static int
+apfs_tx_selfcheck(apfs_tx_t *tx)
+{
+	struct apfsmount *amp = tx->tx_amp;
+	const char *why;
+
+	why = apfs_commit_rules(&tx->tx_sb_snapshot, &amp->am_sb,
+	    tx->tx_nx_next_oid_snapshot, le64toh(amp->am_nx.nx_next_oid),
+	    le64toh(amp->am_nx.nx_omap_oid), tx);
+	if (why == NULL)
+		return 0;
+	printf("apfs: DATA NOT WRITTEN: tx_commit xid=0x%llx refused, "
+	    "rule failed: %s (blocks +%llu -%llu, nx_next_oid %llu, highest "
+	    "object map oid %llu)\n", (unsigned long long)tx->tx_xid, why,
+	    (unsigned long long)tx->tx_vol_alloced,
+	    (unsigned long long)tx->tx_vol_freed,
+	    (unsigned long long)le64toh(amp->am_nx.nx_next_oid),
+	    (unsigned long long)tx->tx_max_omap_oid);
+	return EIO;
+}
+
 int
 apfs_tx_commit(apfs_tx_t *tx)
 {
@@ -6295,6 +6566,13 @@ apfs_tx_commit(apfs_tx_t *tx)
 
 	/* Entry k of the checkpoint map must be at data slot index + k */
 	apfs_tx_sort_mappings(tx);
+
+	/* Nothing is published that macOS would discard */
+	error = apfs_tx_selfcheck(tx);
+	if (error != 0) {
+		apfs_tx_abort(tx);
+		return error;
+	}
 
 	capacity = (amp->am_block_size - sizeof(checkpoint_map_phys_t)) /
 	    sizeof(checkpoint_mapping_t);
@@ -6883,6 +7161,50 @@ apfs_drec_must_not_exist(struct apfsmount *amp, oid_t parent,
 	return error;
 }
 
+/*
+ * Change the child count of a directory by delta and stamp its modification
+ * and change times, in the open transaction, so the directory inode always
+ * agrees with the records that were added or removed in the same commit.
+ */
+static int
+apfs_parent_adjust(apfs_tx_t *tx, oid_t omap_oid, oid_t *root_tree_oid,
+    oid_t parent_oid, int delta, uint64_t now_ns)
+{
+	struct apfsmount *amp = tx->tx_amp;
+	j_key_t par_key;
+	uint8_t *par_buf;
+	size_t par_len = 0;
+	int error;
+
+	par_key.obj_id_and_type = htole64((parent_oid & OBJ_ID_MASK) |
+	    ((uint64_t)APFS_TYPE_INODE << OBJ_TYPE_SHIFT));
+	par_buf = kmem_alloc(amp->am_block_size, KM_SLEEP);
+	error = apfs_btree_search(amp, omap_oid, *root_tree_oid, &par_key,
+	    sizeof(par_key), par_buf, amp->am_block_size, NULL, 0, &par_len);
+	if (error == 0 && par_len >= sizeof(j_inode_val_t)) {
+		j_inode_val_t *par_val = (j_inode_val_t *)par_buf;
+		int64_t n = (int64_t)(int32_t)le32toh(
+		    (uint32_t)par_val->nchildren) + delta;
+
+		if (n < 0)
+			n = 0;
+		par_val->nchildren = (int32_t)htole32((uint32_t)n);
+		par_val->mod_time = htole64(now_ns);
+		par_val->change_time = htole64(now_ns);
+		error = apfs_btree_insert_record(tx, omap_oid, root_tree_oid,
+		    &par_key, sizeof(par_key), par_buf, par_len);
+	} else if (error == 0) {
+		error = EINVAL;
+	}
+	kmem_free(par_buf, amp->am_block_size);
+	if (error != 0)
+		printf("apfs: DATA NOT WRITTEN: xid=0x%llx parent inode "
+		    "0x%llx update failed error=%d\n",
+		    (unsigned long long)tx->tx_xid,
+		    (unsigned long long)parent_oid, error);
+	return error;
+}
+
 int
 apfs_create_file(struct apfsmount *amp, oid_t parent_oid, const char *name,
     mode_t mode, uid_t uid, gid_t gid, oid_t *new_oidp)
@@ -6999,38 +7321,15 @@ apfs_create_file(struct apfsmount *amp, oid_t parent_oid, const char *name,
 	}
 
 	/* 3. Parent directory inode: one more child, new mod/change time */
-	j_key_t par_key;
-	par_key.obj_id_and_type = htole64((parent_oid & OBJ_ID_MASK) |
-	    ((uint64_t)APFS_TYPE_INODE << OBJ_TYPE_SHIFT));
-	uint8_t *par_buf = kmem_alloc(amp->am_block_size, KM_SLEEP);
-	size_t par_len = 0;
-	error = apfs_btree_search(amp, omap_oid, root_tree_oid, &par_key,
-	    sizeof(par_key), par_buf, amp->am_block_size, NULL, 0, &par_len);
-	if (error == 0 && par_len >= sizeof(j_inode_val_t)) {
-		j_inode_val_t *par_val = (j_inode_val_t *)par_buf;
-
-		par_val->nchildren =
-		    (int32_t)htole32(le32toh((uint32_t)par_val->nchildren) + 1);
-		par_val->mod_time = htole64(now_ns);
-		par_val->change_time = htole64(now_ns);
-		error = apfs_btree_insert_record(&tx, omap_oid, &root_tree_oid,
-		    &par_key, sizeof(par_key), par_buf, par_len);
-	} else if (error == 0) {
-		error = EINVAL;
-	}
-	kmem_free(par_buf, amp->am_block_size);
+	error = apfs_parent_adjust(&tx, omap_oid, &root_tree_oid, parent_oid,
+	    1, now_ns);
 	if (error != 0) {
-		printf("apfs: create_file xid=0x%llx parent inode 0x%llx "
-		    "update failed error=%d\n",
-		    (unsigned long long)tx.tx_xid,
-		    (unsigned long long)parent_oid, error);
 		apfs_tx_abort(&tx);
 		return error;
 	}
 
 	/* Update superblock */
-	uint64_t num_files = le64toh(amp->am_sb.apfs_num_files);
-	amp->am_sb.apfs_num_files = htole64(num_files + 1);
+	apfs_sb_count_object(&amp->am_sb, S_IFREG, 1);
 	APFS_TRACE("create_file xid=0x%llx root_tree_oid before=%llu\n",
 	    (unsigned long long)tx.tx_xid,
 	    (unsigned long long)le64toh(amp->am_sb.apfs_root_tree_oid));
@@ -7561,9 +7860,16 @@ apfs_create_dir(struct apfsmount *amp, oid_t parent_oid, const char *name,
 		return error;
 	}
 
+	/* 3. Parent directory inode: one more child, new mod/change time */
+	error = apfs_parent_adjust(&tx, omap_oid, &root_tree_oid, parent_oid,
+	    1, now_ns);
+	if (error != 0) {
+		apfs_tx_abort(&tx);
+		return error;
+	}
+
 	/* Update superblock */
-	uint64_t num_folders = le64toh(amp->am_sb.apfs_num_directories);
-	amp->am_sb.apfs_num_directories = htole64(num_folders + 1);
+	apfs_sb_count_object(&amp->am_sb, S_IFDIR, 1);
 	amp->am_sb.apfs_root_tree_oid = htole64(root_tree_oid);
 
 	error = apfs_tx_commit(&tx);
@@ -7615,11 +7921,16 @@ apfs_unlink_entry_tx(apfs_tx_t *tx, oid_t *root_tree_oid, oid_t parent_oid,
 	j_key_t ino_key;
 	uint8_t *ino_buf;
 	size_t ino_len = 0;
+	struct timespec ts;
+	uint64_t now_ns;
 	int error;
 
 	error = apfs_name_check(amp, name, name_len);
 	if (error != 0)
 		return error;
+
+	nanotime(&ts);
+	now_ns = (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
 
 	if (is_dir) {
 		struct apfs_empty_check_ctx empty_ctx = { target_oid, false };
@@ -7654,6 +7965,12 @@ apfs_unlink_entry_tx(apfs_tx_t *tx, oid_t *root_tree_oid, oid_t parent_oid,
 	if (error != 0)
 		return error;
 
+	/* The parent loses a child in the same transaction */
+	error = apfs_parent_adjust(tx, omap_oid, root_tree_oid, parent_oid,
+	    -1, now_ns);
+	if (error != 0)
+		return error;
+
 	ino_key.obj_id_and_type = htole64((target_oid & OBJ_ID_MASK) |
 	    ((uint64_t)APFS_TYPE_INODE << OBJ_TYPE_SHIFT));
 
@@ -7664,9 +7981,7 @@ apfs_unlink_entry_tx(apfs_tx_t *tx, oid_t *root_tree_oid, oid_t parent_oid,
 		if (error != 0 && error != ENOENT)
 			return error;
 
-		uint64_t num_folders = le64toh(amp->am_sb.apfs_num_directories);
-		if (num_folders > 0)
-			amp->am_sb.apfs_num_directories = htole64(num_folders - 1);
+		apfs_sb_count_object(&amp->am_sb, S_IFDIR, -1);
 		return 0;
 	}
 
@@ -7695,9 +8010,9 @@ apfs_unlink_entry_tx(apfs_tx_t *tx, oid_t *root_tree_oid, oid_t parent_oid,
 					error = 0;
 			}
 			if (error == 0) {
-				uint64_t num_files = le64toh(amp->am_sb.apfs_num_files);
-				if (num_files > 0)
-					amp->am_sb.apfs_num_files = htole64(num_files - 1);
+				/* The count that matches the inode's type */
+				apfs_sb_count_object(&amp->am_sb,
+				    le16toh(ino_val->mode), -1);
 			}
 		} else {
 			ino_val->nlink = htole32(nlink - 1);
@@ -7944,9 +8259,16 @@ apfs_create_symlink(struct apfsmount *amp, oid_t parent_oid, const char *name,
 		return error;
 	}
 
-	/* Update superblock */
-	uint64_t num_files = le64toh(amp->am_sb.apfs_num_files);
-	amp->am_sb.apfs_num_files = htole64(num_files + 1);
+	/* 5. Parent directory inode: one more child, new mod/change time */
+	error = apfs_parent_adjust(&tx, omap_oid, &root_tree_oid, parent_oid,
+	    1, now_ns);
+	if (error != 0) {
+		apfs_tx_abort(&tx);
+		return error;
+	}
+
+	/* Update superblock: a symlink is counted as a symlink, not a file */
+	apfs_sb_count_object(&amp->am_sb, S_IFLNK, 1);
 	amp->am_sb.apfs_root_tree_oid = htole64(root_tree_oid);
 
 	error = apfs_tx_commit(&tx);
@@ -8081,6 +8403,28 @@ apfs_rename_file(struct apfsmount *amp, oid_t from_parent_oid, const char *from_
 	error = apfs_btree_insert_record(&tx, omap_oid, &root_tree_oid,
 	    to_drec_key, to_drec_key_size, &to_drec_val, sizeof(to_drec_val));
 	kmem_free(to_drec_key, to_drec_key_size);
+	if (error != 0) {
+		apfs_tx_abort(&tx);
+		return error;
+	}
+
+	/*
+	 * Child counts and times of the directories involved, in this
+	 * transaction. A move between directories takes a child from one and
+	 * gives it to the other; a rename inside one directory changes only
+	 * its times. A replaced destination was already counted out by
+	 * apfs_unlink_entry_tx.
+	 */
+	if (from_parent_oid != to_parent_oid) {
+		error = apfs_parent_adjust(&tx, omap_oid, &root_tree_oid,
+		    from_parent_oid, -1, now_ns);
+		if (error == 0)
+			error = apfs_parent_adjust(&tx, omap_oid,
+			    &root_tree_oid, to_parent_oid, 1, now_ns);
+	} else {
+		error = apfs_parent_adjust(&tx, omap_oid, &root_tree_oid,
+		    to_parent_oid, 0, now_ns);
+	}
 	if (error != 0) {
 		apfs_tx_abort(&tx);
 		return error;

@@ -112,11 +112,28 @@ main(void)
 	CHECK(TREE(nw, 1) == 2001 && LIMIT(nw, 1) == 512);
 	free(nw);
 
-	/* A slot-1 limit of 0 (older driver) takes the macOS value. */
+	/*
+	 * A slot-1 limit of 0 (older driver) takes the macOS value for the
+	 * container size: 15 at 2 chunks, 213 at 15, the 512 cap at 116.
+	 */
+	CHECK(apfs_fq_limit_main(2) == 15);
+	CHECK(apfs_fq_limit_main(15) == 213);
+	CHECK(apfs_fq_limit_main(116) == APFS_FQ_LIMIT_MAIN);
+	CHECK(apfs_fq_limit_main(100000) == APFS_FQ_LIMIT_MAIN);
 	memset(&old, 0, sizeof(old));
+	old.sm_dev[0].sm_chunk_count = htole64(116);
 	nw = update(&old, none, 2000, 2001, 0, 4);
 	CHECK(LIMIT(nw, 0) == APFS_FQ_LIMIT_POOL);
 	CHECK(LIMIT(nw, 1) == APFS_FQ_LIMIT_MAIN);
+	free(nw);
+	old.sm_dev[0].sm_chunk_count = htole64(15);
+	nw = update(&old, none, 2000, 2001, 0, 4);
+	CHECK(LIMIT(nw, 1) == 213);
+	free(nw);
+	/* An existing limit is carried forward whatever the size. */
+	set_slot(&old, 1, 0, 1029, 0, 512);
+	nw = update(&old, none, 2000, 2001, 0, 5);
+	CHECK(LIMIT(nw, 1) == 512);
 	free(nw);
 
 	/* A queue that could not be released is kept exactly as it was. */

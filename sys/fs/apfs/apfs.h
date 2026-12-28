@@ -648,6 +648,28 @@ typedef struct apfs_tx {
      * am_fq_oldest_xid use this value, not the mount-time one.
      */
     xid_t                   tx_fq_oldest;
+    /*
+     * Blocks this transaction gave to the volume and took from it (file
+     * data, file-tree, extent-ref and snapshot nodes, the volume object
+     * map). apfs_tx_stage_superblock adds them to apfs_fs_alloc_count,
+     * apfs_total_blocks_alloced and apfs_total_blocks_freed in the volume
+     * superblock it writes, so the counters change with the data.
+     * tx_uncounted is non-zero while container-owned blocks (container
+     * object map, space manager, checkpoint objects, volume superblock
+     * copies) are allocated or freed; those are not counted.
+     */
+    uint64_t                tx_vol_alloced;
+    uint64_t                tx_vol_freed;
+    uint32_t                tx_uncounted;
+    /*
+     * What apfs_omap_update recorded, for the commit's self-check
+     * (apfs_commit_rules): the highest oid put in an object map, and the
+     * block of the last volume and container object map copy written by
+     * this transaction (0 when it wrote none).
+     */
+    uint64_t                tx_max_omap_oid;
+    apfs_paddr_t            tx_vol_omap_paddr;
+    apfs_paddr_t            tx_cont_omap_paddr;
 } apfs_tx_t;
 
 #ifdef _KERNEL

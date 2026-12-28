@@ -440,8 +440,53 @@ bad_option_body()
 	    newfs_apfs -x img
 }
 
+# find_sm <image>
+#	Print the container block number of the space manager (object type
+#	0x80000005 at offset 24) in the checkpoint data ring, or fail.
+find_sm()
+{
+	local img=$1 n=1
+
+	while [ $n -lt 512 ]; do
+		if [ "$(get_at "$img" $(( $(cblock $n) + 24 )) 4)" = "05000080" ]
+		then
+			echo $n
+			return 0
+		fi
+		n=$((n + 1))
+	done
+	atf_fail "no space manager found in $img"
+}
+
+atf_test_case fq_limit_scales
+fq_limit_scales_head()
+{
+	atf_set "descr" "The main free queue node limit follows the size"
+}
+fq_limit_scales_body()
+{
+	local sm
+
+	# macOS writes 213 for a 482806 block container (15 chunks) and the
+	# kernel rejected a fixed 512 there. A sparse file stands in for the
+	# 2 GB disk.
+	dd if=/dev/null of=img bs=1048576 seek=1886 2>/dev/null
+	atf_check -s exit:0 -o match:"482806 blocks" newfs_apfs img
+	sm=$(find_sm img)
+	# sm_fq[1].sfq_tree_node_limit is at byte 200 + 40 + 24 of the block.
+	check_at img $(( $(cblock $sm) + 264 )) "$(le_bytes 213 2)"
+
+	# One chunk or fewer: 15, as on the 250 MB macOS disk.
+	rm -f img
+	dd if=/dev/null of=img bs=1048576 seek=130 2>/dev/null
+	atf_check -s exit:0 -o ignore newfs_apfs img
+	sm=$(find_sm img)
+	check_at img $(( $(cblock $sm) + 264 )) "$(le_bytes 15 2)"
+}
+
 atf_init_test_cases()
 {
+	atf_add_test_case fq_limit_scales
 	atf_add_test_case gpt_layout
 	atf_add_test_case default_case_insensitive
 	atf_add_test_case case_sensitive

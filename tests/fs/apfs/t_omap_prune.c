@@ -271,6 +271,47 @@ main(void)
 	CHECK(le32toh(info.bt_longest_key) == 26);
 	CHECK(le32toh(info.bt_longest_val) == 160);
 
+	/*
+	 * New nodes of a split. A node of a tree the object map maps gets a
+	 * virtual oid from the container's nx_next_oid (macOS's twogiga.img:
+	 * nx_next_oid 1042, volume object map oids 1028 to 1041), never its
+	 * block address (the rejected oid 15303 was 0x3bc7, a block address).
+	 * A node of a physical tree, or of the object map tree itself, is
+	 * named by its block address and nx_next_oid is left alone.
+	 */
+	{
+		oid_t oid = 0;
+
+		amp.am_nx.nx_next_oid = htole64(1042);
+		CHECK(apfs_btree_new_oid(&tx, 0x3bbd, 0, 1028, 0x3bc7, &oid)
+		    == 0);
+		CHECK(oid == 1042);
+		CHECK(le64toh(amp.am_nx.nx_next_oid) == 1043);
+		CHECK(apfs_btree_new_oid(&tx, 0x3bbd, 0, 1028, 0x3bc8, &oid)
+		    == 0);
+		CHECK(oid == 1043);
+		CHECK(le64toh(amp.am_nx.nx_next_oid) == 1044);
+
+		/* Physical tree flag, and the object map's own tree */
+		CHECK(apfs_btree_new_oid(&tx, 0x3bbd, BTREE_PHYSICAL, 1980,
+		    0x3bc9, &oid) == 0);
+		CHECK(oid == 0x3bc9);
+		CHECK(apfs_btree_new_oid(&tx, 0x3bbd, 0, 0x3bbd, 0x3bca, &oid)
+		    == 0);
+		CHECK(oid == 0x3bca);
+		CHECK(apfs_btree_new_oid(&tx, 0, 0, 1028, 0x3bcb, &oid) == 0);
+		CHECK(oid == 0x3bcb);
+		CHECK(le64toh(amp.am_nx.nx_next_oid) == 1044);
+
+		/* A counter in the reserved range is refused, not used */
+		amp.am_nx.nx_next_oid = htole64(5);
+		oid = 0;
+		CHECK(apfs_btree_new_oid(&tx, 0x3bbd, 0, 1028, 0x3bc7, &oid)
+		    == EINVAL);
+		CHECK(oid == 0);
+		CHECK(le64toh(amp.am_nx.nx_next_oid) == 5);
+	}
+
 	printf("%d checks, %d failure(s)\n", checks, failures);
 	return failures ? 1 : 0;
 }
