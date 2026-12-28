@@ -762,6 +762,160 @@ ATF_TC_BODY(apfs_partial_block_write_remount, tc)
 	FSTEST_DESTRUCTOR(tc, apfs, args);
 }
 
+#define APFS_TRUNC_FILE	"/mnt/trunc-target"
+#define APFS_TRUNC_MAXLEN	(4096 * 4)
+
+static unsigned char apfs_trunc_model[APFS_TRUNC_MAXLEN];
+static unsigned char apfs_trunc_read[APFS_TRUNC_MAXLEN];
+
+/* Read the whole file and compare it with the model, size included */
+static void
+apfs_check_file_model(const char *path, size_t size)
+{
+	struct stat sb;
+	ssize_t n;
+	int fd, res;
+
+	fd = rump_sys_open(path, O_RDONLY, 0);
+	ATF_REQUIRE_MSG(fd != -1, "open %s failed: %d", path, errno);
+	res = rump_sys_fstat(fd, &sb);
+	ATF_REQUIRE_EQ(res, 0);
+	ATF_REQUIRE_EQ(sb.st_size, (off_t)size);
+	memset(apfs_trunc_read, 0x55, sizeof(apfs_trunc_read));
+	n = rump_sys_read(fd, apfs_trunc_read, size);
+	ATF_REQUIRE_EQ(n, (ssize_t)size);
+	ATF_REQUIRE_MSG(memcmp(apfs_trunc_read, apfs_trunc_model, size) == 0,
+	    "content of %s differs from the model (size %zu)", path, size);
+	rump_sys_close(fd);
+}
+
+ATF_TC(apfs_truncate_shrink_grow_zeroes);
+ATF_TC_HEAD(apfs_truncate_shrink_grow_zeroes, tc)
+{
+	atf_tc_set_md_var(tc, "descr",
+	    "Verify that bytes cut off by a truncate read as zero after the "
+	    "file grows again, also after a remount");
+	atf_tc_set_md_var(tc, "timeout", "300");
+}
+ATF_TC_BODY(apfs_truncate_shrink_grow_zeroes, tc)
+{
+	void *args;
+	ssize_t n;
+	int fd, res;
+
+	FSTEST_CONSTRUCTOR(tc, apfs, args);
+
+	/* 3 blocks of 'A', cut to 5000 bytes: block 2 goes, block 1 is cut */
+	memset(apfs_trunc_model, 'A', 3 * 4096);
+	fd = rump_sys_open(APFS_TRUNC_FILE, O_CREAT | O_RDWR, 0644);
+	ATF_REQUIRE_MSG(fd != -1, "create failed: %d", errno);
+	n = rump_sys_write(fd, apfs_trunc_model, 3 * 4096);
+	ATF_REQUIRE_EQ(n, (ssize_t)(3 * 4096));
+	res = rump_sys_ftruncate(fd, 5000);
+	ATF_REQUIRE_EQ(res, 0);
+	apfs_check_file_model(APFS_TRUNC_FILE, 5000);
+
+	/* Grow to 14000: bytes 5000 and up must be zero, not the old 'A's */
+	res = rump_sys_ftruncate(fd, 14000);
+	ATF_REQUIRE_EQ(res, 0);
+	memset(apfs_trunc_model + 5000, 0, 14000 - 5000);
+	apfs_check_file_model(APFS_TRUNC_FILE, 14000);
+
+	/* Cut into the middle of the first block and grow again */
+	res = rump_sys_ftruncate(fd, 10);
+	ATF_REQUIRE_EQ(res, 0);
+	res = rump_sys_ftruncate(fd, 4096);
+	ATF_REQUIRE_EQ(res, 0);
+	memset(apfs_trunc_model + 10, 0, 4096 - 10);
+	apfs_check_file_model(APFS_TRUNC_FILE, 4096);
+
+	/* Cut to nothing and grow: all zeros */
+	res = rump_sys_ftruncate(fd, 0);
+	ATF_REQUIRE_EQ(res, 0);
+	res = rump_sys_ftruncate(fd, 9000);
+	ATF_REQUIRE_EQ(res, 0);
+	memset(apfs_trunc_model, 0, 9000);
+	apfs_check_file_model(APFS_TRUNC_FILE, 9000);
+
+	/* Rewrite a few bytes, as an editor's save does, then shrink */
+	n = rump_sys_pwrite(fd, "hello", 5, 0);
+	ATF_REQUIRE_EQ(n, 5);
+	memcpy(apfs_trunc_model, "hello", 5);
+	res = rump_sys_ftruncate(fd, 5);
+	ATF_REQUIRE_EQ(res, 0);
+	apfs_check_file_model(APFS_TRUNC_FILE, 5);
+	res = rump_sys_fsync(fd);
+	ATF_REQUIRE_EQ(res, 0);
+	rump_sys_close(fd);
+
+	res = apfs_fstest_unmount(tc, FSTEST_MNTNAME, 0);
+	ATF_REQUIRE_EQ(res, 0);
+	res = apfs_fstest_mount(tc, args, FSTEST_MNTNAME, 0);
+	ATF_REQUIRE_EQ(res, 0);
+	apfs_check_file_model(APFS_TRUNC_FILE, 5);
+
+	res = rump_sys_unlink(APFS_TRUNC_FILE);
+	ATF_REQUIRE_EQ(res, 0);
+
+	FSTEST_DESTRUCTOR(tc, apfs, args);
+}
+
+ATF_TC(apfs_write_past_end_zero_fill);
+ATF_TC_HEAD(apfs_write_past_end_zero_fill, tc)
+{
+	atf_tc_set_md_var(tc, "descr",
+	    "Verify that a write that starts past the end of the file leaves "
+	    "zeros in the gap, in the old last block and in later blocks");
+	atf_tc_set_md_var(tc, "timeout", "300");
+}
+ATF_TC_BODY(apfs_write_past_end_zero_fill, tc)
+{
+	void *args;
+	ssize_t n;
+	int fd, res;
+
+	FSTEST_CONSTRUCTOR(tc, apfs, args);
+
+	memset(apfs_trunc_model, 0, sizeof(apfs_trunc_model));
+	fd = rump_sys_open(APFS_TRUNC_FILE, O_CREAT | O_RDWR, 0644);
+	ATF_REQUIRE_MSG(fd != -1, "create failed: %d", errno);
+	n = rump_sys_write(fd, "hello", 5);
+	ATF_REQUIRE_EQ(n, 5);
+	memcpy(apfs_trunc_model, "hello", 5);
+
+	/* One byte at 100: the gap 5..99 is in the old last block */
+	n = rump_sys_pwrite(fd, "X", 1, 100);
+	ATF_REQUIRE_EQ(n, 1);
+	apfs_trunc_model[100] = 'X';
+	apfs_check_file_model(APFS_TRUNC_FILE, 101);
+
+	/* One byte two blocks further: the gap spans a hole */
+	n = rump_sys_pwrite(fd, "Y", 1, 2 * 4096 + 10);
+	ATF_REQUIRE_EQ(n, 1);
+	apfs_trunc_model[2 * 4096 + 10] = 'Y';
+	apfs_check_file_model(APFS_TRUNC_FILE, 2 * 4096 + 11);
+
+	/* Overwrite inside the file: the neighbours keep their bytes */
+	n = rump_sys_pwrite(fd, "LL", 2, 2);
+	ATF_REQUIRE_EQ(n, 2);
+	memcpy(apfs_trunc_model + 2, "LL", 2);
+	apfs_check_file_model(APFS_TRUNC_FILE, 2 * 4096 + 11);
+	res = rump_sys_fsync(fd);
+	ATF_REQUIRE_EQ(res, 0);
+	rump_sys_close(fd);
+
+	res = apfs_fstest_unmount(tc, FSTEST_MNTNAME, 0);
+	ATF_REQUIRE_EQ(res, 0);
+	res = apfs_fstest_mount(tc, args, FSTEST_MNTNAME, 0);
+	ATF_REQUIRE_EQ(res, 0);
+	apfs_check_file_model(APFS_TRUNC_FILE, 2 * 4096 + 11);
+
+	res = rump_sys_unlink(APFS_TRUNC_FILE);
+	ATF_REQUIRE_EQ(res, 0);
+
+	FSTEST_DESTRUCTOR(tc, apfs, args);
+}
+
 #define APFS_NS_DIR2		"/mnt/testdir2"
 #define APFS_NS_MOVED		"/mnt/testdir2/moved.txt"
 #define APFS_NS_FINAL		"/mnt/testdir2/final.txt"
@@ -955,6 +1109,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, apfs_touch_and_vop_create);
 	ATF_TP_ADD_TC(tp, apfs_append_and_seek_write);
 	ATF_TP_ADD_TC(tp, apfs_file_truncation);
+	ATF_TP_ADD_TC(tp, apfs_truncate_shrink_grow_zeroes);
+	ATF_TP_ADD_TC(tp, apfs_write_past_end_zero_fill);
 	ATF_TP_ADD_TC(tp, apfs_atomic_rename);
 	ATF_TP_ADD_TC(tp, apfs_directory_and_unlink);
 	ATF_TP_ADD_TC(tp, apfs_readdir_eof);

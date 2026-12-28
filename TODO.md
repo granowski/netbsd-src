@@ -472,3 +472,25 @@ New in `apfs_subr.c`: `apfs_tx_selfcheck` runs in `apfs_tx_commit` after the las
 - [x] Fresh `newfs_apfs -s` 2 GB image on macOS 26.6.2 (`~/Downloads/run-20261228-143157/`): `fsck_apfs -n` clean except `apfs_fs_alloc_count` (expected 5, actual 6); mounts. Recorded in `documentations/macos-compat-testing.md`, "Fourth Mac run".
 - [ ] Run the run sheet in `documentations/macos-compat-testing.md` ("Run sheet: format, write, unmount, dump, check, then a second session"): format, 50 long-named files, mkdir, symlink, delete, unmount, dump B, audit and lint, Mac `fsck_apfs -n` and file check, Mac write, NetBSD session 2 (dump C, D), Mac again. It tests everything marked "not run in a kernel or on a Mac" in the three 2026-12-28 sections above (counters, split oids, commit self-check).
 - [ ] Open after that run: interior node splits, mount-time repair of disks written by older drivers (stale counters, oids at or above `nx_next_oid`), the macOS rule for `apfs_total_blocks_alloced` and `_freed`, the spill list durability, and the unit tests listed in the sections above.
+
+## Truncate and write keep file tails clean (2026-12-28, changed, not run in a kernel or on a Mac)
+
+Found by reading the code after the Mac run `~/Downloads/result1/` (files created on NetBSD were visible and editable on macOS; odd characters seen in vim, not reproduced, on-disk sizes and data were clean):
+- `apfs_truncate_file_extents` set the kept extent's length to the exact new size (not a block multiple; macOS writes whole blocks only) and never cleared the part of the last block past the new end of file. Growing the file again, or writing past the end, could show the old bytes.
+- `apfs_truncate_file` did not store the extent tree root back into the volume superblock after the extents changed, did not restore the inode fields on a failed commit, and logged nothing on failure.
+
+Changed:
+- `apfs_subr.c`: helpers between `APFS_EXT_BEGIN` and `APFS_EXT_END` (`apfs_ext_trim_plan`, `apfs_block_data_end`, `apfs_tail_is_zero`). A kept extent ends on a block boundary, blocks wholly past the new size are queued as frees, and an extent from an older driver with a length that is not a block multiple is rounded up to the blocks it owns.
+- New `apfs_zero_file_tail`: copy-on-write of the last partial block with the tail zeroed; the replaced block goes through `apfs_extent_replace` (queued as a free). A block whose tail is already zero, or a hole, costs nothing. It runs when a file shrinks (at the new size) and when it grows (at the old size).
+- `apfs_truncate_file`: stores the new root, restores size and times if the update or the commit fails, logs `apfs: DATA NOT WRITTEN: truncate ...`.
+- `apfs_vop_write` (`apfs_vnops.c`): a partial-block write copies only the bytes below the old end of file from the old block and zeroes the rest.
+- Tests: `tests/fs/apfs/run_t_extent_trunc.sh` (118 checks on the real helpers plus an in-memory file; 3 and 6 checks fail against copies of the driver with the old trimming and the old block copy). Rump tests `apfs_truncate_shrink_grow_zeroes` and `apfs_write_past_end_zero_fill` in `t_vfs_rw.c`.
+- Run sheet for the remaining gaps: `documentations/test-plan-remaining-gaps.md`.
+
+- [ ] The rump tests were only syntax-checked with stub headers (no ATF or rump here). Run them: `cd tests/fs/apfs && make && atf-run t_vfs_rw`.
+- [ ] Run `documentations/test-plan-remaining-gaps.md` (T0 to T8) and send back the files it lists.
+- [ ] The host test models the extent tree and the block store; it does not drive the real B-tree. A kernel-side test that truncates a file whose extents span a leaf split is still missing.
+- [ ] `apfs_truncate_file_extents`, `apfs_extent_replace` and `apfs_remove_file_extents` key the extents by the inode id (`a_oid`). A macOS version-history inode shares its data stream (`private_id`) with another inode (decoded on `sdc1`: inodes 240 and 251 share data streams 192 and 193). Truncating or overwriting such a file would free or rewrite extents the other inode still uses. Look the extents up by `private_id` and check the data stream's reference count before freeing.
+- [ ] The extent value's `crypto_id` and the data stream's allocated size (`alloced_size` in the inode's data-stream field) are not updated by truncate; macOS records 4096 per block. Check `apfs_dstream_fill` after a shrink.
+- [ ] A truncate that grows a file leaves a hole (no extent). macOS reads it as zeros; confirm `fsck_apfs -n` accepts a data-stream size larger than the extents.
+- [ ] The odd characters seen in vim are not explained. T6 of the test plan asks for the side, the file and the bytes.

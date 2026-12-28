@@ -7544,6 +7544,88 @@ apfs_remove_file_extents(apfs_tx_t *tx, oid_t ino_oid, oid_t *root_tree_oid)
 	return error;
 }
 
+/* APFS_EXT_BEGIN: cut out and tested by tests/fs/apfs/run_t_extent_trunc.sh */
+enum apfs_ext_action {
+	APFS_EXT_KEEP,		/* the extent stays as it is */
+	APFS_EXT_REMOVE,	/* the extent lies wholly beyond the new size */
+	APFS_EXT_TRIM		/* the extent is rewritten with a new length */
+};
+
+struct apfs_ext_plan {
+	enum apfs_ext_action ep_action;
+	uint64_t ep_new_len;	/* TRIM: new length in bytes, whole blocks */
+	uint64_t ep_free_off;	/* first block (within the extent) to free */
+	uint64_t ep_free_count;	/* number of blocks to free */
+};
+
+static uint64_t
+apfs_ext_blocks(uint32_t bs, uint64_t len)
+{
+	return len / bs + (len % bs != 0);
+}
+
+/*
+ * Decide what a truncate to new_size does to one extent. The blocks that
+ * hold bytes below new_size stay, so a kept extent always ends on a block
+ * boundary: macOS writes whole-block extent lengths only, and the part of
+ * the last block past new_size is zeroed separately. An extent written by
+ * an older driver with a length that is not a block multiple is rounded up
+ * to the blocks it really owns.
+ */
+static void
+apfs_ext_trim_plan(uint32_t bs, uint64_t e_start, uint64_t e_len,
+    uint64_t new_size, struct apfs_ext_plan *p)
+{
+	uint64_t keep_end = apfs_ext_blocks(bs, new_size) * bs;
+	uint64_t total = apfs_ext_blocks(bs, e_len);
+	uint64_t keep;
+
+	memset(p, 0, sizeof(*p));
+	if (e_start >= keep_end) {
+		p->ep_action = APFS_EXT_REMOVE;
+		p->ep_free_count = total;
+		return;
+	}
+	keep = apfs_ext_blocks(bs, keep_end - e_start);
+	if (keep > total)
+		keep = total;
+	if (keep == total && e_len == total * bs) {
+		p->ep_action = APFS_EXT_KEEP;
+		return;
+	}
+	p->ep_action = APFS_EXT_TRIM;
+	p->ep_new_len = keep * bs;
+	p->ep_free_off = keep;
+	p->ep_free_count = total - keep;
+}
+
+/*
+ * The number of bytes of the block at block_logical that belong to a file
+ * of the given size. Everything after that is padding and must read as
+ * zero, whatever the block held before.
+ */
+uint32_t
+apfs_block_data_end(uint32_t bs, uint64_t size, uint64_t block_logical)
+{
+	if (size <= block_logical)
+		return 0;
+	if (size - block_logical >= bs)
+		return bs;
+	return (uint32_t)(size - block_logical);
+}
+
+static bool
+apfs_tail_is_zero(const uint8_t *blk, uint32_t from, uint32_t bs)
+{
+	uint32_t i;
+
+	for (i = from; i < bs; i++)
+		if (blk[i] != 0)
+			return false;
+	return true;
+}
+/* APFS_EXT_END */
+
 static int
 apfs_truncate_file_extents(apfs_tx_t *tx, oid_t ino_oid, uint64_t new_size, oid_t *root_tree_oid)
 {
@@ -7572,26 +7654,26 @@ apfs_truncate_file_extents(apfs_tx_t *tx, oid_t ino_oid, uint64_t new_size, oid_
 			uint64_t logical_addr = le64toh(entry->key.logical_addr);
 			uint64_t phys_block = le64toh(entry->val.phys_addr);
 			uint64_t len = le64toh(entry->val.len_and_flags) & EXTENT_LEN_MASK;
+			struct apfs_ext_plan plan;
 
-			if (logical_addr >= new_size) {
-				uint64_t count = (len + amp->am_block_size - 1) / amp->am_block_size;
-				error = apfs_free_queue_add(tx, (apfs_paddr_t)phys_block, count);
-				if (error == 0)
-					error = apfs_btree_remove_record(tx, omap_oid, root_tree_oid,
-					    &entry->key, sizeof(entry->key));
-			} else if (logical_addr + len > new_size) {
-				uint64_t keep_len = new_size - logical_addr;
-				uint64_t keep_blocks = (keep_len + amp->am_block_size - 1) / amp->am_block_size;
-				uint64_t total_blocks = (len + amp->am_block_size - 1) / amp->am_block_size;
-				if (total_blocks > keep_blocks) {
-					error = apfs_free_queue_add(tx, (apfs_paddr_t)(phys_block + keep_blocks),
-					    total_blocks - keep_blocks);
-				}
-				if (error == 0) {
-					entry->val.len_and_flags = htole64(keep_len & EXTENT_LEN_MASK);
-					error = apfs_btree_insert_record(tx, omap_oid, root_tree_oid,
-					    &entry->key, sizeof(entry->key), &entry->val, sizeof(entry->val));
-				}
+			apfs_ext_trim_plan(amp->am_block_size, logical_addr,
+			    len, new_size, &plan);
+			if (plan.ep_action != APFS_EXT_KEEP &&
+			    plan.ep_free_count != 0)
+				error = apfs_free_queue_add(tx,
+				    (apfs_paddr_t)(phys_block + plan.ep_free_off),
+				    plan.ep_free_count);
+			if (error == 0 && plan.ep_action != APFS_EXT_KEEP)
+				error = apfs_btree_remove_record(tx, omap_oid,
+				    root_tree_oid, &entry->key,
+				    sizeof(entry->key));
+			if (error == 0 && plan.ep_action == APFS_EXT_TRIM) {
+				entry->val.len_and_flags =
+				    htole64(plan.ep_new_len & EXTENT_LEN_MASK);
+				error = apfs_btree_insert_record(tx, omap_oid,
+				    root_tree_oid, &entry->key,
+				    sizeof(entry->key), &entry->val,
+				    sizeof(entry->val));
 			}
 		}
 		kmem_free(entry, sizeof(*entry));
@@ -8080,11 +8162,71 @@ apfs_remove_file(struct apfsmount *amp, oid_t parent_oid, const char *name,
 	return apfs_tx_commit(&tx);
 }
 
+/*
+ * Zero the bytes of the last partial block that lie past size. A block
+ * holds no data after the end of the file, and it must read as zero if the
+ * file grows again (truncate up, or a write that starts past the end).
+ * The block is copy-on-write: a new block with the tail cleared replaces it
+ * in the extent tree, and the old block is queued for freeing by
+ * apfs_extent_replace. A block whose tail is already zero, or that is a
+ * hole, is left alone.
+ */
+static int
+apfs_zero_file_tail(apfs_tx_t *tx, oid_t ino_oid, uint64_t size)
+{
+	struct apfsmount *amp = tx->tx_amp;
+	uint32_t bs = amp->am_block_size;
+	uint32_t off = (uint32_t)(size % bs);
+	uint64_t blk_logical = size - off;
+	apfs_paddr_t old_paddr, new_paddr;
+	struct buf *obp, *nbp;
+	int error;
+
+	if (off == 0)
+		return 0;
+
+	error = apfs_extent_lookup(amp,
+	    le64toh(amp->am_sb.apfs_root_tree_oid), ino_oid, blk_logical,
+	    &old_paddr);
+	if (error == ENOENT)
+		return 0;
+	if (error != 0)
+		return error;
+
+	error = apfs_bread(amp, old_paddr, &obp);
+	if (error != 0)
+		return error;
+	if (apfs_tail_is_zero(obp->b_data, off, bs)) {
+		brelse(obp, 0);
+		return 0;
+	}
+
+	error = apfs_tx_alloc_block(tx, 1, &new_paddr);
+	if (error != 0) {
+		brelse(obp, 0);
+		return error;
+	}
+	error = apfs_getblk(amp, new_paddr, &nbp);
+	if (error != 0) {
+		brelse(obp, 0);
+		return error;
+	}
+	memcpy(nbp->b_data, obp->b_data, off);
+	memset((uint8_t *)nbp->b_data + off, 0, bs - off);
+	brelse(obp, 0);
+	error = apfs_bwrite(amp, new_paddr, nbp);
+	if (error != 0)
+		return error;
+
+	return apfs_extent_replace(tx, ino_oid, blk_logical, bs, new_paddr);
+}
+
 int
 apfs_truncate_file(struct apfsmount *amp, struct apfsnode *apnode, uint64_t new_size)
 {
 	apfs_tx_t tx;
 	oid_t root_tree_oid;
+	uint64_t old_size, old_mod_time, old_change_time;
 	int error;
 
 	if (amp == NULL || apnode == NULL)
@@ -8094,14 +8236,31 @@ apfs_truncate_file(struct apfsmount *amp, struct apfsnode *apnode, uint64_t new_
 	if (error != 0)
 		return error;
 
-	root_tree_oid = le64toh(amp->am_sb.apfs_root_tree_oid);
+	old_size = apnode->a_ino.uncompressed_size;
+	old_mod_time = apnode->a_ino.mod_time;
+	old_change_time = apnode->a_ino.change_time;
 
-	if (new_size < apnode->a_ino.uncompressed_size) {
+	if (new_size < old_size) {
+		root_tree_oid = le64toh(amp->am_sb.apfs_root_tree_oid);
 		error = apfs_truncate_file_extents(&tx, apnode->a_oid, new_size, &root_tree_oid);
-		if (error != 0) {
-			apfs_tx_abort(&tx);
-			return error;
+		if (error == 0) {
+			amp->am_sb.apfs_root_tree_oid = htole64(root_tree_oid);
+			error = apfs_zero_file_tail(&tx, apnode->a_oid,
+			    new_size);
 		}
+	} else if (new_size > old_size) {
+		/* Growing: what the old last block held past EOF is data now */
+		error = apfs_zero_file_tail(&tx, apnode->a_oid, old_size);
+	}
+	if (error != 0) {
+		printf("apfs: DATA NOT WRITTEN: truncate xid=0x%llx inode "
+		    "0x%llx size %llu -> %llu error=%d\n",
+		    (unsigned long long)tx.tx_xid,
+		    (unsigned long long)apnode->a_oid,
+		    (unsigned long long)old_size,
+		    (unsigned long long)new_size, error);
+		apfs_tx_abort(&tx);
+		return error;
 	}
 
 	apnode->a_ino.uncompressed_size = new_size;
@@ -8113,11 +8272,20 @@ apfs_truncate_file(struct apfsmount *amp, struct apfsnode *apnode, uint64_t new_
 
 	error = apfs_update_inode(&tx, apnode);
 	if (error != 0) {
+		apnode->a_ino.uncompressed_size = old_size;
+		apnode->a_ino.mod_time = old_mod_time;
+		apnode->a_ino.change_time = old_change_time;
 		apfs_tx_abort(&tx);
 		return error;
 	}
 
-	return apfs_tx_commit(&tx);
+	error = apfs_tx_commit(&tx);
+	if (error != 0) {
+		apnode->a_ino.uncompressed_size = old_size;
+		apnode->a_ino.mod_time = old_mod_time;
+		apnode->a_ino.change_time = old_change_time;
+	}
+	return error;
 }
 
 int

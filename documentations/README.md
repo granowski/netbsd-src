@@ -18,6 +18,8 @@ notes, not an APFS format specification.
 - [macOS compatibility test protocol](macos-compat-testing.md): the stages
   (A, B, C), the NetBSD-side dump, the Mac-side `apfs_mac_test.sh` run and
   the files to send back, so each macOS log is paired with its disk image.
+- [Test plan: truncate, write, split, delete, second session](test-plan-remaining-gaps.md):
+  an ordered run sheet (T0 to T8) that lists what to capture at each step.
 - [Browser guide](web/guide/index.html): standalone HTML pages with UML-style
   object and sequence diagrams for learning the implementation in a browser.
 - [Implementation objects](web/guide/objects.html): browser guide to kernel

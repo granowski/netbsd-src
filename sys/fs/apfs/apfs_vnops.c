@@ -717,7 +717,17 @@ apfs_vop_write(void *v)
 			if (error == 0) {
 				error = apfs_bread(amp, old_paddr, &old_bp);
 				if (error == 0) {
-					memcpy(bp->b_data, old_bp->b_data, bs);
+					/*
+					 * Bytes past the old end of file are
+					 * not data, whatever the old block
+					 * holds there: they read as zero.
+					 */
+					uint32_t keep = apfs_block_data_end(bs,
+					    old_size, block_logical);
+
+					memcpy(bp->b_data, old_bp->b_data, keep);
+					memset((uint8_t *)bp->b_data + keep, 0,
+					    bs - keep);
 					brelse(old_bp, 0);
 				}
 			} else if (error == ENOENT) {
