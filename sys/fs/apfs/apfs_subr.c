@@ -2878,7 +2878,62 @@ apfs_btree_node_oid(uint32_t tree_flags, oid_t omap_oid, oid_t tree_oid,
 		return virt_oid;
 	return (oid_t)paddr;
 }
+
+/*
+ * A tree is virtual when its nodes are named by virtual oids that the volume
+ * object map resolves. The object map tree itself (and a tree with no object
+ * map) is physical: a node's oid is its block address.
+ */
+static bool
+apfs_btree_oid_is_virtual(uint32_t tree_flags, oid_t omap_oid, oid_t tree_oid)
+{
+	return (tree_flags & BTREE_PHYSICAL) == 0 && omap_oid != 0 &&
+	    tree_oid != omap_oid;
+}
+
+/*
+ * The oid of a node a split creates. A new virtual object takes the
+ * container's next oid (nx_next_oid, advanced here), as the spec requires.
+ * The earlier code named the node after its block address, a number far
+ * above nx_next_oid, and macOS refused every checkpoint that held such an
+ * object map record (omap_recent_sanity_callback failed with EINVAL, so
+ * macOS fell back to the checkpoint before the first split). A physical
+ * node is named by its block address.
+ */
+static oid_t
+apfs_btree_split_oid(uint32_t tree_flags, oid_t omap_oid, oid_t tree_oid,
+    uint64_t *next_oid, apfs_paddr_t paddr)
+{
+	if (!apfs_btree_oid_is_virtual(tree_flags, omap_oid, tree_oid))
+		return (oid_t)paddr;
+	return (oid_t)(*next_oid)++;
+}
+
+/*
+ * The oid a rewritten node keeps when a split leaves it in place: the old
+ * virtual oid, or the new block address in a physical tree.
+ */
+static oid_t
+apfs_btree_keep_oid(uint32_t tree_flags, oid_t omap_oid, oid_t tree_oid,
+    oid_t old_oid, apfs_paddr_t paddr)
+{
+	if (!apfs_btree_oid_is_virtual(tree_flags, omap_oid, tree_oid))
+		return (oid_t)paddr;
+	return old_oid;
+}
 /* APFS_OMP_END */
+
+static oid_t
+apfs_btree_alloc_oid(struct apfsmount *amp, uint32_t tree_flags,
+    oid_t omap_oid, oid_t tree_oid, apfs_paddr_t paddr)
+{
+	uint64_t next = le64toh(amp->am_nx.nx_next_oid);
+	oid_t oid = apfs_btree_split_oid(tree_flags, omap_oid, tree_oid,
+	    &next, paddr);
+
+	amp->am_nx.nx_next_oid = htole64(next);
+	return oid;
+}
 
 /*
  * A leaf below the root of an object-map-mapped tree is republished through
@@ -3302,10 +3357,15 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 		uint16_t child_flags = (leaf_flags & ~BTNODE_ROOT) | BTNODE_LEAF;
 		uint32_t child_type = (leaf_type & ~OBJECT_TYPE_MASK) | OBJ_BTREE_NODE;
 
+		oid_t left_oid = apfs_btree_alloc_oid(amp, tree_flags, omap_oid,
+		    *tree_oid, left_paddr);
+		oid_t right_oid = apfs_btree_alloc_oid(amp, tree_flags, omap_oid,
+		    *tree_oid, right_paddr);
+
 		apfs_btree_write_node_entries(amp, left_bp->b_data, child_flags, 0,
 		    &all_entries[0], mid, NULL);
 		apfs_obj_init(&((btree_node_phys_t *)left_bp->b_data)->btn_o,
-		    (oid_t)left_paddr, tx->tx_xid, child_type, leaf_subtype);
+		    left_oid, tx->tx_xid, child_type, leaf_subtype);
 		apfs_obj_set_cksum(amp, left_bp->b_data);
 		error = apfs_bwrite(amp, left_paddr, left_bp);
 		if (error != 0) {
@@ -3318,7 +3378,7 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 		apfs_btree_write_node_entries(amp, right_bp->b_data, child_flags, 0,
 		    &all_entries[mid], new_nkeys - mid, NULL);
 		apfs_obj_init(&((btree_node_phys_t *)right_bp->b_data)->btn_o,
-		    (oid_t)right_paddr, tx->tx_xid, child_type, leaf_subtype);
+		    right_oid, tx->tx_xid, child_type, leaf_subtype);
 		apfs_obj_set_cksum(amp, right_bp->b_data);
 		error = apfs_bwrite(amp, right_paddr, right_bp);
 		if (error != 0) {
@@ -3327,10 +3387,10 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 			return error;
 		}
 		error = apfs_btree_update_mapping(tx, omap_oid, tree_flags,
-		    (oid_t)left_paddr, left_paddr, child_type, leaf_subtype);
+		    left_oid, left_paddr, child_type, leaf_subtype);
 		if (error == 0)
 			error = apfs_btree_update_mapping(tx, omap_oid, tree_flags,
-			    (oid_t)right_paddr, right_paddr, child_type,
+			    right_oid, right_paddr, child_type,
 			    leaf_subtype);
 		if (error != 0) {
 			brelse(root_bp, 0);
@@ -3344,8 +3404,8 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 		if (!is_replace)
 			root_info.bt_key_count = htole64(le64toh(info.bt_key_count) + 1);
 
-		oid_t left_val = htole64((uint64_t)left_paddr);
-		oid_t right_val = htole64((uint64_t)right_paddr);
+		oid_t left_val = htole64((uint64_t)left_oid);
+		oid_t right_val = htole64((uint64_t)right_oid);
 
 		struct apfs_btree_entry_ref root_entries[2];
 		root_entries[0].key = all_entries[0].key;
