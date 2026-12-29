@@ -1,9 +1,9 @@
-wheel:*:0:root
+wheel:*:0:root,blueberry
 daemon:*:1:daemon
 kmem:*:2:root
 sys:*:3:root
 tty:*:4:root
-operator:*:5:root
+operator:*:5:root,blueberry
 mail:*:6:
 bin:*:7:
 wsrc:*:9:
@@ -34,6 +34,6 @@ _dhcpcd:*:35:
 nobody:*:39:
 utmp:*:45:
 authpf:*:72:
-users:*:100:
+users:*:100:blueberry
 dialer:*:117:
 nogroup:*:32766:
