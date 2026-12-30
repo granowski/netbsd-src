@@ -1205,7 +1205,7 @@ help()
     -T TOOLS       Set TOOLDIR=TOOLS.  If unset, and TOOLDIR is not set
                    in the environment, ${toolprefix}make will be (re)built
                    unconditionally.
-    -t FS          Filesystem selection is not yet supported.
+    -t FS          Select disk image filesystem (FFS or experimental APFS).
     -U             Set MKUNPRIVED=yes; build without requiring root privileges,
                    install from an unprivileged build with proper file
                    permissions.
@@ -1433,7 +1433,10 @@ parseoptions()
 
 		-t)
 			eval ${optargcmd}
-			bomb "Filesystem selection '${OPTARG}' is not supported; APFS image creation is not implemented"
+			case "${OPTARG}" in
+			FFS|APFS) TARGET_FS_TYPE=${OPTARG} ;;
+			*) usage "Unknown filesystem: ${OPTARG}" ;;
+			esac
 			;;
 
 		-X)
@@ -2408,6 +2411,9 @@ getkernelconf()
 
 diskimage()
 {
+	if [ "${TARGET_FS_TYPE:-FFS}" = APFS ]; then
+		bomb "APFS disk image population is not implemented"
+	fi
 	ARG="$(echo "$1" | tr '[:lower:]' '[:upper:]')"
 	[ -f "${DESTDIR}/etc/mtree/set.base" ] ||
 	    bomb "The release binaries must be built first"

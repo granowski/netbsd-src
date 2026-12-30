@@ -54,6 +54,52 @@ directory before publishing the mount. Initially use a read-only mount and
 test failure paths and device/volume selection; ordinary mounts' pathname
 lookup cannot be used directly for the root device.
 
+## Linux image population
+
+`sys/rump/fs/lib/libapfs` is configured to build the existing kernel APFS
+sources as a rump filesystem component. A POSIX-hosted rump build may reuse the
+driver from a Linux library and CLI, but neither that build nor APFS mounting
+and writing through it has been verified here. A population API must provide
+exclusive image access, checked synchronization and error reporting, and a
+defined policy for preserving the release tree's metadata and special files.
+
+Before enabling writes, address and test crash-safe accounting of spill-list
+frees, shared extent and snapshot ownership, ambiguous errors after checkpoint
+publication, and incomplete checkpoint reads. Also account for the existing
+interior B-tree split and contiguous allocation limits. Audit populated images
+and exercise allocation, replacement, freeing and injected failures; a
+successful mount alone does not establish block-accounting correctness.
+
+Concrete blockers in the current writer:
+
+See `DATA-INTEGRITY-RISKS-TODO.md` for the filesystem implementor handoff,
+source references and required failure and recovery tests.
+
+- [ ] Make overflow frees durable before publishing the checkpoint: the
+  `am_spill` list in `apfs_tx_commit` exists only in memory and is lost on a
+  crash before a later transaction drains it. Test spill overflow and crashes
+  around checkpoint publication and audit the recovered image.
+- [ ] Account for shared extents and snapshots before `apfs_extent_replace`
+  frees replaced blocks, or reliably reject all affected volumes and files.
+  Test replacement and deletion with shared data.
+- [ ] Fail safely on incomplete checkpoint-map reads and an unreadable or
+  invalid previous container superblock instead of publishing incomplete or
+  zero-filled metadata. Exercise read failures and corrupted checkpoints.
+- [ ] Resolve the ambiguous post-publication flush error: a committed
+  checkpoint can coexist with an error return and restored cached inode state.
+  Test failure and recovery at both flush boundaries.
+- [ ] Build and test the rump APFS component on Linux before implementing a
+  checked, exclusive-access population API and `cp_to_apfs` CLI. Verify
+  metadata preservation, unsupported inputs, synchronization and failure paths.
+- [ ] Produce the existing FFS live image and a separate `-apfs-live` image
+  using independent intermediates; audit the populated APFS image and verify
+  actual boot and root mounting before claiming it is bootable.
+
+For amd64 live images, retain the existing FFS output and use separate work
+directories for the APFS variant. The current live-image makefiles hard-code
+FFS construction, root fstab, partition and boot choices; each requires an
+APFS-specific implementation and boot validation before publishing that image.
+
 ## Remaining work
 
 - [x] Implement and test a standalone GPT image helper that validates both headers and partition bounds.
