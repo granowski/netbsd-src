@@ -70,10 +70,55 @@ cmp_names(const struct apfsmount *amp, oid_t pa, const char *a, oid_t pb,
 
 	CHECK(build(amp, pa, a, &ka, &la) == 0);
 	CHECK(build(amp, pb, b, &kb, &lb) == 0);
-	r = apfs_key_compare(amp, APFS_TYPE_DIR_REC, ka, la, kb, lb);
+	CHECK(apfs_key_compare(amp, APFS_TYPE_DIR_REC, ka, la, kb, lb,
+	    0, &r) == 0);
 	kmem_free(ka, la);
 	kmem_free(kb, lb);
 	return r;
+}
+
+static void
+test_bad_keys(void)
+{
+	struct apfsmount *amp = mount_with(0);
+	omap_key_t om = { 0 };
+	j_extent_key_t ex = { 0 };
+	j_drec_key_t dr = { 0 };
+	uint8_t raw[sizeof(j_drec_key_t) + 3] = { 0 };
+	j_drec_key_t *bad = (j_drec_key_t *)(raw + 1);
+	int order;
+
+	ex.obj_id_and_type = htole64(APFS_KEY(1, APFS_TYPE_EXTENT));
+	dr.obj_id_and_type = htole64(APFS_KEY(1, APFS_TYPE_DIR_REC));
+	CHECK(apfs_key_compare(amp, OBJ_OMAP, &om, sizeof(om) - 1,
+	    &om, sizeof(om), 0, &order) == EINVAL);
+	CHECK(apfs_key_compare(amp, OBJ_OMAP, &om, sizeof(om),
+	    &om, sizeof(om) - 1, 0, &order) == EINVAL);
+	CHECK(apfs_key_compare(amp, OBJ_FSTREE, &ex, 7, &ex,
+	    sizeof(ex), 0, &order) == EINVAL);
+	CHECK(apfs_key_compare(amp, OBJ_FSTREE, &ex, sizeof(ex) - 1,
+	    &ex, sizeof(ex), 0, &order) == EINVAL);
+	CHECK(apfs_key_compare(amp, OBJ_FSTREE, &dr, sizeof(dr),
+	    &dr, sizeof(dr), 0, &order) == EINVAL);
+	CHECK(apfs_key_compare(amp, OBJ_FSTREE, &dr, sizeof(dr),
+	    &dr, sizeof(dr), 3, &order) == 0 && order == 0);
+	dr.name_len_and_hash = htole32(10);
+	CHECK(apfs_key_compare(amp, OBJ_FSTREE, &dr, sizeof(dr),
+	    &dr, sizeof(dr), 3, &order) == EINVAL);
+	bad->obj_id_and_type = htole64(APFS_KEY(2, APFS_TYPE_DIR_REC));
+	bad->name_len_and_hash = htole32(2 | (4 << DREC_HASH_SHIFT));
+	bad->name[0] = 'x';
+	bad->name[1] = 'y';
+	CHECK(apfs_key_compare(amp, OBJ_FSTREE, &ex, sizeof(ex),
+	    bad, sizeof(*bad) + 2, 0, &order) == EINVAL);
+	bad->name[1] = 0;
+	CHECK(apfs_key_compare(amp, OBJ_FSTREE, &ex, sizeof(ex),
+	    bad, sizeof(*bad) + 2, 0, &order) == 0 && order < 0);
+	CHECK(apfs_key_compare(amp, OBJ_FSTREE, bad, sizeof(*bad) + 1,
+	    &ex, sizeof(ex), 0, &order) == EINVAL);
+	CHECK(apfs_key_compare(amp, OBJ_FSTREE, &ex, sizeof(ex),
+	    &dr, sizeof(dr), 2, &order) == EINVAL);
+	free(amp);
 }
 
 static void
@@ -436,6 +481,7 @@ test_compare_equal_hash(void)
 int
 main(void)
 {
+	test_bad_keys();
 	test_mode();
 	test_key_vectors();
 	test_key_roundtrip();

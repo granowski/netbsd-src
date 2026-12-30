@@ -48,6 +48,7 @@ Build the NetBSD kernel or rump components and establish an executable fault-inj
 Existing snapshots can be safely enumerated without modifying the image.
 
 - Verify record formats and XID rules against the reference, implement checked parsers and internal enumeration, and verify against real fixtures when provided before completing this step.
+- Harden shared B-tree comparison paths against malformed keys and add regression tests before using them for enumeration.
 - Add versioned read-only control plumbing and permission checks in NetBSD adapters, keeping filesystem format logic separate.
 - Test empty, multiple, malformed and unsupported snapshots using helper tests and disposable images; audit unchanged images and report missing fixtures.
 

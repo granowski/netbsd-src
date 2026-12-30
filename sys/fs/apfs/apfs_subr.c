@@ -101,6 +101,42 @@ apfs_snapshot_metadata_decode(const void *key, size_t key_len,
 	*out = result;
 	return 0;
 }
+
+int
+apfs_snapshot_name_decode(const void *key, size_t key_len,
+    const void *value, size_t value_len, struct apfs_snapshot_name *out)
+{
+	struct apfs_snapshot_name result;
+	uint64_t raw_key, xid;
+	uint16_t name_len;
+	const char *name;
+
+	if (key == NULL || value == NULL || out == NULL ||
+	    key_len < sizeof(raw_key) + sizeof(name_len) ||
+	    value_len != sizeof(xid))
+		return EINVAL;
+	memcpy(&raw_key, key, sizeof(raw_key));
+	raw_key = le64toh(raw_key);
+	if (raw_key != APFS_KEY(OBJ_ID_MASK, APFS_TYPE_SNAP_NAME))
+		return EINVAL;
+	memcpy(&name_len, (const char *)key + sizeof(raw_key), sizeof(name_len));
+	name_len = le16toh(name_len);
+	if (name_len < 2 || name_len > key_len - sizeof(raw_key) - sizeof(name_len))
+		return EINVAL;
+	name = (const char *)key + sizeof(raw_key) + sizeof(name_len);
+	if (name[name_len - 1] != '\0' ||
+	    memchr(name, '\0', name_len - 1) != NULL ||
+	    !apfs_snapshot_name_valid((const unsigned char *)name, name_len - 1))
+		return EINVAL;
+	memcpy(&xid, value, sizeof(xid));
+	result.xid = le64toh(xid);
+	if (result.xid == 0)
+		return EINVAL;
+	result.name = name;
+	result.name_len = name_len;
+	*out = result;
+	return 0;
+}
 /* APFS_SNAPSHOT_DECODE_END */
 
 int
@@ -1985,89 +2021,110 @@ apfs_drec_key_name(const void *k, size_t klen, const char **namep,
 }
 
 static int
-apfs_key_compare(const struct apfsmount *amp, uint32_t type, const void *k1,
-    size_t k1_len, const void *k2, size_t k2_len)
+apfs_key_validate(const void *key, size_t len, uint32_t type, bool scan)
 {
-    if ((type & OBJECT_TYPE_MASK) == OBJ_OMAP) {
-        const omap_key_t *ok1 = k1;
-        const omap_key_t *ok2 = k2;
-        uint64_t oid1, oid2, xid1, xid2;
+	uint64_t word;
+	const j_drec_key_t *dk = key;
+	const char *name;
+	size_t namelen;
 
-        if (k1_len < sizeof(*ok1) || k2_len < sizeof(*ok2))
-            return 0;
-        oid1 = le64toh(ok1->ok_oid);
-        oid2 = le64toh(ok2->ok_oid);
-        if (oid1 < oid2) return -1;
-        if (oid1 > oid2) return 1;
-        xid1 = le64toh(ok1->ok_xid);
-        xid2 = le64toh(ok2->ok_xid);
-        if (xid1 < xid2) return -1;
-        if (xid1 > xid2) return 1;
-        return 0;
-    }
+	if (key == NULL)
+		return EINVAL;
+	if ((type & OBJECT_TYPE_MASK) == OBJ_OMAP)
+		return len < sizeof(omap_key_t) ? EINVAL : 0;
+	if (len < sizeof(word))
+		return EINVAL;
+	(void)memcpy(&word, key, sizeof(word)); /* destination is known */
+	word = le64toh(word);
+	switch ((word & OBJ_TYPE_MASK) >> OBJ_TYPE_SHIFT) {
+	case APFS_TYPE_EXTENT:
+		return len < sizeof(j_extent_key_t) ? EINVAL : 0;
+	case APFS_TYPE_DIR_REC:
+		if (len < sizeof(*dk))
+			return EINVAL;
+		if (scan && len == sizeof(*dk) &&
+		    le32toh(dk->name_len_and_hash) == 0)
+			return 0;
+		return apfs_drec_key_name(key, len, &name, &namelen);
+	default:
+		return 0;
+	}
+}
 
-    uint64_t kt1 = le64toh(*(const uint64_t *)k1);
-    uint64_t kt2 = le64toh(*(const uint64_t *)k2);
+/* scan_mask identifies operands that may be directory scan sentinels. */
+static int
+apfs_key_compare(const struct apfsmount *amp, uint32_t type, const void *k1,
+    size_t k1_len, const void *k2, size_t k2_len, unsigned scan_mask, int *order)
+{
+	uint64_t a, b, oid1, oid2;
+	uint32_t t1, t2;
+	int error;
 
-    uint64_t oid1 = kt1 & OBJ_ID_MASK;
-    uint64_t oid2 = kt2 & OBJ_ID_MASK;
-    if (oid1 < oid2) return -1;
-    if (oid1 > oid2) return 1;
+	error = apfs_key_validate(k1, k1_len, type, (scan_mask & 1) != 0);
+	if (error != 0)
+		return error;
+	error = apfs_key_validate(k2, k2_len, type, (scan_mask & 2) != 0);
+	if (error != 0)
+		return error;
+	(void)memcpy(&a, k1, sizeof(a)); /* destination is known */
+	(void)memcpy(&b, k2, sizeof(b)); /* destination is known */
+	a = le64toh(a);
+	b = le64toh(b);
+	if ((type & OBJECT_TYPE_MASK) == OBJ_OMAP) {
+		if (a == b) {
+			(void)memcpy(&a, (const char *)k1 + sizeof(a), sizeof(a)); /* destination is known */
+			(void)memcpy(&b, (const char *)k2 + sizeof(b), sizeof(b)); /* destination is known */
+			a = le64toh(a);
+			b = le64toh(b);
+		}
+		*order = (a > b) - (a < b);
+		return 0;
+	}
+	oid1 = a & OBJ_ID_MASK;
+	oid2 = b & OBJ_ID_MASK;
+	t1 = (a & OBJ_TYPE_MASK) >> OBJ_TYPE_SHIFT;
+	t2 = (b & OBJ_TYPE_MASK) >> OBJ_TYPE_SHIFT;
+	if (oid1 != oid2 || t1 != t2) {
+		*order = oid1 != oid2 ? (oid1 > oid2) - (oid1 < oid2) :
+		    (t1 > t2) - (t1 < t2);
+		return 0;
+	}
+	if (t1 == APFS_TYPE_EXTENT) {
+		(void)memcpy(&a, (const char *)k1 + sizeof(a), sizeof(a)); /* destination is known */
+		(void)memcpy(&b, (const char *)k2 + sizeof(b), sizeof(b)); /* destination is known */
+		a = le64toh(a);
+		b = le64toh(b);
+	} else if (t1 == APFS_TYPE_DIR_REC) {
+		const j_drec_key_t *d1 = k1, *d2 = k2;
+		uint32_t n1 = le32toh(d1->name_len_and_hash);
+		uint32_t n2 = le32toh(d2->name_len_and_hash);
 
-    uint32_t type1 = (kt1 & OBJ_TYPE_MASK) >> OBJ_TYPE_SHIFT;
-    uint32_t type2 = (kt2 & OBJ_TYPE_MASK) >> OBJ_TYPE_SHIFT;
-    if (type1 < type2) return -1;
-    if (type1 > type2) return 1;
+		a = n1 & DREC_HASH_MASK;
+		b = n2 & DREC_HASH_MASK;
+		if (a == b) {
+			const char *name1, *name2;
+			size_t len1, len2;
 
-    /* Type and OID match, check subtypes */
-    uint32_t subtype = type1;
-
-    if (subtype == APFS_TYPE_DIR_REC) {
-        if (k1_len < 12 || k2_len < 12) return 0; /* Should not happen for full keys */
-        const j_drec_key_t *dk1 = k1;
-        const j_drec_key_t *dk2 = k2;
-        uint32_t nh1 = le32toh(dk1->name_len_and_hash);
-        uint32_t nh2 = le32toh(dk2->name_len_and_hash);
-        uint32_t h1 = nh1 & DREC_HASH_MASK;
-        uint32_t h2 = nh2 & DREC_HASH_MASK;
-
-        if (h1 < h2) return -1;
-        if (h1 > h2) return 1;
-
-        const char *name1, *name2;
-        size_t namelen1, namelen2;
-        int order;
-
-        /*
-         * Equal hashes: order by the names as the volume sees them, so
-         * that Foo and foo are the same key on a case-insensitive
-         * volume. A stored name that is not valid UTF-8, or a scan
-         * start key without a name, cannot be transformed; those are
-         * ordered by their bytes, which keeps the order deterministic.
-         */
-        if (apfs_drec_key_name(k1, k1_len, &name1, &namelen1) == 0 &&
-            apfs_drec_key_name(k2, k2_len, &name2, &namelen2) == 0 &&
-            apfs_name_order(amp, name1, namelen1, name2, namelen2,
-            &order) == 0)
-            return order;
-
-        uint32_t len1 = nh1 & DREC_NLEN_MASK;
-        uint32_t len2 = nh2 & DREC_NLEN_MASK;
-        int len = MIN(len1, len2);
-        int cmp = memcmp(dk1->name, dk2->name, len);
-        if (cmp != 0) return cmp;
-        if (len1 < len2) return -1;
-        if (len1 > len2) return 1;
-    } else if (subtype == APFS_TYPE_EXTENT) {
-        const j_extent_key_t *ek1 = k1;
-        const j_extent_key_t *ek2 = k2;
-        uint64_t addr1 = le64toh(ek1->logical_addr);
-        uint64_t addr2 = le64toh(ek2->logical_addr);
-        if (addr1 < addr2) return -1;
-        if (addr1 > addr2) return 1;
-    }
-
-    return 0;
+			if ((n1 & DREC_NLEN_MASK) == 0 ||
+			    (n2 & DREC_NLEN_MASK) == 0) {
+				*order = ((n1 & DREC_NLEN_MASK) != 0) -
+				    ((n2 & DREC_NLEN_MASK) != 0);
+				return 0;
+			}
+			error = apfs_drec_key_name(k1, k1_len, &name1, &len1);
+			if (error != 0)
+				return error;
+			error = apfs_drec_key_name(k2, k2_len, &name2, &len2);
+			if (error != 0)
+				return error;
+			return apfs_name_order(amp, name1, len1, name2, len2, order);
+		}
+	} else {
+		*order = 0;
+		return 0;
+	}
+	*order = (a > b) - (a < b);
+	return 0;
 }
 /* APFS_NAME_HELPERS_END */
 
@@ -2359,8 +2416,12 @@ apfs_btree_search(struct apfsmount *amp, oid_t omap_oid, oid_t tree_oid,
                 brelse(bp, 0);
                 return error;
             }
-            cmp = apfs_key_compare(amp, tree_subtype,
-                key, key_len, k_ptr, k_len);
+            error = apfs_key_compare(amp, tree_subtype,
+                key, key_len, k_ptr, k_len, 0, &cmp);
+            if (error != 0) {
+                brelse(bp, 0);
+                return error;
+            }
             if (cmp == 0) {
                 last_match = mid;
                 break;
@@ -2385,25 +2446,27 @@ apfs_btree_search(struct apfsmount *amp, oid_t omap_oid, oid_t tree_oid,
                 return error;
             }
             int match_error = 0;
+            error = apfs_key_compare(amp, tree_subtype, key, key_len,
+                k_ptr, k_len, 0, &cmp);
+            if (error != 0) {
+                brelse(bp, 0);
+                return error;
+            }
             if ((tree_subtype & OBJECT_TYPE_MASK) ==
                 OBJ_OMAP) {
-                const omap_key_t *requested = key;
-                const omap_key_t *found = k_ptr;
+                omap_key_t requested, found;
 
-                if (le64toh(requested->ok_oid) != le64toh(found->ok_oid) ||
-                    le64toh(found->ok_xid) > le64toh(requested->ok_xid))
-                    match_error = ENOENT;
-            } else if (((le64toh(*(uint64_t *)key) & OBJ_TYPE_MASK) >>
-                OBJ_TYPE_SHIFT) ==
-                APFS_TYPE_EXTENT) {
-                if (apfs_key_compare(amp,
-                    tree_subtype, key, key_len, k_ptr,
-                    k_len) < 0)
+                (void)memcpy(&requested, key, sizeof(requested)); /* destination is known */
+                (void)memcpy(&found, k_ptr, sizeof(found)); /* destination is known */
+                if (le64toh(requested.ok_oid) != le64toh(found.ok_oid) ||
+                    le64toh(found.ok_xid) > le64toh(requested.ok_xid))
                     match_error = ENOENT;
             } else {
-                if (apfs_key_compare(amp,
-                    tree_subtype, key, key_len, k_ptr,
-                    k_len) != 0)
+                uint64_t word;
+
+                (void)memcpy(&word, key, sizeof(word)); /* destination is known */
+                if (((le64toh(word) & OBJ_TYPE_MASK) >> OBJ_TYPE_SHIFT) ==
+                    APFS_TYPE_EXTENT ? cmp < 0 : cmp != 0)
                     match_error = ENOENT;
             }
             if (match_error != 0) {
@@ -2455,6 +2518,12 @@ apfs_btree_search(struct apfsmount *amp, oid_t omap_oid, oid_t tree_oid,
                     error, v_len, tree_flags);
                 brelse(bp, 0);
                 return error != 0 ? error : EINVAL;
+            }
+            error = apfs_key_compare(amp, tree_subtype, key, key_len,
+                k_ptr, k_len, 0, &cmp);
+            if (error != 0) {
+                brelse(bp, 0);
+                return error;
             }
             oid_t child_oid = le64toh(*(const oid_t *)v_ptr);
             if ((tree_flags & BTREE_HASHED) != 0) {
@@ -2621,13 +2690,17 @@ apfs_btree_iterate(struct apfsmount *amp, oid_t omap_oid, oid_t tree_oid, void *
 			for (i = 0; i < nkeys; i++) {
 				const void *k_ptr, *v_ptr;
 				size_t k_len, v_len;
+				int cmp;
 
 				error = apfs_btree_entry(amp, node, &info, i,
 				    &k_ptr, &k_len, &v_ptr, &v_len);
 				if (error)
 					break;
-				if (apfs_key_compare(amp, tree_subtype, k_ptr, k_len,
-				    start_key, key_len) < 0)
+				error = apfs_key_compare(amp, tree_subtype, k_ptr, k_len,
+				    start_key, key_len, 2, &cmp);
+				if (error != 0)
+					break;
+				if (cmp < 0)
 					continue;
 				error = cb(arg, k_ptr, k_len, v_ptr, v_len);
 				if (error)
@@ -2647,6 +2720,7 @@ apfs_btree_iterate(struct apfsmount *amp, oid_t omap_oid, oid_t tree_oid, void *
 				int mid = (low + high) / 2;
 				const void *index_key, *index_val;
 				size_t index_key_len, index_val_len;
+				int cmp;
 
 				error = apfs_btree_entry(amp, node, &info, mid,
 				    &index_key, &index_key_len, &index_val,
@@ -2655,8 +2729,13 @@ apfs_btree_iterate(struct apfsmount *amp, oid_t omap_oid, oid_t tree_oid, void *
 					brelse(bp, 0);
 					goto out;
 				}
-				if (apfs_key_compare(amp, tree_subtype, start_key,
-				    key_len, index_key, index_key_len) < 0)
+				error = apfs_key_compare(amp, tree_subtype, start_key,
+				    key_len, index_key, index_key_len, 1, &cmp);
+				if (error != 0) {
+					brelse(bp, 0);
+					goto out;
+				}
+				if (cmp < 0)
 					high = mid - 1;
 				else
 					low = mid + 1;
@@ -3118,6 +3197,13 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 			}
 			memcpy(&info, (char *)node + amp->am_block_size - sizeof(info), sizeof(info));
 			tree_flags = le32toh(info.bt_flags);
+			error = apfs_key_validate(key, key_len,
+			    (flags & BTNODE_FIXED_KV_SIZE) ? OBJ_OMAP : OBJ_FSTREE,
+			    false);
+			if (error != 0) {
+				brelse(bp, 0);
+				return error;
+			}
 			apfs_btree_info_note(&info, key_len, val_len);
 		}
 
@@ -3139,7 +3225,13 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 				}
 				uint32_t subtype = (tree_flags & BTREE_HASHED) ? APFS_TYPE_ANY :
 				    ((flags & BTNODE_FIXED_KV_SIZE) ? OBJ_OMAP : OBJ_FSTREE);
-				int cmp = apfs_key_compare(amp, subtype, key, key_len, k_ptr, k_len);
+				int cmp;
+				error = apfs_key_compare(amp, subtype, key, key_len,
+				    k_ptr, k_len, 0, &cmp);
+				if (error != 0) {
+					brelse(bp, 0);
+					return error;
+				}
 				if (cmp == 0) {
 					ins_idx = i;
 					is_replace = true;
@@ -3167,7 +3259,14 @@ apfs_btree_insert_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 				return error;
 			}
 			uint32_t subtype = (flags & BTNODE_FIXED_KV_SIZE) ? OBJ_OMAP : OBJ_FSTREE;
-			if (apfs_key_compare(amp, subtype, key, key_len, k_ptr, k_len) >= 0)
+			int cmp;
+			error = apfs_key_compare(amp, subtype, key, key_len,
+			    k_ptr, k_len, 0, &cmp);
+			if (error != 0) {
+				brelse(bp, 0);
+				return error;
+			}
+			if (cmp >= 0)
 				child_idx = i;
 			else
 				break;
@@ -3984,7 +4083,14 @@ apfs_btree_remove_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 					brelse(bp, 0);
 					return error;
 				}
-				if (apfs_key_compare(amp, subtype, key, key_len, k_ptr, k_len) == 0) {
+				int cmp;
+				error = apfs_key_compare(amp, subtype, key, key_len,
+				    k_ptr, k_len, 0, &cmp);
+				if (error != 0) {
+					brelse(bp, 0);
+					return error;
+				}
+				if (cmp == 0) {
 					del_idx = i;
 					break;
 				}
@@ -4010,7 +4116,14 @@ apfs_btree_remove_record(apfs_tx_t *tx, oid_t omap_oid, oid_t *tree_oid,
 				return error;
 			}
 			uint32_t subtype = (flags & BTNODE_FIXED_KV_SIZE) ? OBJ_OMAP : OBJ_FSTREE;
-			if (apfs_key_compare(amp, subtype, key, key_len, k_ptr, k_len) >= 0)
+			int cmp;
+			error = apfs_key_compare(amp, subtype, key, key_len,
+			    k_ptr, k_len, 0, &cmp);
+			if (error != 0) {
+				brelse(bp, 0);
+				return error;
+			}
+			if (cmp >= 0)
 				child_idx = i;
 			else
 				break;

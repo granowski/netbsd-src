@@ -405,6 +405,14 @@ typedef struct j_extent_key {
     (((uint64_t)(type) << OBJ_TYPE_SHIFT) & OBJ_TYPE_MASK))
 
 #define APFS_TYPE_SNAP_METADATA 1
+#define APFS_TYPE_SNAP_NAME 11
+
+/* Decoded snapshot name; name points into the supplied key. */
+struct apfs_snapshot_name {
+    xid_t xid;
+    const char *name;
+    uint16_t name_len;
+};
 
 /* Decoded snapshot metadata; name points into the supplied value. */
 struct apfs_snapshot_metadata {
@@ -752,6 +760,8 @@ VFS_PROTOS(apfs);
 typedef int (*apfs_btree_iter_cb)(void *, const void *, size_t, const void *, size_t);
 int apfs_snapshot_metadata_decode(const void *, size_t, const void *, size_t,
     struct apfs_snapshot_metadata *);
+int apfs_snapshot_name_decode(const void *, size_t, const void *, size_t,
+    struct apfs_snapshot_name *);
 int apfs_btree_search(struct apfsmount *, oid_t, oid_t, void *, size_t,
     void *, size_t, void *, size_t, size_t *);
 int apfs_btree_iterate(struct apfsmount *, oid_t, oid_t, void *, size_t, apfs_btree_iter_cb, void *);
