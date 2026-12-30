@@ -42,6 +42,22 @@ main(void)
 	value[54] = 'x';
 	CHECK(apfs_snapshot_metadata_decode(&key, sizeof(key), value,
 	    sizeof(value), &result) == EINVAL);
+	value[54] = 0;
+	value[50] = 0xc0;
+	value[51] = 0xaf;
+	CHECK(apfs_snapshot_metadata_decode(&key, sizeof(key), value,
+	    sizeof(value), &result) == EINVAL);
+	value[50] = 0xed;
+	value[51] = 0xa0;
+	value[52] = 0x80;
+	CHECK(apfs_snapshot_metadata_decode(&key, sizeof(key), value,
+	    sizeof(value), &result) == EINVAL);
+	value[50] = 0xf0;
+	value[51] = 0x9f;
+	value[52] = 0x98;
+	value[53] = 0x80;
+	CHECK(apfs_snapshot_metadata_decode(&key, sizeof(key), value,
+	    sizeof(value), &result) == 0);
 	key = htole64(APFS_KEY(42, 2));
 	CHECK(apfs_snapshot_metadata_decode(&key, sizeof(key), value,
 	    sizeof(value), &result) == EINVAL);

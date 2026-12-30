@@ -13,6 +13,48 @@
 #include <fs/apfs/apfs_unicode.h>
 
 /* APFS_SNAPSHOT_DECODE_BEGIN */
+static bool
+apfs_snapshot_name_valid(const unsigned char *name, size_t len)
+{
+	size_t i = 0;
+	uint32_t code, minimum;
+	unsigned int n, j;
+
+	while (i < len) {
+		unsigned char c = name[i++];
+
+		if (c < 0x80)
+			continue;
+		if (c >= 0xc2 && c <= 0xdf) {
+			code = c & 0x1f;
+			n = 1;
+			minimum = 0x80;
+		} else if (c >= 0xe0 && c <= 0xef) {
+			code = c & 0x0f;
+			n = 2;
+			minimum = 0x800;
+		} else if (c >= 0xf0 && c <= 0xf4) {
+			code = c & 0x07;
+			n = 3;
+			minimum = 0x10000;
+		} else {
+			return false;
+		}
+		if (n > len - i)
+			return false;
+		for (j = 0; j < n; j++) {
+			c = name[i++];
+			if ((c & 0xc0) != 0x80)
+				return false;
+			code = (code << 6) | (c & 0x3f);
+		}
+		if (code < minimum || code > 0x10ffff ||
+		    (code >= 0xd800 && code <= 0xdfff))
+			return false;
+	}
+	return true;
+}
+
 int
 apfs_snapshot_metadata_decode(const void *key, size_t key_len,
     const void *value, size_t value_len, struct apfs_snapshot_metadata *out)
@@ -44,7 +86,8 @@ apfs_snapshot_metadata_decode(const void *key, size_t key_len,
 		return EINVAL;
 	name = (const char *)value + sizeof(disk);
 	if (name[name_len - 1] != '\0' ||
-	    memchr(name, '\0', name_len - 1) != NULL)
+	    memchr(name, '\0', name_len - 1) != NULL ||
+	    !apfs_snapshot_name_valid((const unsigned char *)name, name_len - 1))
 		return EINVAL;
 	result.xid = raw_key & OBJ_ID_MASK;
 	result.extentref_tree_oid = le64toh(disk.extentref_tree_oid);
