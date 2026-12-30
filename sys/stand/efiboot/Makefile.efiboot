@@ -93,6 +93,13 @@ CPPFLAGS+= -DLIBSA_ENABLE_LS_OP
 CPPFLAGS+= -DLIBSA_FFS_EI
 CPPFLAGS+= -DLIBSA_DISKLABEL_EI
 
+.if ${EFIBOOT_APFS:Uno} == "yes"
+CPPFLAGS+= -DEFIBOOT_APFS
+SOURCES+= apfs.c apfs_probe.c apfs_checkpoint.c apfs_boot_omap.c
+SOURCES+= apfs_boot_tree.c apfs_boot_volume.c apfs_boot_file.c apfs_boot_path.c
+.PATH: ${S}/lib/libsa
+.endif
+
 EFIBOOT_TIMEOUT?=5
 CPPFLAGS+= -DDEFAULT_TIMEOUT=${EFIBOOT_TIMEOUT}
 

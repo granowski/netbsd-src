@@ -39,6 +39,10 @@
 #include <lib/libsa/net.h>
 #include <lib/libsa/dev_net.h>
 
+#ifdef EFIBOOT_APFS
+FS_DEF(apfs);
+#endif
+
 struct devsw devsw[] = {
 	{ "efifile", efi_file_strategy, efi_file_open, efi_file_close, noioctl },
 	{ "efiblock", efi_block_strategy, efi_block_open, efi_block_close, efi_block_ioctl },
@@ -57,6 +61,9 @@ struct fs_ops file_system[] = {
 	FS_OPS(ffsv2),
 	FS_OPS(dosfs),
 	FS_OPS(cd9660),
+#ifdef EFIBOOT_APFS
+	FS_OPS(apfs),
+#endif
 };
 int nfsys = __arraycount(file_system);
 

@@ -15,6 +15,17 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 AUDIT = ROOT / "sys/fs/apfs/tools/apfs_audit.py"
+READ_BLOCK = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_uint64,
+                             ctypes.c_void_p, ctypes.c_size_t)
+
+
+class OmapValue(ctypes.Structure):
+    _fields_ = [("xid", ctypes.c_uint64), ("paddr", ctypes.c_uint64),
+                ("size", ctypes.c_uint32), ("flags", ctypes.c_uint32)]
+
+
+class CheckpointInfo(ctypes.Structure):
+    _fields_ = [("block", ctypes.c_uint64), ("xid", ctypes.c_uint64)]
 
 
 class FormatterTest(unittest.TestCase):
@@ -68,6 +79,28 @@ int uuidgen(struct uuid *ids, int count) {
             probe.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64,
                               ctypes.c_void_p]
             probe.restype = ctypes.c_int
+            omap_library = tmp / "omap.so"
+            subprocess.run([os.environ.get("CC", "cc"), "-std=c99", "-Wall", "-Wextra",
+                            "-Werror", "-shared", "-fPIC",
+                            str(ROOT / "sys/lib/libsa/apfs_boot_omap.c"),
+                            "-o", str(omap_library)], check=True)
+            omap = ctypes.CDLL(str(omap_library)).apfs_boot_omap_lookup
+            omap.argtypes = [READ_BLOCK, ctypes.c_void_p, ctypes.c_void_p,
+                             ctypes.c_size_t, ctypes.c_uint64, ctypes.c_uint64,
+                             ctypes.c_uint64, ctypes.c_uint64, ctypes.POINTER(OmapValue)]
+            omap.restype = ctypes.c_int
+            checkpoint_library = tmp / "checkpoint.so"
+            subprocess.run([os.environ.get("CC", "cc"), "-std=c99", "-Wall", "-Wextra",
+                            "-Werror", "-shared", "-fPIC",
+                            str(ROOT / "sys/lib/libsa/apfs_checkpoint.c"),
+                            str(ROOT / "sys/lib/libsa/apfs_probe.c"),
+                            "-o", str(checkpoint_library)], check=True)
+            select = ctypes.CDLL(str(checkpoint_library)).apfs_checkpoint_select
+            select.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64,
+                               READ_BLOCK, ctypes.c_void_p, ctypes.c_void_p,
+                               ctypes.c_void_p, ctypes.c_size_t,
+                               ctypes.POINTER(CheckpointInfo)]
+            select.restype = ctypes.c_int
             for case_sensitive in (False, True):
                 with self.subTest(case_sensitive=case_sensitive):
                     image = tmp / "image"
@@ -92,6 +125,61 @@ int uuidgen(struct uuid *ids, int count) {
                     info = (ctypes.c_uint64 * 8)()
                     self.assertEqual(probe(buf, len(superblock),
                                            (end - start + 1) * 512, info), 0)
+                    block_count = struct.unpack_from("<Q", superblock, 40)[0]
+                    xid = struct.unpack_from("<Q", superblock, 16)[0]
+                    container_omap = struct.unpack_from("<Q", superblock, 160)[0]
+                    volume_oid = struct.unpack_from("<Q", superblock, 184)[0]
+                    with image.open("rb") as stream:
+                        def block_at(addr):
+                            stream.seek(start * 512 + addr * 4096)
+                            return stream.read(4096)
+
+                        @READ_BLOCK
+                        def read_block(ctx, addr, dest, size):
+                            data = block_at(addr)
+                            if len(data) != size:
+                                return 1
+                            ctypes.memmove(dest, data, size)
+                            return 0
+
+                        desc_base = struct.unpack_from("<Q", superblock, 112)[0]
+                        work1 = ctypes.create_string_buffer(4096)
+                        work2 = ctypes.create_string_buffer(4096)
+                        selected = CheckpointInfo()
+                        self.assertEqual(select(buf, len(superblock),
+                                                (end - start + 1) * 512,
+                                                read_block, None, work1, work2, 4096,
+                                                ctypes.byref(selected)), 0)
+                        self.assertEqual((selected.block, selected.xid),
+                                         (desc_base + 1, xid))
+                        self.assertEqual(block_at(selected.block), superblock)
+
+                        @READ_BLOCK
+                        def failed_read(ctx, addr, dest, size):
+                            return 1
+
+                        selected = CheckpointInfo(123, 456)
+                        self.assertNotEqual(select(buf, len(superblock),
+                                                   (end - start + 1) * 512,
+                                                   failed_read, None, work1, work2, 4096,
+                                                   ctypes.byref(selected)), 0)
+                        self.assertEqual((selected.block, selected.xid), (123, 456))
+
+                        def lookup(omap_addr, oid):
+                            tree = struct.unpack_from("<Q", block_at(omap_addr), 48)[0]
+                            value = OmapValue()
+                            scratch = ctypes.create_string_buffer(4096)
+                            self.assertEqual(omap(read_block, None, scratch, 4096,
+                                                  block_count, tree, oid, xid,
+                                                  ctypes.byref(value)), 0)
+                            self.assertEqual(value.flags, 0)
+                            return block_at(value.paddr)
+
+                        volume = lookup(container_omap, volume_oid)
+                        self.assertEqual(volume[32:36], b"APSB")
+                        volume_omap, root_oid = struct.unpack_from("<QQ", volume, 128)
+                        root = lookup(volume_omap, root_oid)
+                        self.assertEqual(struct.unpack_from("<I", root, 28)[0], 14)
                     result = subprocess.run(["python3", str(AUDIT), str(image)],
                                             capture_output=True, text=True)
                     print(result.stdout, end="", flush=True)

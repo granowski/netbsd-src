@@ -31,6 +31,8 @@
  *	@(#)saioctl.h	8.1 (Berkeley) 6/11/93
  */
 
+#include <stdint.h>
+
 /* ioctl's -- for disks just now */
 #define	SAIOHDR		(('d'<<8)|1)	/* next i/o includes header */
 #define	SAIOCHECK	(('d'<<8)|2)	/* next i/o checks data */
@@ -48,3 +50,10 @@
 #define	SAIOGBADINFO	(('d'<<8)|14)	/* get bad-sector table */
 
 #define SAIOSECSIZE	(('d'<<8)|15)	/* get sector size */
+
+/* Partition-relative geometry; sector count excludes all other partitions. */
+struct saio_geometry {
+	uint64_t sectors;
+	uint32_t sector_size;
+};
+#define SAIOGEOMETRY	(('d'<<8)|16)	/* get bounded partition geometry */

@@ -373,23 +373,39 @@ static const struct {
 	{ GPT_ENT_TYPE_EFI,			FS_MSDOS },
 };
 
+static const uint8_t gpt_apple_apfs[16] = {
+	0xef, 0x57, 0x34, 0x7c, 0x00, 0x00, 0xaa, 0x11,
+	0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec, 0xac
+};
+
+static bool
+efi_block_gpt_is_apfs(const struct gpt_ent *ent)
+{
+	return memcmp(ent->ent_type, gpt_apple_apfs,
+	    sizeof(ent->ent_type)) == 0;
+}
+
 static int
 efi_block_find_partitions_gpt_entry(struct efi_block_dev *bdev,
     struct gpt_hdr *hdr, struct gpt_ent *ent, UINT32 index)
 {
 	struct efi_block_part *bpart;
 	uint8_t fstype = FS_UNUSED;
-	struct uuid uuid;
 	int n;
 
-	memcpy(&uuid, ent->ent_type, sizeof(uuid));
+	if (le64toh(ent->ent_lba_start) > le64toh(ent->ent_lba_end) ||
+	    le64toh(ent->ent_lba_start) < le64toh(hdr->hdr_lba_start) ||
+	    le64toh(ent->ent_lba_end) > le64toh(hdr->hdr_lba_end) ||
+	    le64toh(ent->ent_lba_end) > bdev->bio->Media->LastBlock)
+		return 0;
 	for (n = 0; n < __arraycount(gpt_guid_to_str); n++)
 		if (memcmp(ent->ent_type, &gpt_guid_to_str[n].guid,
 		    sizeof(ent->ent_type)) == 0) {
 			fstype = gpt_guid_to_str[n].fstype;
 			break;
 		}
-	if (fstype == FS_UNUSED)
+	if (fstype == FS_UNUSED && (!efi_block_gpt_is_apfs(ent) ||
+	    index >= MAXPARTITIONS))
 		return 0;
 
 	bpart = alloc(sizeof(*bpart));
@@ -417,6 +433,7 @@ efi_block_find_partitions_gpt(struct efi_block_dev *bdev)
 	UINT32 entry;
 	void *buf;
 	UINTN sz;
+	UINT64 table, bytes, media_blocks;
 
 	status = efi_block_read(bdev, (EFI_LBA)GPT_HDR_BLKNO * bdev->bio->Media->BlockSize, &hdr,
 	    sizeof(hdr));
@@ -429,7 +446,18 @@ efi_block_find_partitions_gpt(struct efi_block_dev *bdev)
 	if (le32toh(hdr.hdr_entsz) < sizeof(ent))
 		return EINVAL;
 
-	sz = le32toh(hdr.hdr_entsz) * le32toh(hdr.hdr_entries);
+	media_blocks = bdev->bio->Media->LastBlock;
+	if (bdev->bio->Media->BlockSize == 0 || media_blocks == UINT64_MAX)
+		return EINVAL;
+	media_blocks++;
+	table = le64toh(hdr.hdr_lba_table);
+	bytes = (UINT64)le32toh(hdr.hdr_entsz) * le32toh(hdr.hdr_entries);
+	if (bytes == 0 || bytes > (UINTN)-1 || table >= media_blocks ||
+	    table > UINT64_MAX / bdev->bio->Media->BlockSize ||
+	    bytes > UINT64_MAX - table * bdev->bio->Media->BlockSize ||
+	    (bytes - 1) / bdev->bio->Media->BlockSize >= media_blocks - table)
+		return EINVAL;
+	sz = (UINTN)bytes;
 	buf = AllocatePool(sz);
 	if (buf == NULL)
 		return ENOMEM;
@@ -442,9 +470,12 @@ efi_block_find_partitions_gpt(struct efi_block_dev *bdev)
 	}
 
 	for (entry = 0; entry < le32toh(hdr.hdr_entries); entry++) {
-		memcpy(&ent, (UINT8 *)buf + (entry * le32toh(hdr.hdr_entsz)),
+		memcpy(&ent, (UINT8 *)buf + ((UINTN)entry * le32toh(hdr.hdr_entsz)),
 			sizeof(ent));
-		efi_block_find_partitions_gpt_entry(bdev, &hdr, &ent, entry);
+		if (efi_block_find_partitions_gpt_entry(bdev, &hdr, &ent, entry) != 0) {
+			FreePool(buf);
+			return EIO;
+		}
 	}
 
 	FreePool(buf);
@@ -533,10 +564,20 @@ efi_block_probe(void)
 					fstype = FS_ISO9660;
 					break;
 				}
-				if (fstype == FS_BSDFFS || fstype == FS_ISO9660 || fstype == FS_RAID) {
+				if (bpart->index < MAXPARTITIONS &&
+				    (fstype == FS_BSDFFS || fstype == FS_ISO9660 || fstype == FS_RAID
+#ifdef EFIBOOT_APFS
+				    || (bpart->type == EFI_BLOCK_PART_GPT &&
+				    efi_block_gpt_is_apfs(&bpart->gpt.ent))
+#endif
+				    )) {
 					char devname[9];
-					snprintf(devname, sizeof(devname), "hd%u%c", bdev->index, bpart->index + 'a');
-					set_default_device(devname);
+					int len;
+
+					len = snprintf(devname, sizeof(devname), "hd%u%c", bdev->index, bpart->index + 'a');
+					if (len < 0 || (size_t)len >= sizeof(devname) ||
+					    set_default_device(devname) != 0)
+						continue;
 					set_default_fstype(fstype);
 					break;
 				}
@@ -617,7 +658,8 @@ efi_block_show(void)
 				else
 					printf(" (%"PRIu64" MB): ", size);
 
-				printf("%s\n", fstypenames[bpart->gpt.fstype]);
+				printf("%s\n", efi_block_gpt_is_apfs(&bpart->gpt.ent) ?
+				    "APFS" : fstypenames[bpart->gpt.fstype]);
 				break;
 			case EFI_BLOCK_PART_CD9660:
 				printf("  hd%u%c %s\n", bdev->index, bpart->index + 'a', fstypenames[FS_ISO9660]);
@@ -730,6 +772,23 @@ efi_block_ioctl(struct open_file *f, u_long cmd, void *data)
 	case SAIOSECSIZE:
 		*(u_int *)data = bdev->bio->Media->BlockSize;
 		break;
+	case SAIOGEOMETRY: {
+		struct saio_geometry *geo = data;
+		uint64_t start, end, size;
+
+		if (geo == NULL || bpart->type != EFI_BLOCK_PART_GPT)
+			return EINVAL;
+		size = bdev->bio->Media->BlockSize;
+		start = le64toh(bpart->gpt.ent.ent_lba_start);
+		end = le64toh(bpart->gpt.ent.ent_lba_end);
+		if (size == 0 || start > end ||
+		    end > bdev->bio->Media->LastBlock ||
+		    end == UINT64_MAX || end + 1 > UINT64_MAX / size)
+			return EINVAL;
+		geo->sector_size = size;
+		geo->sectors = end - start + 1;
+		break;
+	}
 	default:
 		error = ENOTTY;
 		break;
