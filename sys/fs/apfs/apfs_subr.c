@@ -12,6 +12,54 @@
 #include <fs/apfs/apfs.h>
 #include <fs/apfs/apfs_unicode.h>
 
+/* APFS_SNAPSHOT_DECODE_BEGIN */
+int
+apfs_snapshot_metadata_decode(const void *key, size_t key_len,
+    const void *value, size_t value_len, struct apfs_snapshot_metadata *out)
+{
+	struct snap_value {
+		uint64_t extentref_tree_oid, sblock_oid;
+		uint64_t create_time, change_time, inum;
+		uint32_t extentref_tree_type, flags;
+		uint16_t name_len;
+	} __attribute__((packed)) disk;
+	struct apfs_snapshot_metadata result;
+	uint64_t raw_key;
+	const char *name;
+	uint16_t name_len;
+
+	if (key == NULL || value == NULL || out == NULL ||
+	    key_len != sizeof(raw_key) || value_len < sizeof(disk))
+		return EINVAL;
+	memcpy(&raw_key, key, sizeof(raw_key));
+	raw_key = le64toh(raw_key);
+	if ((raw_key >> OBJ_TYPE_SHIFT) != APFS_TYPE_SNAP_METADATA ||
+	    (raw_key & OBJ_ID_MASK) == 0)
+		return EINVAL;
+	memcpy(&disk, value, sizeof(disk));
+	if (le32toh(disk.flags) != 0)
+		return EOPNOTSUPP;
+	name_len = le16toh(disk.name_len);
+	if (name_len < 2 || name_len > value_len - sizeof(disk))
+		return EINVAL;
+	name = (const char *)value + sizeof(disk);
+	if (name[name_len - 1] != '\0' ||
+	    memchr(name, '\0', name_len - 1) != NULL)
+		return EINVAL;
+	result.xid = raw_key & OBJ_ID_MASK;
+	result.extentref_tree_oid = le64toh(disk.extentref_tree_oid);
+	result.sblock_oid = le64toh(disk.sblock_oid);
+	result.create_time = le64toh(disk.create_time);
+	result.change_time = le64toh(disk.change_time);
+	result.inum = le64toh(disk.inum);
+	result.extentref_tree_type = le32toh(disk.extentref_tree_type);
+	result.name = name;
+	result.name_len = name_len;
+	*out = result;
+	return 0;
+}
+/* APFS_SNAPSHOT_DECODE_END */
+
 int
 apfs_hash_data(struct apfsmount *amp, const void *data, size_t len,
     uint8_t digest[BTREE_NODE_HASH_SIZE_MAX])

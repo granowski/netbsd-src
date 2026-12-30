@@ -404,6 +404,21 @@ typedef struct j_extent_key {
     ((((uint64_t)(oid)) & OBJ_ID_MASK) | \
     (((uint64_t)(type) << OBJ_TYPE_SHIFT) & OBJ_TYPE_MASK))
 
+#define APFS_TYPE_SNAP_METADATA 1
+
+/* Decoded snapshot metadata; name points into the supplied value. */
+struct apfs_snapshot_metadata {
+    xid_t xid;
+    oid_t extentref_tree_oid;
+    oid_t sblock_oid;
+    uint64_t create_time;
+    uint64_t change_time;
+    uint64_t inum;
+    uint32_t extentref_tree_type;
+    const char *name;
+    uint16_t name_len;
+};
+
 typedef struct j_inode_val {
     uint64_t parent_id;
     uint64_t private_id;
@@ -735,6 +750,8 @@ VFS_PROTOS(apfs);
 
 /* B-Tree Helpers */
 typedef int (*apfs_btree_iter_cb)(void *, const void *, size_t, const void *, size_t);
+int apfs_snapshot_metadata_decode(const void *, size_t, const void *, size_t,
+    struct apfs_snapshot_metadata *);
 int apfs_btree_search(struct apfsmount *, oid_t, oid_t, void *, size_t,
     void *, size_t, void *, size_t, size_t *);
 int apfs_btree_iterate(struct apfsmount *, oid_t, oid_t, void *, size_t, apfs_btree_iter_cb, void *);
