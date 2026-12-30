@@ -11,6 +11,54 @@
 } while (0)
 
 static int
+test_record_pair(void)
+{
+	uint64_t metadata_key = htole64(APFS_KEY(42, APFS_TYPE_SNAP_METADATA));
+	uint64_t name_key_word = htole64(APFS_KEY(OBJ_ID_MASK, APFS_TYPE_SNAP_NAME));
+	uint64_t name_value = htole64(42);
+	uint8_t metadata_value[55] = {0}, name_key[15] = {0};
+	struct apfs_snapshot_metadata result;
+
+	metadata_value[48] = 5;
+	memcpy(metadata_value + 50, "test", 5);
+	memcpy(name_key, &name_key_word, sizeof(name_key_word));
+	name_key[8] = 5;
+	memcpy(name_key + 10, "test", 5);
+	CHECK(apfs_snapshot_record_pair_decode(&metadata_key, sizeof(metadata_key),
+	    metadata_value, sizeof(metadata_value), name_key, sizeof(name_key),
+	    &name_value, sizeof(name_value), &result) == 0);
+	CHECK(result.xid == 42 && strcmp(result.name, "test") == 0);
+	name_value = htole64(43);
+	CHECK(apfs_snapshot_record_pair_decode(&metadata_key, sizeof(metadata_key),
+	    metadata_value, sizeof(metadata_value), name_key, sizeof(name_key),
+	    &name_value, sizeof(name_value), &result) == EINVAL);
+	name_value = htole64(42);
+	name_key[10] = 'b';
+	CHECK(apfs_snapshot_record_pair_decode(&metadata_key, sizeof(metadata_key),
+	    metadata_value, sizeof(metadata_value), name_key, sizeof(name_key),
+	    &name_value, sizeof(name_value), &result) == EINVAL);
+	name_key[10] = 't';
+	name_key[8] = 4;
+	name_key[13] = 0;
+	CHECK(apfs_snapshot_record_pair_decode(&metadata_key, sizeof(metadata_key),
+	    metadata_value, sizeof(metadata_value), name_key, sizeof(name_key),
+	    &name_value, sizeof(name_value), &result) == EINVAL);
+	name_key[8] = 5;
+	name_key[13] = 't';
+	CHECK(apfs_snapshot_record_pair_decode(&metadata_key, sizeof(metadata_key),
+	    metadata_value, sizeof(metadata_value), name_key, 9,
+	    &name_value, sizeof(name_value), &result) == EINVAL);
+	CHECK(apfs_snapshot_record_pair_decode(&metadata_key, sizeof(metadata_key),
+	    metadata_value, sizeof(metadata_value), name_key, sizeof(name_key),
+	    &name_value, sizeof(name_value), NULL) == EINVAL);
+	metadata_value[44] = 1;
+	CHECK(apfs_snapshot_record_pair_decode(&metadata_key, sizeof(metadata_key),
+	    metadata_value, sizeof(metadata_value), name_key, sizeof(name_key),
+	    &name_value, sizeof(name_value), &result) == EOPNOTSUPP);
+	return 0;
+}
+
+static int
 test_name_record(void)
 {
 	uint8_t key[15] = {0};
@@ -109,5 +157,6 @@ main(void)
 	CHECK(apfs_snapshot_metadata_decode(&key, sizeof(key), value,
 	    sizeof(value), &result) == EINVAL);
 	CHECK(test_name_record() == 0);
+	CHECK(test_record_pair() == 0);
 	return 0;
 }

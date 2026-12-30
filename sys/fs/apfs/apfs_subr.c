@@ -137,6 +137,33 @@ apfs_snapshot_name_decode(const void *key, size_t key_len,
 	*out = result;
 	return 0;
 }
+
+int
+apfs_snapshot_record_pair_decode(const void *metadata_key, size_t metadata_key_len,
+    const void *metadata_value, size_t metadata_value_len, const void *name_key,
+    size_t name_key_len, const void *name_value, size_t name_value_len,
+    struct apfs_snapshot_metadata *out)
+{
+	struct apfs_snapshot_metadata metadata;
+	struct apfs_snapshot_name name;
+	int error;
+
+	if (out == NULL)
+		return EINVAL;
+	error = apfs_snapshot_metadata_decode(metadata_key, metadata_key_len,
+	    metadata_value, metadata_value_len, &metadata);
+	if (error != 0)
+		return error;
+	error = apfs_snapshot_name_decode(name_key, name_key_len, name_value,
+	    name_value_len, &name);
+	if (error != 0)
+		return error;
+	if (metadata.xid != name.xid || metadata.name_len != name.name_len ||
+	    memcmp(metadata.name, name.name, name.name_len) != 0)
+		return EINVAL;
+	*out = metadata;
+	return 0;
+}
 /* APFS_SNAPSHOT_DECODE_END */
 
 int

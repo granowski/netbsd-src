@@ -762,6 +762,8 @@ int apfs_snapshot_metadata_decode(const void *, size_t, const void *, size_t,
     struct apfs_snapshot_metadata *);
 int apfs_snapshot_name_decode(const void *, size_t, const void *, size_t,
     struct apfs_snapshot_name *);
+int apfs_snapshot_record_pair_decode(const void *, size_t, const void *, size_t,
+    const void *, size_t, const void *, size_t, struct apfs_snapshot_metadata *);
 int apfs_btree_search(struct apfsmount *, oid_t, oid_t, void *, size_t,
     void *, size_t, void *, size_t, size_t *);
 int apfs_btree_iterate(struct apfsmount *, oid_t, oid_t, void *, size_t, apfs_btree_iter_cb, void *);
