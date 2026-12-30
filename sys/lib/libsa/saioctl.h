@@ -31,7 +31,7 @@
  *	@(#)saioctl.h	8.1 (Berkeley) 6/11/93
  */
 
-#include <stdint.h>
+#include <sys/types.h>
 
 /* ioctl's -- for disks just now */
 #define	SAIOHDR		(('d'<<8)|1)	/* next i/o includes header */
