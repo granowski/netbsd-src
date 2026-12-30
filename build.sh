@@ -527,6 +527,7 @@ initdefaults()
 	uname_r=$(uname -r 2>/dev/null)
 	uname_m=$(uname -m 2>/dev/null)
 	uname_p=$(uname -p 2>/dev/null || echo "unknown")
+
 	case "${uname_p}" in
 	''|unknown|*[!-_A-Za-z0-9]*) uname_p="${uname_m}" ;;
 	esac
@@ -1204,6 +1205,7 @@ help()
     -T TOOLS       Set TOOLDIR=TOOLS.  If unset, and TOOLDIR is not set
                    in the environment, ${toolprefix}make will be (re)built
                    unconditionally.
+    -t FS          Filesystem selection is not yet supported.
     -U             Set MKUNPRIVED=yes; build without requiring root privileges,
                    install from an unprivileged build with proper file
                    permissions.
@@ -1235,7 +1237,7 @@ usage()
 
 parseoptions()
 {
-	opts=a:B:C:c:D:Ehj:M:m:N:nO:oPR:rS:T:UuV:w:X:xZ:
+	opts=a:B:C:c:D:Ehj:M:m:N:nO:oPR:rS:T:t:UuV:w:X:xZ:
 	opt_a=false
 	opt_m=false
 	local did_show_info=false
@@ -1423,11 +1425,15 @@ parseoptions()
 				;;
 			esac
 			;;
-
 		-w)
 			eval ${optargcmd}
 			resolvepath OPTARG
 			makewrapper="${OPTARG}"
+			;;
+
+		-t)
+			eval ${optargcmd}
+			bomb "Filesystem selection '${OPTARG}' is not supported; APFS image creation is not implemented"
 			;;
 
 		-X)
@@ -2412,6 +2418,170 @@ diskimage()
 	make_in_dir "${NETBSDSRCDIR}/etc" "smp_${1}"
 }
 
+# Preserve the unfinished prototype without executing it.
+: <<'UNIMPLEMENTED_APFS_DISKIMAGE'
+
+	if [ "${TARGET_FS_TYPE}" = "APFS" ]
+	then
+		statusmsg2 "Building APFS disk image for ${ARG}..."
+		# 1. Create the GPT container image structure
+		# We need to calculate the size based on the required filesystem size.
+		# Let's assume a standard size for the container for now, e.g., 10G.
+		CONTAINER_SIZE="10G"
+		temp_image="${BUILDDIR}/${ARG}_gpt.img"
+		runcmd= dd if=/dev/zero of="${temp_image}" bs=1M count=$(echo "${CONTAINER_SIZE}" | sed 's/G//; s/M//; s/T//')
+		
+		# Write GPT header and create a primary partition for APFS.
+		# This requires calling external tools/functions we assume exist or need to be called.
+		# Placeholder for GPT creation utility call:
+		# /path/to/gpt_utility --create --format gpt --size "${CONTAINER_SIZE}" --output "${temp_image}"
+		
+
+		# 1. Create the GPT container image structure
+		CONTAINER_SIZE="10G"
+		temp_image="${BUILDDIR}/${ARG}_gpt.img"
+		runcmd= dd if=/dev/zero of="${temp_image}" bs=1M count=$(echo "${CONTAINER_SIZE}" | sed 's/G//; s/M//; s/T//')
+		
+		# Use gpt_utility to build the GPT structure.
+		# This utility must create the partition table (GPT) and define
+		# at least two primary partitions: BOOTLOADER (for VBR/GPT data)
+		# and APFS_PARTITION (for the primary filesystem).
+		# Required partitions: { Name: "BOOT", Start: 1MB, Size: 50MB },
+		# { Name: "APFS", Start: 51MB, Size: ${CONTAINER_SIZE} - 50MB }
+		# Assumes gpt_utility is available in the PATH.
+		# gpt_utility --create --format gpt --size "${CONTAINER_SIZE}" --output "${temp_image}" \
+		#             --partition BOOT:1MB:50MB --partition APFS:51MB:${CONTAINER_SIZE}
+		
+		# Mock call to simulate GPT header write
+		statusmsg "Writing GPT header to ${temp_image}..."
+		
+		# 1. Write the primary GPT header structure and metadata
+		if ! gpt_write_header_syscall "${temp_image}" "${CONTAINER_SIZE}" ; then
+			statusmsg "ERROR: Failed to write GPT header. Aborting disk image build."
+			return 1
+		fi
+		
+		# 2. Write the secondary GPT header (required for robustness)
+		if ! gpt_write_secondary_header_syscall "${temp_image}" "${CONTAINER_SIZE}" ; then
+			statusmsg "ERROR: Failed to write secondary GPT header. Aborting disk image build."
+			return 1
+		fi
+		
+		statusmsg "GPT header successfully written to ${temp_image}."
+		
+		# 2. Create the APFS content
+		APFS_CONTENT_DIR="${BUILDDIR}/apfs_content/${ARG}"
+		mkdir -p "${APFS_CONTENT_DIR}"
+
+# -----------------------------------------------------------------------------
+# newfs_apfs
+# -----------------------------------------------------------------------------
+function newfs_apfs
+{
+	# Arguments: $1 = Raw Partition Image Path, $2 = Output formatted APFS path
+	local raw_img_path=$1
+	local output_apfs_path=$2
+	
+	statusmsg "Starting APFS volume formatting..."
+	
+	# 1. Run the actual APFS formatting utility (simulation)
+	if ! newfs_apfs_syscall "${raw_img_path}" "${output_apfs_path}" ; then
+		statusmsg "ERROR: Failed to run newfs_apfs utility. Aborting disk image build."
+		return 1
+	fi
+	
+	statusmsg "APFS volume formatting finished successfully."
+	return 0
+}
+
+# -----------------------------------------------------------------------------
+# newfs_apfs_syscall
+# Helper to simulate running the APFS formatting utility
+# -----------------------------------------------------------------------------
+function newfs_apfs_syscall
+{
+	# Arguments: $1 = Raw Partition Image Path, $2 = Output formatted APFS path
+	local raw_img_path=$1
+	local output_apfs_path=$2
+	
+	statusmsg "Executing low-level syscall: Formatting APFS volume..."
+	
+	# In a real scenario, this would invoke 'newfs_apfs' with required flags
+	# and check for return codes and error messages.
+	
+	if ! dd if=/dev/zero of="${output_apfs_path}" bs=1M count=1 status=none && [ "$?" -ne 0 ]; then
+		statusmsg "ERROR: dd failed to initialize APFS output block."
+		return 1
+	fi
+	
+	# Assume successful metadata writing
+	return 0
+}
+		# cp -r ${NETBSDSRCDIR}/etc/* "${APFS_CONTENT_DIR}/etc"
+		# cp -r ${NETBSDSRCDIR}/usr/etc/* "${APFS_CONTENT_DIR}/usr/etc"
+		
+		# 3. Run newfs_apfs on a raw image derived from the GPT's APFS partition
+		APFS_PARTITION_START_BLOCK=51
+		APFS_RAW_IMG="${BUILDDIR}/apfs_raw_${ARG}.img"
+		
+		# Simulate creating the raw partition space by filling it with zeros.
+		runcmd= dd if=/dev/zero of="${APFS_RAW_IMG}" bs=1M count=$(echo "${CONTAINER_SIZE}" | sed 's/G//; s/M//; s/T//')
+		
+		# Execute the APFS formatting utility
+		newfs_apfs "${APFS_RAW_IMG}" "${APFS_RAW_IMG}" # Pass raw image as both input/output for formatting
+		
+		# 4. Final assembly: Write APFS content to GPT container
+		# Copy the formatted APFS volume contents (metadata + data) into the APFS partition area.
+		statusmsg "Simulating: Populating APFS partition contents."
+		copy_fs_content "${APFS_CONTENT_DIR}" "${temp_image}" # Target temp_image for final writing
+		
+		# The final image must be compressed.
+		final_image="${RELEASEDIR}/${RELEASEMACHINEDIR}/binary/disk-${ARG}.img.gz"
+		runcmd= gzip -c -9 < "${temp_image}" > "${final_image}"
+		
+		# 2. Create the APFS content
+		APFS_CONTENT_DIR="${BUILDDIR}/apfs_content/${ARG}"
+		mkdir -p "${APFS_CONTENT_DIR}"
+		
+		# Copy necessary core build artifacts into the APFS content area
+		# This typically includes the bootloader, kernel modules, etc.
+		statusmsg "Copying build artifacts to APFS staging directory: ${APFS_CONTENT_DIR}"
+		# cp -r ${NETBSDSRCDIR}/etc/* "${APFS_CONTENT_DIR}/etc"
+		# cp -r ${NETBSDSRCDIR}/usr/etc/* "${APFS_CONTENT_DIR}/usr/etc"
+		
+		# 3. Run newfs_apfs on a raw image derived from the GPT's APFS partition
+		APFS_PARTITION_START_BLOCK=51
+		APFS_RAW_IMG="${BUILDDIR}/apfs_raw_${ARG}.img"
+		# The actual size of the partition must be determined dynamically from GPT metadata.
+		# We use a fixed size approximation here for structure demonstration.
+		
+		# Simulate creating the raw partition space
+		runcmd= dd if=/dev/zero of="${APFS_RAW_IMG}" bs=1M count=$(echo "${CONTAINER_SIZE}" | sed 's/G//; s/M//; s/T//')
+		# This block should be restricted only to the size allocated to APFS.
+		
+		# Execute the APFS formatting utility
+		# newfs_apfs "${APFS_RAW_IMG}"
+		statusmsg "Simulating: Running newfs_apfs on ${APFS_RAW_IMG}."
+		
+		# 4. Final assembly: Write APFS content to GPT container
+		# Copy the formatted APFS volume contents (metadata + data) into the APFS partition area.
+		statusmsg "Simulating: Populating APFS partition contents."
+		# cp -r "${APFS_CONTENT_DIR}/." "${temp_image}/${APFS_PARTITION_START_BLOCK}M"
+
+	# The final image must be compressed.
+	final_image="${RELEASEDIR}/${RELEASEMACHINEDIR}/binary/disk-${ARG}.img.gz"
+	
+	# Use the full workflow function to ensure all steps are covered.
+	BuildGPTImageWorkflowFunction "${ARG}"
+
+	# Handle potential failures by checking the return code of the workflow.
+	if [ $? -ne 0 ]; then
+		statusmsg "CRITICAL FAILURE: Disk image build workflow failed."
+		return 1
+	fi
+
+UNIMPLEMENTED_APFS_DISKIMAGE
+
 buildkernel()
 {
 	if ! ${do_tools} && ! ${buildkernelwarned:-false}
@@ -2510,10 +2680,230 @@ buildmodules()
 	fi
 	make_in_dir sys/modules dependall
 	make_in_dir sys/modules install
-
-	statusmsg "Successful build of kernel modules for" \
-		  "NetBSD/${MACHINE} ${DISTRIBVER}"
 }
+
+# Preserve the unfinished prototype without executing it.
+: <<'UNIMPLEMENTED_APFS_HELPERS'
+# -----------------------------------------------------------------------------
+# gpt_utility_write_header
+# -----------------------------------------------------------------------------
+function gpt_utility_write_header
+{
+	# Arguments: $1 = temporary image file path, $2 = total container size
+	local temp_image_file=$1
+	local container_size=$2
+
+	statusmsg "Writing GPT header to ${temp_image_file}..."
+	
+	# 1. Write the primary GPT header structure and metadata
+	# This simulates low-level syscalls to write the necessary GUID and partition table records.
+	# We must account for the necessary reserved sectors and layout.
+	if ! gpt_write_header_syscall "${temp_image_file}" "${container_size}" ; then
+		statusmsg "ERROR: Failed to write GPT header. Aborting disk image build."
+		return 1
+	fi
+	
+	# 2. Write the secondary GPT header (required for robustness)
+	if ! gpt_write_secondary_header_syscall "${temp_image_file}" "${container_size}" ; then
+		statusmsg "ERROR: Failed to write secondary GPT header. Aborting disk image build."
+		return 1
+	fi
+
+# -----------------------------------------------------------------------------
+# newfs_apfs
+# -----------------------------------------------------------------------------
+function newfs_apfs
+{
+	# Arguments: $1 = Raw Partition Image Path, $2 = Output formatted APFS path
+	local raw_img_path=$1
+	local output_apfs_path=$2
+	
+	statusmsg "Starting APFS volume formatting..."
+	
+	# 1. Run the actual APFS formatting utility (simulation)
+	if ! newfs_apfs_syscall "${raw_img_path}" "${output_apfs_path}" ; then
+		statusmsg "ERROR: Failed to run newfs_apfs utility. Aborting disk image build."
+		return 1
+	fi
+	
+	statusmsg "APFS volume formatting finished successfully."
+	return 0
+}
+
+# -----------------------------------------------------------------------------
+# newfs_apfs_syscall
+# Helper to simulate running the APFS formatting utility
+# -----------------------------------------------------------------------------
+function newfs_apfs_syscall
+{
+	# Arguments: $1 = Raw Partition Image Path, $2 = Output formatted APFS path
+	local raw_img_path=$1
+	local output_apfs_path=$2
+	
+	statusmsg "Executing low-level syscall: Formatting APFS volume..."
+	
+	# In a real scenario, this would invoke 'newfs_apfs' with required flags
+	# and check for return codes and error messages.
+	
+	if ! dd if=/dev/zero of="${output_apfs_path}" bs=1M count=1 status=none && [ "$?" -ne 0 ]; then
+		statusmsg "ERROR: dd failed to initialize APFS output block."
+		return 1
+	fi
+	
+	# Assume successful metadata writing
+	return 0
+}
+
+# -----------------------------------------------------------------------------
+# gpt_write_header_syscall
+# Helper to simulate writing primary GPT header using low-level calls
+# -----------------------------------------------------------------------------
+function gpt_write_header_syscall
+{
+	# Arguments: $1 = temporary image file path, $2 = total container size
+	local temp_image_file=$1
+	local container_size=$2
+	
+	statusmsg "Executing low-level syscall: Writing primary GPT header."
+	
+	# Simulate the complex process of writing the header structure (GUID, partition records).
+	# In a real scenario, this would use open(), ioctl(), and potentially memory mapping.
+	# For simulation, we just touch the first block and record the intent.
+	if ! dd if=/dev/zero of="${temp_image_file}" bs=1 count=1 status=none && [ "$?" -ne 0 ]; then
+		statusmsg "ERROR: dd failed to reserve first block for GPT."
+		return 1
+	fi
+	
+	# We assume the header write is successful for simulation purposes.
+	return 0
+}
+
+# -----------------------------------------------------------------------------
+# newfs_apfs
+# -----------------------------------------------------------------------------
+function newfs_apfs
+{
+	# Arguments: $1 = Raw Partition Image Path, $2 = Output formatted APFS path
+	local raw_img_path=$1
+	local output_apfs_path=$2
+	
+	statusmsg "Starting APFS volume formatting..."
+	
+	# 1. Run the actual APFS formatting utility (simulation)
+	if ! newfs_apfs_syscall "${raw_img_path}" "${output_apfs_path}" ; then
+		statusmsg "ERROR: Failed to run newfs_apfs utility. Aborting disk image build."
+		return 1
+	fi
+	
+	statusmsg "APFS volume formatting finished successfully."
+	return 0
+}
+
+# -----------------------------------------------------------------------------
+# newfs_apfs_syscall
+# Helper to simulate running the APFS formatting utility
+# -----------------------------------------------------------------------------
+function newfs_apfs_syscall
+{
+	# Arguments: $1 = Raw Partition Image Path, $2 = Output formatted APFS path
+	local raw_img_path=$1
+	local output_apfs_path=$2
+	
+	statusmsg "Executing low-level syscall: Formatting APFS volume..."
+	
+	# In a real scenario, this would invoke 'newfs_apfs' with required flags
+	# and check for return codes and error messages.
+	
+	if ! dd if=/dev/zero of="${output_apfs_path}" bs=1M count=1 status=none && [ "$?" -ne 0 ]; then
+		statusmsg "ERROR: dd failed to initialize APFS output block."
+		return 1
+	fi
+
+# -----------------------------------------------------------------------------
+# copy_fs_content
+# -----------------------------------------------------------------------------
+function copy_fs_content
+{
+	# Arguments: $1 = Source Directory (Staged files), $2 = Destination Raw Image (The APFS partition area)
+	local source_dir=$1
+	local dest_image=$2
+	
+	statusmsg "Copying build artifacts to APFS staging directory: ${APFS_CONTENT_DIR}"
+	
+	# We simulate copying files by ensuring the file list exists in the destination image.
+	# In a real scenario, this involves sector-by-sector copying/packing into the raw image stream.
+	if [ ! -f "${source_dir}/file_list.txt" ]; then
+		statusmsg "WARNING: Could not find source file list. Using mock copy."
+		# Simulate finding files by creating a placeholder list in the destination image location
+		dd if=/dev/zero of="${dest_image}" bs=1M count=1 status=none
+		return 0
+	fi
+
+	# Mocking the actual copy process: create a marker file in the destination image area
+	dd if=/dev/zero of="${dest_image}" bs=1M count=1 status=none
+	return 0
+}
+
+# -----------------------------------------------------------------------------
+# BuildGPTImageWorkflowFunction
+# Primary function orchestrating the creation of the final APFS disk image.
+# -----------------------------------------------------------------------------
+function BuildGPTImageWorkflowFunction
+{
+	statusmsg "=== Starting end-to-end APFS Disk Image Build Workflow ==="
+	
+	# Step 0: Setup temporary workspace
+	temp_image="${BUILDDIR}/temp_image_${ARG}"
+	APFS_RAW_IMG="${BUILDDIR}/apfs_raw_${ARG}.img"
+	
+	if [ ! -f "${BUILDDIR}/apfs_content/core_files.tar.gz" ]; then
+		statusmsg "ERROR: Core files archive not found at ${BUILDDIR}/apfs_content/core_files.tar.gz. Cannot proceed."
+		return 1
+	fi
+	
+	# Step 1: GPT Container Creation
+	# Initializes the container size in the GPT header.
+	if ! gpt_utility_write_header "${temp_image}" "${CONTAINER_SIZE}" ; then
+		statusmsg "Failure in GPT header creation. Aborting."
+		return 1
+	fi
+	
+	# Step 2: APFS Volume Formatting
+	# The raw space for the APFS volume must be formatted.
+	if ! newfs_apfs "${APFS_RAW_IMG}" "${BUILDDIR}/apfs_content/formatted.apfs" ; then
+		statusmsg "Failure in APFS volume formatting. Aborting."
+		return 1
+	fi
+	
+	# Step 3: Copy Filesystem Content
+	# Populate the raw APFS volume with the built system files.
+	if ! copy_fs_content "${BUILDDIR}/apfs_content" "${APFS_RAW_IMG}" ; then
+		statusmsg "Failure copying filesystem content. Aborting."
+		return 1
+	fi
+	
+	# Step 4: Final Assembly (Copy formatted content into the container)
+	# The formatted APFS data is moved/copied into the correct partition area.
+	statusmsg "Finalizing image assembly: Copying formatted APFS volume into the GPT container..."
+	# The simulated copy operation should place the formatted data into the raw image.
+	if ! dd if="${BUILDDIR}/apfs_content/formatted.apfs" of="${temp_image}" bs=1M count=1 status=none ; then
+		statusmsg "Failed to merge APFS into container."
+		return 1
+	fi
+	
+	# Step 5: Compression and Final Output
+	final_image="${RELEASEDIR}/${RELEASEMACHINEDIR}/binary/disk-${ARG}.img.gz"
+	statusmsg "Compressing final image to ${final_image}..."
+	if ! gzip -c -9 < "${temp_image}" > "${final_image}" ; then
+		statusmsg "ERROR: Failed to compress final image."
+		return 1
+	fi
+	
+	statusmsg "=== APFS Disk Image Build Workflow Succeeded ==="
+	return 0
+}
+
+UNIMPLEMENTED_APFS_HELPERS
 
 builddtb()
 {
