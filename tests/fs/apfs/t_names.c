@@ -86,10 +86,23 @@ test_bad_keys(void)
 	j_drec_key_t dr = { 0 };
 	uint8_t raw[sizeof(j_drec_key_t) + 3] = { 0 };
 	j_drec_key_t *bad = (j_drec_key_t *)(raw + 1);
+	uint8_t snap_a[12] = { 0 }, snap_b[12] = { 0 };
+	uint64_t snap_header = htole64(APFS_KEY(OBJ_ID_MASK, APFS_TYPE_SNAP_NAME));
 	int order;
 
+	memcpy(snap_a, &snap_header, sizeof(snap_header));
+	memcpy(snap_b, &snap_header, sizeof(snap_header));
+	snap_a[8] = snap_b[8] = 2;
+	snap_a[10] = 'a';
+	snap_b[10] = 'b';
+	CHECK(apfs_key_compare(amp, OBJ_FSTREE, snap_a, sizeof(snap_a),
+	    snap_b, sizeof(snap_b), 0, &order) == EOPNOTSUPP);
+	CHECK(apfs_key_compare(amp, OBJ_FSTREE, snap_a, sizeof(snap_a),
+	    snap_a, sizeof(snap_a), 0, &order) == EOPNOTSUPP);
 	ex.obj_id_and_type = htole64(APFS_KEY(1, APFS_TYPE_EXTENT));
 	dr.obj_id_and_type = htole64(APFS_KEY(1, APFS_TYPE_DIR_REC));
+	CHECK(apfs_key_compare(amp, OBJ_FSTREE, &ex, sizeof(ex),
+	    snap_a, sizeof(snap_a), 0, &order) == 0 && order < 0);
 	CHECK(apfs_key_compare(amp, OBJ_OMAP, &om, sizeof(om) - 1,
 	    &om, sizeof(om), 0, &order) == EINVAL);
 	CHECK(apfs_key_compare(amp, OBJ_OMAP, &om, sizeof(om),

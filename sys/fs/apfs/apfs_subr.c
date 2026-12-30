@@ -2116,6 +2116,9 @@ apfs_key_compare(const struct apfsmount *amp, uint32_t type, const void *k1,
 		    (t1 > t2) - (t1 < t2);
 		return 0;
 	}
+	/* Snapshot-name ordering is not yet implemented. */
+	if (t1 == APFS_TYPE_SNAP_NAME)
+		return EOPNOTSUPP;
 	if (t1 == APFS_TYPE_EXTENT) {
 		(void)memcpy(&a, (const char *)k1 + sizeof(a), sizeof(a)); /* destination is known */
 		(void)memcpy(&b, (const char *)k2 + sizeof(b), sizeof(b)); /* destination is known */
