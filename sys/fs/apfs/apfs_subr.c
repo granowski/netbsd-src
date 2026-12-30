@@ -2158,6 +2158,31 @@ apfs_key_compare(const struct apfsmount *amp, uint32_t type, const void *k1,
 }
 /* APFS_NAME_HELPERS_END */
 
+/* APFS_BTREE_GEOMETRY_BEGIN */
+static int
+apfs_btree_validate_geometry(struct apfsmount *amp, btree_node_phys_t *node)
+{
+	uint32_t flags = le16toh(node->btn_flags);
+	uint32_t nkeys = le32toh(node->btn_nkeys);
+	uint32_t off = le16toh(node->btn_table_space_off);
+	uint32_t len = le16toh(node->btn_table_space_len);
+	uint32_t end = amp->am_block_size;
+	uint32_t toc_size = (flags & BTNODE_FIXED_KV_SIZE) != 0 ?
+	    sizeof(btree_toc_fixed_entry_t) : sizeof(btree_toc_entry_t);
+
+	if ((flags & BTNODE_ROOT) != 0) {
+		if (end < sizeof(btree_info_t))
+			return EINVAL;
+		end -= sizeof(btree_info_t);
+	}
+	if (end < sizeof(*node) || off > end - sizeof(*node) ||
+	    len > end - sizeof(*node) - off || nkeys > len / toc_size ||
+	    (nkeys == 0 && (flags & BTNODE_LEAF) == 0))
+		return EINVAL;
+	return 0;
+}
+/* APFS_BTREE_GEOMETRY_END */
+
 static int
 apfs_btree_entry(struct apfsmount *amp, btree_node_phys_t *node,
     const btree_info_t *info, uint32_t index, const void **keyp,
@@ -2419,7 +2444,8 @@ apfs_btree_search(struct apfsmount *amp, oid_t omap_oid, oid_t tree_oid,
             brelse(bp, 0);
             return EINVAL;
         }
-        if (++steps > node_limit + 1 || nkeys == 0) {
+        if (++steps > node_limit + 1 || nkeys == 0 ||
+            apfs_btree_validate_geometry(amp, node) != 0) {
             printf("apfs_btree_search: invalid node count for tree "
                 "0x%llx at block %lld (steps %llu limit %llu keys %u)\n",
                 (unsigned long long)tree_oid, (long long)paddr,
@@ -2707,6 +2733,11 @@ apfs_btree_iterate(struct apfsmount *amp, oid_t omap_oid, oid_t tree_oid, void *
 		} else if (!apfs_checksum_valid(amp, node)) {
 			brelse(bp, 0);
 			error = EINVAL;
+			goto out;
+		}
+		error = apfs_btree_validate_geometry(amp, node);
+		if (error != 0) {
+			brelse(bp, 0);
 			goto out;
 		}
 
