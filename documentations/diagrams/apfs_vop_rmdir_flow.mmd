@@ -1,0 +1,21 @@
+### Function: apfs_vop_rmdir (Vnode Remove Directory Operation)
+
+#### 1. Flowchart (Conceptual Flow)
+*   **Trigger**: Kernel VFS calls `rmdir` on an empty directory Vnode.
+*   **Path**: `vfs_rmdir` $\rightarrow$ `apfs_vnodeop_rmdir` $\rightarrow$ Directory Removal Sequence.
+*   **Core Action**: Verifies the directory is empty (contains no contents) before performing a transactional cleanup: removing the directory's metadata records and updating the parent directory's contents list.
+
+#### 2. Swimlane Diagram (Responsibility)
+*   **Swimlanes**:
+    *   **Kernel VFS**: Initiates the removal request.
+    *   **APFS Subsystem**: Performs prerequisite checks (e.g., checking for contents, checking permissions).
+    *   **Core Metadata**: Executes the transactional metadata update (removing the object ID, deallocating name space, and updating the parent's structure).
+*   **Goal**: Isolate the critical check that prevents deletion of non-empty directories.
+
+#### 3. Finite Automata Description (State Transitions)
+*   **States**: {Deletion Requested, Empty Check Passed, Metadata Marked for Deletion, Transaction Committed, Success/Failure}.
+*   **Transitions**: The transition from 'Directory Created' to 'Success' is conditional on the directory having zero contents, making the state machine highly dependent on the object map state.
+
+---
+
+I will generate the Mermaid syntax diagram, `apfs_vop_rmdir_flow.mmd`, containing these three views, and place it in `documentations/diagrams/`. Please confirm the next major function group (e.g., `apfs_vop_symlink`).

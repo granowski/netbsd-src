@@ -1,0 +1,54 @@
+### Final System Overview Diagram (All Modules)
+This diagram acts as a conceptual map, linking all major Vnode and VFS operations together to show the complete, interconnected nature of the APFS filesystem stack.
+
+```mermaid
+graph TD
+    A[Kernel VFS Layer] -->|System Calls| B{apfs_vfsops.c};
+    
+    subgraph APFS_VNODE_VOP_CYCLE
+        VOP_LOOKUP(apfs_vop_lookup)
+        VOP_GETATTR(apfs_vop_getattr)
+        VOP_OPEN(apfs_vop_open)
+        VOP_READ(apfs_vop_read)
+        VOP_WRITE(apfs_vop_write)
+        VOP_CREATE(apfs_vop_create)
+        VOP_RMDIR(apfs_vop_rmdir)
+        VOP_UNLINK(apfs_vop_unlink)
+        VOP_SETATTR(apfs_vop_setattr)
+        VOP_CLOSE(apfs_vop_close)
+        VOP_POLL(apfs_vop_poll)
+        
+        B --> VOP_LOOKUP;
+        B --> VOP_GETATTR;
+        VOP_LOOKUP --> VOP_GETATTR;
+        VOP_GETATTR --> VOP_OPEN;
+        VOP_OPEN --> VOP_READ;
+        VOP_READ --> VOP_WRITE;
+        VOP_WRITE --> VOP_SETATTR;
+        VOP_SETATTR --> VOP_CLOSE;
+        VOP_CLOSE --> VOP_UNLINK;
+        VOP_LOOKUP --> VOP_CREATE;
+        VOP_CREATE --> VOP_RMDIR;
+        
+        VOP_POLL -- Interacts with --> VOP_GETATTR;
+    end
+    
+    B -->|Coordinates| APFS_VNODE_VOP_CYCLE;
+    APFS_VNODE_VOP_CYCLE -- Relies on Core --> APFS_CORE[Core Metadata & Transactional State];
+    
+    subgraph Core Dependencies
+        APFS_CORE --> A_CORE(apfs.h);
+        APFS_CORE --> SUBR(apfs_subr.c);
+        APFS_CORE --> UNI(apfs_unicode.h);
+    end
+
+    style APFS_CORE fill:#ccf,stroke:#333,stroke-width:2px
+    style A_VFS_OPS fill:#ffc,stroke:#333,stroke-width:2px
+    
+-------------------------------------------------
+File created. Please review the changes and make sure they are correct (correct indentation, no duplicate lines, etc). Edit the file if necessary or call `undo_edit` to revert changes.
+
+<terminal_status>
+Current directory: /home/granowski/Repositories/netbsd-src
+Scratch directory for temporary files (may be deleted after inactivity; do not keep deliverables here): /tmp/junie-session-261229-210726-1oei
+</terminal_status>

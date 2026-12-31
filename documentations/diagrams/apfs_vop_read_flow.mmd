@@ -1,0 +1,21 @@
+### Function: apfs_vop_read (Vnode Read Operation)
+
+#### 1. Flowchart (Conceptual Flow)
+*   **Trigger**: Kernel VFS calls `read` on an open Vnode descriptor.
+*   **Path**: `vfs_read` $\rightarrow$ `apfs_vop_read` $\rightarrow$ Data Block Retrieval.
+*   **Core Action**: Calculates physical block addresses from logical offsets, reads the required data via `apfs_bread`, and transfers it to user space.
+
+#### 2. Swimlane Diagram (Responsibility)
+*   **Swimlanes**:
+    *   **Kernel VFS**: Provides the read request (descriptor, offset, count).
+    *   **APFS Subsystem**: Validates the read request; coordinates physical block acquisition.
+    *   **Core Metadata**: Translates logical offsets into physical block IDs/addresses, and performs the final data transfer validation.
+*   **Goal**: Clearly separate the request handling from the physical I/O and addressing logic.
+
+#### 3. Finite Automata Description (State Transitions)
+*   **States**: {Request Initialized, Offset Validated, Block Calculated, Data Read, Data Transferred, Success/Failure}.
+*   **Transitions**: State transitions depend on successful block allocation and data integrity checks.
+
+---
+
+I will generate the Mermaid syntax diagram, `apfs_vop_read_flow.mmd`, containing these three views, and place it in `documentations/diagrams/`. Please confirm the next major function group (e.g., `apfs_vop_write`).

@@ -1,0 +1,16 @@
+### Function: apfs_vop_write (Vnode Write Operation)
+
+#### Overview
+`apfs_vop_write` is responsible for persisting data changes to the file system node. Unlike reading, writing is transactional and involves significant metadata changes, including updating timestamps, potentially triggering block allocation, and managing journaling. This is one of the most complex and safety-critical functions in the FS stack.
+
+#### Detailed Logic Flow
+1.  **Initial Validation**: Checks if the Vnode is open for writing and if the provided data buffer size is acceptable.
+2.  **Write Mode Handling**: Logic branches based on the open mode (e.g., append mode vs. write-only mode).
+3.  **Data Transfer & Addressing**: Calculates the target block addresses using the file's extent map. It then calls the physical I/O routines (`apfs_bread` to determine addressability, followed by write equivalents) to write the data.
+4.  **Metadata Update**: **Critically**, upon successful write, it must update the Vnode's last modified time (`mtime`), the total size, and potentially update transaction logs in the journal.
+
+#### Dependencies
+*   **Dependencies**: Requires `apfs.h` for address validation, `apfs_subr.c` for block I/O, and robust transaction management logic (which relies on the underlying kernel journal).
+
+#### Conclusion
+This function must be idempotent and atomic regarding metadata updates. If the write fails halfway, the system *must* roll back or ensure the transaction is marked as incomplete, preventing data corruption.

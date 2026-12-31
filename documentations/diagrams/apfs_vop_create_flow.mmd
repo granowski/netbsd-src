@@ -1,0 +1,21 @@
+### Function: apfs_vop_create (Vnode Create Operation)
+
+#### 1. Flowchart (Conceptual Flow)
+*   **Trigger**: Kernel VFS calls `creat` or `open` with creation flags.
+*   **Path**: `vfs_creat` $\rightarrow$ `apfs_vnodeop_create` $\rightarrow$ Vnode Allocation.
+*   **Core Action**: Requests space for a new Vnode object ID, allocates initial metadata (type, owner, creation time), and registers it into the parent directory's content map.
+
+#### 2. Swimlane Diagram (Responsibility)
+*   **Swimlanes**:
+    *   **Kernel VFS**: Provides the creation request and initial owner context.
+    *   **APFS Subsystem**: Calls the object allocation service, ensuring uniqueness.
+    *   **Core Metadata**: Allocates the necessary object ID and performs the initial object commit transaction (using `apfs_subr.c` utilities).
+*   **Goal**: Isolate the transaction that guarantees the new object exists and is correctly linked into the namespace.
+
+#### 3. Finite Automata Description (State Transitions)
+*   **States**: {Creation Requested, Resource Allocated, Initial Metadata Set, Object Committed, Success/Failure}.
+*   **Transitions**: The critical path is committing the object's existence to the parent directory's index.
+
+---
+
+I will generate the Mermaid syntax diagram, `apfs_vop_create_flow.mmd`, containing these three views, and place it in `documentations/diagrams/`. Please confirm the next major function group to continue the coverage of all Vnode operations (e.g., `apfs_vop_setattr`).

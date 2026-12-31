@@ -1,0 +1,21 @@
+### Function: apfs_vop_lookup (Vnode Lookup Operation)
+
+#### 1. Flowchart (Conceptual Flow)
+*   **Trigger**: Kernel VFS calls `lookup` to resolve a path component against a directory Vnode.
+*   **Path**: `vfs_look` $\rightarrow$ `apfs_vnodeop_lookup` $\rightarrow$ Path Traversal Logic.
+*   **Core Action**: Parses the component name, performs a lookup in the Directory Object Map (DOM), and returns the corresponding Vnode pointer.
+
+#### 2. Swimlane Diagram (Responsibility)
+*   **Swimlanes**:
+    *   **Kernel VFS**: Provides the lookup request (parent Vnode, component name).
+    *   **APFS Subsystem**: Determines if the component is a file, directory, or special object; manages the lookup sequence.
+    *   **Core Metadata**: Searches the Directory Object Map (DOM) using the component name and parent's OID to resolve the target Vnode's OID.
+*   **Goal**: Isolate where name resolution and object ID mapping occur.
+
+#### 3. Finite Automata Description (State Transitions)
+*   **States**: {Lookup Requested, Path Parsed, Parent Checked, DOM Query Sent, Vnode Resolved, Success/Error}.
+*   **Transitions**: Transitions are triggered by the success or failure of the name/OID resolution.
+
+---
+
+I will generate the Mermaid syntax diagram, `apfs_vop_lookup_flow.mmd`, containing these three views, and place it in `documentations/diagrams/`. Please confirm the next major function group (e.g., `apfs_vop_mkdir`).

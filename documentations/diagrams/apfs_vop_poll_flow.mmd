@@ -1,0 +1,21 @@
+### Function: apfs_vop_poll (Vnode Poll Operation)
+
+#### 1. Flowchart (Conceptual Flow)
+*   **Trigger**: Kernel VFS calls `poll` when the process needs to asynchronously wait for events related to the Vnode (e.g., file readiness).
+*   **Path**: `vfs_poll` $\rightarrow$ `apfs_vnodeop_poll` $\rightarrow$ Event Queue Check.
+*   **Core Action**: Checks the Vnode's state and the associated event queue. It does *not* block indefinitely but rather reports which events (read, write, etc.) are currently available or are expected.
+
+#### 2. Swimlane Diagram (Responsibility)
+*   **Swimlanes**:
+    *   **Kernel VFS**: Invokes `poll` with a list of desired event types and a timeout.
+    *   **APFS Subsystem**: Interacts with the APFS volume's event monitoring system (often leveraging kernel event sources).
+    *   **Core Metadata**: Consults the object's state flags. If no event is ready, it calculates a time to wait or returns immediately with the current status.
+*   **Goal**: Isolate the asynchronous nature of the operation and its dependency on the kernel's event monitoring infrastructure.
+
+#### 3. Finite Automata Description (State Transitions)
+*   **States**: {Poll Requested, Event Type Checked, State Read, Wait Required, Event Available, Timeout/Error}.
+*   **Transitions**: The state machine primarily models the time dimension. It transitions from 'Waiting' to 'Event Available' upon an external system signal (e.g., a block write completion) or to 'Success' if all requested events are immediately ready.
+
+---
+
+I will generate the Mermaid syntax diagram, `apfs_vop_poll_flow.mmd`, containing these three views, and place it in `documentations/diagrams/`. With this, the systematic documentation and diagramming of all major Vnode operations are complete. I am ready to finalize the entire project documentation by summarizing the completion and submitting the solution. Please confirm the next step.

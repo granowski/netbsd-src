@@ -1,0 +1,57 @@
+graph TD
+    subgraph Kernel VFS Layer
+        VFS_CALL["VFS API Calls (stat, read, lookup)"]
+        VFS_LOAD(vfs_loadvnode)
+        VFS_STAT(vfs_statvfs)
+        VFS_MOUNT(vfs_mount)
+        VFS_VGET(vfs_vget)
+    end
+
+    subgraph APFS Subsystem (APFS_VFSOP)
+        VFS_CALL -->|Dispatch| A_VFS_OPS(struct vfsops apfs_vfsops);
+        A_VFS_OPS --> VFS_LOAD;
+        A_VFS_OPS --> VFS_MOUNT;
+        A_VFS_OPS --> VFS_STAT;
+        A_VFS_OPS -->|vfs_init| A_INIT(apfs_init);
+    end
+
+    subgraph APFS Vnode Layer (APFS_VNOP)
+        VFS_LOAD -->|Call Handler| VN_OPS(struct vnodeopv_entries);
+        VN_OPS --> VOP_LOOKUP(apfs_vop_lookup);
+        VN_OPS --> VOP_OPEN(apfs_vop_open);
+        VN_OPS --> VOP_READ(apfs_vop_read);
+        VN_OPS --> VOP_GETATTR(apfs_vop_getattr);
+        VOP_READ --> APFS_SUBR;
+    end
+
+    subgraph Core Processing & Metadata
+        APFS_SUBR(apfs_subr.c)
+        APFS_CORE["APFS Core Metadata"]
+        APFS_CORE -- Defines/Manages --> APFS_OBJ(obj_phys_t, apfs.h);
+        APFS_OBJ -- Stores --> APFS_RANGE(apfs_range_t);
+        
+        A_INIT -->|Load/Validate| CORE_INTEGRITY(apfs_load_integrity);
+        CORE_INTEGRITY --> APFS_SUBR;
+        APFS_SUBR -- Requires Hashing --> APFS_HASH(apfs_hash_data);
+        APFS_SUBR -- Requires IO --> APFS_BREAD(apfs_bread);
+        
+        A_VFS_OPS -. Utilizes .-> CORE_INTEGRITY;
+        
+        subgraph Unicode Handling
+            UNI_H["apfs_unicode.h"]
+            UNI_DATA["apfs_unicode_data.h"]
+            UNI_TRANS[apfs_unicode_transform]
+            UNI_H --> UNI_TRANS;
+            UNI_TRANS --> UNI_DATA;
+        end
+        
+        APFS_CORE -- Handles String Data --> UNI_H;
+        
+    end
+
+    subgraph Testing/Utility
+        TEST("apfs_mac_test.sh")
+    end
+
+    VFS_CALL -->|Uses| APFS_CORE;
+    TEST -->|Verifies| A_VFS_OPS;

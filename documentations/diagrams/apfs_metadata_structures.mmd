@@ -1,0 +1,19 @@
+graph TD
+    subgraph Key APFS Metadata Structures (apfs.h)
+        A[Object ID (oid_t)] --> B(Object Type Flags);
+        C[Object XID (xid_t)] --> B;
+        D[Object Physical Header (obj_phys_t)] --> A;
+        D --> C;
+        E[File System/Volume Metadata] --> F{Container Superblock (nx_superblock)};
+        F -->|Contains| D;
+        G[APFS Range (apfs_range_t)]
+        H[Exclusion Table (apfs_exclusion_table_t)]
+        H -->|Manages| G;
+        V[Physical Address] --> APFS_OBJ;
+    end
+
+    VFS_CALL -->|Reads/Writes| APFS_OBJ;
+    APFS_OBJ -->|Uses Metadata| D;
+    D -->|Identifies| B;
+    B -->|Governs| E;
+    E -->|Provides Context| F;

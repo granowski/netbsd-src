@@ -1,0 +1,32 @@
+graph TD
+    subgraph VFS Operation Dispatch (apfs_vfsops.c)
+        VFS_ENTRY[VFS Calls] -->|Dispatch| VFS_VOP_STRUCT(struct vfsops apfs_vfsops);
+        VFS_VOP_STRUCT -->|Handles VFS| VFS_MOUNT(apfs_mount);
+        VFS_VOP_STRUCT -->|Handles Lifecycle| A_INIT(apfs_init);
+        VFS_VOP_STRUCT -->|Handles Status| STAT(apfs_statvfs);
+    end
+
+    subgraph Vnode Operation Dispatch (apfs_vnops.c)
+        VFS_LOAD[VFS Load Vnode] -->|Uses| VN_OP_STRUCT(struct vnodeopv_entries);
+        VN_OP_STRUCT -->|Dispatches| VOP_HANDLER(apfs_vop_getattr);
+        VOP_HANDLER -->|Execute Logic| APFS_CORE[APFS Core Logic];
+        
+        subgraph Special Operations
+            GEN_OP[Other Vnode Types] -->|Handled By| SPEC_OP(struct vnodeopv_entries);
+            SPEC_OP -->|Special Handlers| SPEC_HANDLER(apfs_vop_write);
+        end
+        
+        APFS_CORE -- Depends on --> APFS_SUBR;
+    end
+
+    style VFS_VOP_STRUCT fill:#ffc,stroke:#333,stroke-width:2px
+    style VN_OP_STRUCT fill:#ffc,stroke:#333,stroke-width:2px
+    style APFS_CORE fill:#ccf,stroke:#333,stroke-width:2px
+
+-------------------------------------------------
+File created. Please review the changes and make sure they are correct (correct indentation, no duplicate lines, etc). Edit the file if necessary or call `undo_edit` to revert changes.
+
+<terminal_status>
+Current directory: /home/granowski/Repositories/netbsd-src
+Scratch directory for temporary files (may be deleted after inactivity; do not keep deliverables here): /tmp/junie-session-261229-210726-1oei
+</terminal_status>

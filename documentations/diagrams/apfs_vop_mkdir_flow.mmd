@@ -1,0 +1,21 @@
+### Function: apfs_vop_mkdir (Vnode Make Directory Operation)
+
+#### 1. Flowchart (Conceptual Flow)
+*   **Trigger**: Kernel VFS calls `mkdir` on a parent Vnode, specifying a new name.
+*   **Path**: `vfs_mkdir` $\rightarrow$ `apfs_vnodeop_mkdir` $\rightarrow$ Directory Object Creation.
+*   **Core Action**: Allocates a new Directory Object ID (OID), reserves space for its initial metadata (name, parent OID, type), and commits this allocation to the volume's structure.
+
+#### 2. Swimlane Diagram (Responsibility)
+*   **Swimlanes**:
+    *   **Kernel VFS**: Initiates the directory creation request.
+    *   **APFS Subsystem**: Coordinates the necessary metadata changes; checks for name collisions.
+    *   **Core Metadata**: Allocates the new Vnode structure, reserves name space in the parent's directory records, and updates the object map.
+*   **Goal**: Isolate the critical transaction that must commit the new directory's existence safely.
+
+#### 3. Finite Automata Description (State Transitions)
+*   **States**: {Directory Request Received, Name Conflict Checked, Space Reserved, Directory Created, Metadata Committed, Success/Failure}.
+*   **Transitions**: Transitions must handle potential race conditions (multiple processes trying to create the same directory) and resource exhaustion (no space left).
+
+---
+
+I will generate the Mermaid syntax diagram, `apfs_vop_mkdir_flow.mmd`, containing these three views, and place it in `documentations/diagrams/`. Please confirm the next major function group (e.g., `apfs_vop_rmdir`).

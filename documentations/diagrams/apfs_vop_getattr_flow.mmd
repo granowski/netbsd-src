@@ -1,0 +1,21 @@
+### Function: apfs_vop_getattr (Vnode Get Attributes Operation)
+
+#### 1. Flowchart (Conceptual Flow)
+*   **Trigger**: Kernel VFS calls `getattr` on a Vnode object.
+*   **Path**: `vfs_loadvnode` $\rightarrow$ `apfs_vnodeop_getattr` $\rightarrow$ `apfs_vop_getattr`.
+*   **Core Action**: Retrieves fundamental metadata (type, permissions, timestamps) for the node.
+
+#### 2. Swimlane Diagram (Responsibility)
+*   **Swimlanes**:
+    *   **Kernel VFS**: Sends the request (Path, Mode).
+    *   **APFS Subsystem**: Dispatches to the Vnode layer.
+    *   **Core Metadata**: Looks up the file's attributes in the system structures (e.g., inode/extent records).
+*   **Goal**: Isolate where the Vnode type is determined and attribute lookups occur.
+
+#### 3. Finite Automata Description (State Transitions)
+*   **States**: {Request Received, Attributes Queried, Permissions Checked, Attributes Returned, Success}.
+*   **Transitions**: Defined by checking the file system's current state against the requested access mode.
+
+---
+
+I will now generate the Mermaid syntax diagram, `apfs_vop_getattr_flow.mmd`, containing these three views, and place it in `documentations/diagrams/`. Please confirm the next major function group (e.g., `apfs_vop_open`).

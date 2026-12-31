@@ -1,0 +1,17 @@
+### Function: apfs_vop_open (Vnode Open Operation)
+
+#### Overview
+`apfs_vop_open` is responsible for establishing a file handle (a file descriptor) to a Vnode. This is a foundational system call that must verify permissions, confirm the node's existence, and initialize the file's state for subsequent read/write operations. Opening a file is fundamentally different from simply retrieving its attributes.
+
+#### Detailed Logic Flow
+The operation flow involves several checks:
+1.  **Initial Checks**: Validates the file path, requested flags (read/write/append), and current user permissions against the resource's ACL.
+2.  **Resource Acquisition**: If successful, the VFS layer allocates a file descriptor and associates it with the Vnode object.
+3.  **Initialization**: Initializes internal structures (like file size and current position offset) based on the open mode.
+4.  **Error Handling**: If any check fails (e.g., permission denied, file not found), it must return the appropriate kernel error code.
+
+#### Dependencies
+*   **Dependencies**: Relies heavily on `apfs.h` for type definitions and `apfs_vop_getattr` to confirm existence and permissions.
+
+#### Conclusion
+A robust implementation is required to prevent security vulnerabilities or data corruption upon opening files with incorrect initial states.

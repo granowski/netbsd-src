@@ -1,0 +1,21 @@
+graph TD
+    subgraph Build Process Management
+        BUILD_TARGET[APFS Module] -->|Needs| INCSDIR(Include Directory);
+        INCSDIR -->|Contains Header| APFS_HEADER(apfs.h);
+        MODULE["Makefile"] -- Configures --> BUILD_TARGET;
+        BUILD_TARGET -- Requires --> COMPILER[C Compiler];
+        COMPILER -->|Uses| INCSDIR;
+        BUILD_TARGET -->|Result| MODULE_LINK(Compiled Kernel Object);
+    end
+
+    style MODULE fill:#ffc,stroke:#333,stroke-width:2px
+    style APFS_CORE fill:#ccf,stroke:#333,stroke-width:2px
+    style VFS_CORE fill:#ccf,stroke:#333,stroke-width:2px
+
+-------------------------------------------------
+File created. Please review the changes and make sure they are correct (correct indentation, no duplicate lines, etc). Edit the file if necessary or call `undo_edit` to revert changes.
+
+<terminal_status>
+Current directory: /home/granowski/Repositories/netbsd-src
+Scratch directory for temporary files (may be deleted after inactivity; do not keep deliverables here): /tmp/junie-session-261229-210726-1oei
+</terminal_status>

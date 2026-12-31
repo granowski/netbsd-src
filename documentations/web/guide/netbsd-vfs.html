@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NetBSD VFS Integration - APFS Guide</title>
+  <link rel="stylesheet" href="../style.css">
+</head>
+<body>
+  <header>
+    <h1>VFS Integration: Connecting APFS to the Kernel</h1>
+    <p>The NetBSD VFS layer provides a standardized interface that allows different filesystems (like APFS, ZFS, etc.) to be mounted and interacted with uniformly. This guide details the critical entry points and dispatch mechanisms that bridge general OS requests to the specific APFS metadata structures.</p>
+    <nav aria-label="Guide pages">
+      <ul>
+        <li><a href="index.html">Back to APFS Guide Home</a></li>
+        <li><a href="spaceman.html">Space Manager</a></li>
+        <li><a href="objects.html">Object Model</a></li>
+        <li><a href="write-path.html">Write Transactions</a></li>
+        <li><a href="bitmap.html">Bitmaps and Reservations</a></li>
+        <li><a href="checkpoint-ring.html">Checkpoint Ring</a></li>
+        <li><a href="spaceman-and-filesystem.md">Source Guide</a></li>
+      </ul>
+    </nav>
+  </header>
+  <main>
+    <h2>🛣️ The VFS Entry Points</h2>
+    <p>The VFS layer maps standard OS system calls (like `open()`, `read()`, `lstat()`) onto a set of virtual function pointers (`vfsops`). When a call arrives, the VFS dispatches the request to the `vfs_ops` table for the mounted filesystem (`apfs_vfsops`).</p>
+
+    <div class="mermaid">
+graph LR
+    A[User Application Call (read(), open(), etc.)] --> B{Kernel VFS Dispatch};
+    B --> C{Check Filesystem Type};
+    C -- APFS --> D[Call to apfs_vop_lookup/apfs_vop_read/etc.];
+    D --> E{Execution in apfs_vfsops.c};
+    E --> F[Call Internal APFS Routines];
+    F --> G(Uses apfs_tx_t & SM logic);
+    G --> H[Completes request via exit code/return value];
+    H --> I[Return to Application];
+    
+    style A fill:#f99,stroke:#333,stroke-width:2px
+    style B fill:#ccf,stroke:#333,stroke-width:2px
+    style D fill:#cfc,stroke:#333,stroke-width:2px
+    style G fill:#cfc,stroke:#333,stroke-width:2px
+    </div >
+
+    <h2>🎬 Key Lifecycle Functions</h2>
+    <p>Two functions are the gateway to the entire APFS state machine:</p>
+    
+    <h3>1. `apfs_mount()` (Initialization)</h3>
+    <p>This function is called when the system mounts the partition. It is responsible for:</p>
+    <ol>
+        <li>Reading the primary `nx_superblock_t` from the Volume Superblock.</li>
+        <li>Initializing the `apfs_vfsops` structure.</li>
+        <li>Reading the `apfs_superblock_t` to get the initial operational state.</li>
+        <li>Calling `apfs_load_integrity()` to check the checkpoint map and confirm consistency.</li>
+    </ol>
+
+    <h3>2. `apfs_root()` (Vnode Root)</h3>
+    <p>This is the entry point for path resolution. It takes the volume root's metadata and uses the inode structures (`j_inode_val_t`) to locate the directory records, providing the initial context for any file system operations that follow.</p>
+
+    <h2>🧩 The `vnodeop` Dispatch Table</h2>
+    <p>The VFS utilizes the `apfs_vnodeopv_descs[]` array to implement the full range of operations. Each function pointer in this table directs the VFS layer to the correct APFS handler (e.g., `apfs_vop_read`, `apfs_vop_write`), enforcing strict separation between the generic OS interface and the proprietary filesystem logic.</p>
+  </main>
+  <footer style="margin-top: 20px;">
+    <p>Source documentation: <a href="apfs_vfsops.c.md">VFS operational functions</a>, <a href="../../vnode.h">Standard Vnode structures</a>.</p>
+  </footer>
+</body>
+</html>

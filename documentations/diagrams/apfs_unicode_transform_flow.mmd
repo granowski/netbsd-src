@@ -1,0 +1,33 @@
+graph TD
+    subgraph Input Data
+        SRC[Input Bytes: const char *src] -->|Length| S_LEN(srclen);
+    end
+
+    subgraph Unicode Transformation Logic (apfs_unicode.c)
+        S_LEN -->|Process| U_DECODE(apfs_unicode_decode);
+        U_DECODE -->|Output Code Points| U_OUTPUT{uint32_t *out};
+        U_OUTPUT -->|Write to| OUTPUT_MEM(Output Memory Buffer);
+        
+        S_LEN -->|Unicode Code Point| U_APPEND(apfs_unicode_append_decomposed);
+        
+        U_APPEND -- Lookup --> D_T(apfs_unicode_decomposition_table);
+        U_APPEND -- Check --> T_MAP[Mapping: 0xAC00 - 0xD7A3];
+        
+        U_DECODE -->|Handles| U_APPEND;
+    end
+
+    subgraph Helper Functions
+        D_BIN[Binary Search Lookup] --> D_T;
+        T_BIN[Binary Search Lookup] --> T_MAP;
+    end
+
+    style SRC fill:#f9f,stroke:#333,stroke-width:2px
+    style D_T fill:#ffc,stroke:#333,stroke-width:1px
+    style T_MAP fill:#ffc,stroke:#333,stroke-width:1px
+    style OUTPUT_MEM fill:#cfc,stroke:#333,stroke-width:2px
+    style CORE_FLOW fill:#eee,stroke:#333,stroke-width:1px
+    
+    subgraph Data Flow Path
+        S_LEN --> U_DECODE;
+        U_DECODE --> U_OUTPUT;
+    end

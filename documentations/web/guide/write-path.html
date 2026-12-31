@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Write Transactions & Atomicity - APFS Guide</title>
+  <link rel="stylesheet" href="../style.css">
+</head>
+<body>
+  <header>
+    <h1>Transactional Guarantees: The Write Path</h1>
+    <p>APFS is an ACID-compliant file system. All structural changes (creating files, updating metadata, allocating blocks) must occur within a transaction to guarantee that the filesystem state never becomes inconsistent, even during power loss or crashes.</p>
+    <nav aria-label="Guide pages">
+      <ul>
+        <li><a href="index.html">Back to APFS Guide Home</a></li>
+        <li><a href="spaceman.html">Space Manager</a></li>
+        <li><a href="objects.html">Object Model</a></li>
+        <li><a href="spaceman-and-filesystem.md">Source Guide</a></li>
+      </ul>
+    </nav>
+  </header>
+  <main>
+    <h2>🔄 The Atomic Write Sequence (Transaction Lifecycle)</h2>
+    <p>The core workflow is orchestrated by the `apfs_tx_t` context. A transaction acts as a staging area—all changes happen here first, in memory, and are only written to the persistent container upon a successful commit.</p>
+
+    <div class="mermaid">
+sequenceDiagram
+    participant App as Application
+    participant VFS as VFS Layer
+    participant TX as apfs_tx_t Context
+    participant SM as Space Manager
+    participant Disk as Physical Disk
+    
+    App->>VFS: Request Write/Create (e.g., open/write/unlink)
+    VFS->>TX: apfs_tx_begin() (Acquire resources)
+    note right of TX: 1. Transaction starts: XID set, State=ACTIVE
+    
+    VFS->>TX: Perform operation (e.g., apfs_update_inode())
+    
+    alt Allocation Required
+        TX->>SM: apfs_tx_alloc_block()
+        SM->>SM: Check Bitmap & Free Queue
+        SM->>TX: Reserve Block (Update TX Bitmap/Free list)
+    end
+    
+    TX->>TX: Stage Metadata Changes (Copy-on-Write)
+    note over TX: Metadata nodes are written to transient, uncommitted pages.
+    
+    VFS->>TX: Signal Completion
+    
+    alt All Operations Successful
+        TX->>TX: apfs_tx_commit() (Commit sequence starts)
+        note right of TX: 2. Final writes: Update Superblocks, OMap, and SM pointers.
+        TX->>Disk: Write all dirty data/metadata (Flush/Journal)
+        Disk->>TX: Confirmation
+        note right of TX: 3. State: COMMITTED. Changes are now permanent.
+    else Failure Occurs
+        TX->>TX: apfs_tx_abort()
+        note right of TX: 4. Resources reserved are released, nothing is written to disk.
+    end
+    
+    VFS-->>App: Success/Error
+    
+    style App fill:#f99,stroke:#333,stroke-width:2px
+    style VFS fill:#ccf,stroke:#333,stroke-width:2px
+    style TX fill:#cfc,stroke:#333,stroke-width:2px
+    style SM fill:#ffc,stroke:#333,stroke-width:2px
+    style Disk fill:#eee,stroke:#333,stroke-width:2px
+    
+    </div >
+
+    <h2>⚙️ Internal Mechanics: The `apfs_tx_t` Context</h2>
+    <p>The `apfs_tx_t` structure is the heart of transactional safety. It is a temporary, in-memory object representing the intended state change. When a transaction is initiated, it copies essential state information (like the current OMap and Superblock) and begins tracking deviations.</p>
+    <h3>Key Components:</h3>
+    <ul style="list-style-type: disc;">
+        <li><strong class="term">`tx_mappings`</strong>: A list of required metadata structures (e.g., the root directory inode). These are tracked using the Object ID, ensuring that the old version is preserved until the new version is safely written.</li>
+        <li><strong class="term">`tx_frees`</strong>: A list of free spans that *should* be returned to the global pool upon commit, but are reserved temporarily during the transaction.</li>
+        <li><strong class="term">`tx_checkpoint_xid_snapshot`</strong>: This records the version of the checkpoint map *before* the transaction. The commit process ensures the new checkpoint map points to all successfully written objects.</li>
+    </ul>
+    
+    <h2>⚡ Copy-on-Write (CoW) Principle</h2>
+    <p>When modifying any object, APFS never overwrites the existing data directly. Instead, it performs Copy-on-Write:</p>
+    <ol>
+        <li>A new block is allocated for the modified data.</li>
+        <li>The content from the original block is copied to the new block.</li>
+        <li>The desired changes are applied to the copy.</li>
+        <li>The pointer (in the parent Object Map or parent inode) is updated to point to the *new* block.</li>
+        <li>The original block remains valid, but the system must track that it is now unreachable by live metadata, allowing it to be marked as free.</li>
+    </ol>
+  </main>
+  <footer style="margin-top: 20px;">
+    <p>Source documentation: <a href="../../apfs_tx_t.h">Detailed transaction struct layout</a> and <a href="../apfs_subr.c.md">Routine implementation details</a>.</p>
+  </footer>
+</body>
+</html>

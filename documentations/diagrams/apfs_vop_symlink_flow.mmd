@@ -1,0 +1,21 @@
+### Function: apfs_vop_symlink (Vnode Symlink Operation)
+
+#### 1. Flowchart (Conceptual Flow)
+*   **Trigger**: Kernel VFS calls `symlink` to create a symbolic link from a source path to a destination path.
+*   **Path**: `vfs_symlink` $\rightarrow$ `apfs_vnodeop_symlink` $\rightarrow$ Link Object Creation.
+*   **Core Action**: Creates a special type of Vnode object whose metadata field (`link_target`) stores the path string of the target Vnode, rather than storing actual content.
+
+#### 2. Swimlane Diagram (Responsibility)
+*   **Swimlanes**:
+    *   **Kernel VFS**: Provides source and destination paths, and link flags.
+    *   **APFS Subsystem**: Validates the source path's existence and checks for naming conflicts in the parent directory.
+    *   **Core Metadata**: Creates the special link object record. It **does not** verify the target's existence at this time; it only records the path string.
+*   **Goal**: Isolate the distinction between creating content (like `mkdir`) and creating a pointer (like `symlink`).
+
+#### 3. Finite Automata Description (State Transitions)
+*   **States**: {Link Request Received, Target Path Validated, Space Reserved, Link Created, Success/Failure}.
+*   **Transitions**: The transition is generally simple: a successful transition results in a distinct Vnode object type being recorded in the Directory Object Map.
+
+---
+
+I will generate the Mermaid syntax diagram, `apfs_vop_symlink_flow.mmd`, containing these three views, and place it in `documentations/diagrams/`. Please confirm the next major function group (e.g., `apfs_vop_mkdir` or `apfs_vop_remove`).

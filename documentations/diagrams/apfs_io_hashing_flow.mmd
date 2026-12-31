@@ -1,0 +1,30 @@
+graph TD
+    subgraph I/O and Hashing Operations
+        A[Input Data Buffer] -->|Data| B(apfs_hash_data);
+        B -->|Returns Hash Digest| C{Digest: SHA256/512/384};
+        
+        D[Input Block Address] --> E(apfs_bread);
+        E -->|Reads Block| F(Kernel Buffer Pointer - bpp);
+        
+        G[Data Buffer] --> H(apfs_fletcher64);
+        H -->|Calculates Residues| I{64-bit Checksum};
+        
+        A_VFS_OPS(VFS Vnode Handlers) -->|Calls| B;
+        APFS_VFSOP_LOAD(apfs_load_integrity);
+        APFS_VFSOP_LOAD -->|Needs Validation| C;
+        APFS_VFSOP_LOAD -->|Reads Block| E;
+    end
+
+    subgraph Data Flow Cycle
+        Start[Operation Start] -->|Select Hash| B;
+        Start -->|Need Block Read| E;
+        Start -->|Need Checksum| H;
+        E -->|Result| CORE[APFS Core Metadata State];
+        B -->|Result| CORE;
+        H -->|Result| CORE;
+    end
+
+    style A fill:#f9f,stroke:#333,stroke-width:2px
+    style D fill:#f9f,stroke:#333,stroke-width:2px
+    style G fill:#f9f,stroke:#333,stroke-width:2px
+    style CORE fill:#ccf,stroke:#333,stroke-width:2px

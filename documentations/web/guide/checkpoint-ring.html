@@ -1,25 +1,74 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Checkpoint ring</title>
+  <title>Checkpoint Ring - APFS Guide</title>
   <link rel="stylesheet" href="../style.css">
 </head>
 <body>
   <header>
-    <h1>Checkpoint ring</h1>
-    <p>How the driver stores checkpoints and why ring reuse depends on the free queue.</p>
+    <h1>Checkpoint Ring Management</h1>
+    <p>The Checkpoint Ring is a critical structure that ensures system resilience. It acts as a historical record of metadata state, allowing the system to determine the last known consistent state of the volume after a crash or unmount.</p>
+    <nav aria-label="Guide pages">
+      <ul>
+        <li><a href="index.html">Back to APFS Guide Home</a></li>
+        <li><a href="spaceman.html">Space Manager</a></li>
+        <li><a href="objects.html">Object Model</a></li>
+        <li><a href="write-path.html">Write Transactions</a></li>
+        <li><a href="spaceman-and-filesystem.md">Source Guide</a></li>
+      </ul>
+    </nav>
   </header>
   <main>
-    <h2>What the ring is</h2>
-    <p>The ring is a fixed run of blocks in the container. Each commit writes a checkpoint map and a container superblock copy into the next free slots. The newest valid superblock names the current checkpoint.</p>
-    <img src="images/checkpoint-ring.svg" alt="Checkpoint ring inside the APFS container" width="640">
-    <h2>Reuse rule</h2>
-    <p>The write position moves forward and wraps. A slot may be overwritten only when its XID is older than the oldest XID still referenced by the free queue. Until ring reclaim is implemented, the commit returns ENOSPC instead of overlapping the previous valid checkpoint.</p>
+    <h2>🔄 The Purpose: Achieving Atomicity across Reboots</h2>
+    <p>When a system crashes, the last committed transaction might be incomplete. The Checkpoint Ring provides a sequence of valid, consistent checkpoints (`apfs_checkpoint_map`) that the system can roll back to. It guarantees that the volume is restored to a known, working state.</p>
+
+    <div class="mermaid">
+sequenceDiagram
+    participant Host as System Boot
+    participant VFS as VFS Layer
+    participant CR as Checkpoint Ring
+    participant SM as Space Manager
+    
+    Host->>VFS: Mount Volume
+    VFS->>CR: Read latest checkpoint data
+    note right of CR: Checkpoint identifies the last consistent XID and block allocations.
+    
+    alt Checkpoint Found
+        CR->>VFS: Provides consistent state anchor
+        VFS->>SM: Initialize Space Manager based on Checkpoint
+        SM->>SM: Validate current block usage against historical state.
+    else No Checkpoint Found
+        CR->>VFS: Trigger fallback mechanism (e.g., read older, less reliable records)
+    end
+    
+    VFS-->>Host: Volume Mounted and Operational
+    
+    style Host fill:#9cf,stroke:#333,stroke-width:2px
+    style VFS fill:#ccf,stroke:#333,stroke-width:2px
+    style CR fill:#ffc,stroke:#333,stroke-width:2px
+    style SM fill:#cfc,stroke:#333,stroke-width:2px
+    </div >
+
+    <h2>🧱 Data Objects Involved</h2>
+    <p>The Checkpoint Ring relies heavily on three linked objects:</p>
+    <ul style="list-style-type: disc;">
+        <li><strong class="term">`apfs_superblock_t`:</strong> Contains the pointers (OIDs) to the latest checkpoint map and the root B-Tree.</li>
+        <li><strong class="term">`apfs_checkpoint_map`:</strong> This object points to specific, committed metadata records (e.g., the OMap state or the file allocation map) that were valid at the time of the checkpoint.</li>
+        <li><strong class="term">`apfs_obj_phys_t`:</strong> Every object in the ring must conform to this header, guaranteeing its identity and versioning (`o_xid`).</li>
+    </ul>
+
+    <h2>⚡ The Commitment Process</h2>
+    <p>The commit process for a checkpoint involves multiple steps, all of which are recorded in the `apfs_tx_t` context:</p>
+    <ol>
+        <li><strong>Update Metadata:</strong> All modified metadata objects are written to their new physical blocks, and the pointers are updated.</li>
+        <li><strong>Write Checkpoint Map:</strong> A new `apfs_checkpoint_map` record is written, pointing to the stable locations of the updated objects.</li>
+        <li><strong>Update Superblock:</strong> Finally, the volume superblock is updated to point to the *new* checkpoint map's OID and XID. This single update makes the entire state durable and visible.</li>
+    </ol>
   </main>
-  <footer>
-    <p><a href="index.html">Back to the guide index</a></p>
+  <footer style="margin-top: 20px;">
+    <p>Source documentation: <a href="../../apfs_subr.c">Core subroutine logic</a> and <a href="apfs.h">Structural definitions</a>.</p>
   </footer>
 </body>
 </html>

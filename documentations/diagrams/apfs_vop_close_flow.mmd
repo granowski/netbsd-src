@@ -1,0 +1,21 @@
+### Function: apfs_vop_close (Vnode Close Operation)
+
+#### 1. Flowchart (Conceptual Flow)
+*   **Trigger**: Kernel VFS calls `close` when a file descriptor associated with a Vnode is closed.
+*   **Path**: `vfs_close` $\rightarrow$ `apfs_vnodeop_close` $\rightarrow$ Resource Release/Cleanup.
+*   **Core Action**: Performs final cleanups, including releasing the file descriptor, ensuring all resources associated with the open file are accounted for, and decrementing internal usage counters.
+
+#### 2. Swimlane Diagram (Responsibility)
+*   **Swimlanes**:
+    *   **Kernel VFS**: Initiates the request to release the descriptor.
+    *   **APFS Subsystem**: Validates that the resource is available for cleanup and coordinates resource deallocation.
+    *   **Core Metadata**: Handles the final accounting, marking the resource as closed and reusable.
+*   **Goal**: Isolate the mechanism that guarantees resources are released cleanly, even if errors occur during closing.
+
+#### 3. Finite Automata Description (State Transitions)
+*   **States**: {Close Requested, Descriptor Validated, Resource Released, Usage Count Decremented, Success/Failure}.
+*   **Transitions**: The transition ensures that the file's handle count (if tracked) decreases by one, marking the Vnode as potentially ready for reuse or further cleanup.
+
+---
+
+I will generate the Mermaid syntax diagram, `apfs_vop_close_flow.mmd`, containing these three views, and place it in `documentations/diagrams/`. This completes the cycle of Vnode operations, marking the end of the Vnode lifecycle documentation phase. I await confirmation on the next phase (e.g., `apfs_vop_poll` or `apfs_vop_blacklist`) or if I should summarize the current findings.

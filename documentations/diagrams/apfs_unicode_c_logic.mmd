@@ -1,0 +1,45 @@
+graph TD
+    subgraph Input Data
+        SRC["Input Bytes: const char *src"] -->|Length| S_LEN(srclen);
+    end
+
+    subgraph Unicode Decoding and Decomposition (apfs_unicode.c)
+        S_LEN -->|Process| U_DECODE(apfs_unicode_decode);
+        U_DECODE -->|Output Code Points| U_OUTPUT{uint32_t *out};
+        U_OUTPUT -->|Write to| OUTPUT_MEM(Output Memory Buffer);
+        
+        S_LEN -->|Code Point/Mapping| U_APPEND(apfs_unicode_append_decomposed);
+        
+        U_APPEND -- Lookup --> D_T("apfs_unicode_decomposition_table");
+        U_APPEND -- Check --> T_MAP["Mapping: 0xAC00 - 0xD7A3"];
+        
+        U_DECODE -->|Uses| U_APPEND;
+    end
+
+    subgraph Helper Logic
+        D_BIN[Binary Search Lookup] --> D_T;
+        T_BIN[Binary Search Lookup] --> T_MAP;
+    end
+
+    subgraph Data Flow Path
+        S_LEN --> U_DECODE;
+        U_DECODE --> U_OUTPUT;
+    end
+
+    style SRC fill:#f9f,stroke:#333,stroke-width:2px
+    style D_T fill:#ffc,stroke:#333,stroke-width:1px
+    style T_MAP fill:#ffc,stroke:#333,stroke-width:1px
+    style OUTPUT_MEM fill:#cfc,stroke:#333,stroke-width:2px
+    style CORE_FLOW fill:#eee,stroke:#333,stroke-width:1px
+    
+    subgraph Implementation Detail
+        U_DECODE -->|Calls| U_APPEND;
+    end
+
+-------------------------------------------------
+File created. Please review the changes and make sure they are correct (correct indentation, no duplicate lines, etc). Edit the file if necessary or call `undo_edit` to revert changes.
+
+<terminal_status>
+Current directory: /home/granowski/Repositories/netbsd-src
+Scratch directory for temporary files (may be deleted after inactivity; do not keep deliverables here): /tmp/junie-session-261229-210726-1oei
+</terminal_status>
