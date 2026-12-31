@@ -4574,6 +4574,8 @@ recalculate_checksum(void *block, uint32_t block_size)
     memcpy(obj->o_cksum, &cksum, sizeof(cksum));
 }
 
+static const char *synthetic_fixture;
+
 static int
 run_synthetic_test(void (*modify_fn)(uint8_t *buf, size_t size, struct apfsmount *amp))
 {
@@ -4581,20 +4583,36 @@ run_synthetic_test(void (*modify_fn)(uint8_t *buf, size_t size, struct apfsmount
     int error;
 
     /* Base synthetic buffer cloned from fresh 50M image */
-    int fd = open("/tmp/apfs_test_images/fresh_50m.dmg", O_RDONLY);
+    int fd = open(synthetic_fixture, O_RDONLY | O_NONBLOCK);
     if (fd < 0)
         return -1;
     struct stat st;
-    fstat(fd, &st);
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < (off_t)sizeof(nx_superblock_t)) {
+        if (close(fd) != 0)
+            perror("close fixture");
+        return -1;
+    }
     synthetic_buffer_size = st.st_size;
     synthetic_buffer = malloc(synthetic_buffer_size);
+    if (synthetic_buffer == NULL) {
+        if (close(fd) != 0)
+            perror("close fixture");
+        return -1;
+    }
     if (pread(fd, synthetic_buffer, synthetic_buffer_size, 0) != (ssize_t)synthetic_buffer_size) {
-        close(fd);
+        if (close(fd) != 0)
+            perror("close fixture");
         free(synthetic_buffer);
         synthetic_buffer = NULL;
         return -1;
     }
-    close(fd);
+    if (close(fd) != 0) {
+        perror("close fixture");
+        free(synthetic_buffer);
+        synthetic_buffer = NULL;
+        return -1;
+    }
 
     memset(&amp, 0, sizeof(amp));
     amp.am_block_size = 4096;
@@ -7118,6 +7136,7 @@ main(int argc, char **argv)
 {
     struct apfsmount amp;
     int error;
+    struct stat fixture_stat;
 
     if (argc == 3 && strcmp(argv[1], "--write-image") == 0) {
         printf("=== Writing APFS image %s ===\n", argv[2]);
@@ -7126,7 +7145,7 @@ main(int argc, char **argv)
         return 0;
     }
 
-    if (argc > 1) {
+    if (argc == 2 && argv[1][0] != '-') {
         printf("=== Testing Space Manager on %s ===\n", argv[1]);
         error = init_mount(argv[1], &amp);
         if (error != 0) {
@@ -7150,6 +7169,28 @@ main(int argc, char **argv)
         return 0;
     }
 
+    if (argc != 3 || strcmp(argv[1], "--fixture") != 0 || argv[2][0] != '/') {
+        fprintf(stderr, "Usage: %s --fixture /absolute/path/to/fresh-image\n", argv[0]);
+        return 2;
+    }
+    synthetic_fixture = argv[2];
+    if (stat(synthetic_fixture, &fixture_stat) != 0 ||
+        !S_ISREG(fixture_stat.st_mode) ||
+        fixture_stat.st_size < (off_t)sizeof(nx_superblock_t)) {
+        fprintf(stderr, "Fixture is missing or not a usable regular file: %s\n", synthetic_fixture);
+        return 1;
+    }
+    error = init_mount(synthetic_fixture, &amp);
+    if (error != 0) {
+        fprintf(stderr, "Cannot open fixture %s (error %d)\n", synthetic_fixture, error);
+        return 1;
+    }
+    error = apfs_validate_spaceman(&amp);
+    cleanup_mount(&amp);
+    if (error != 0) {
+        fprintf(stderr, "Invalid fixture %s (error %d)\n", synthetic_fixture, error);
+        return 1;
+    }
     printf("=== Running Comprehensive APFS Space Manager Test Suite ===\n");
 
     /* 0. Unit Tests for Exclusion Range Helpers */
@@ -7158,16 +7199,9 @@ main(int argc, char **argv)
     printf("PASS: Exclusion range calculation and candidate safety filter verified\n");
 
     /* 1. Real Image Tests */
-    const char *test_images[] = {
-        "/tmp/apfs_test_images/fresh_50m.dmg",
-        "/tmp/apfs_test_images/populated_100m.dmg",
-        "/tmp/apfs_test_images/deleted_120m.dmg",
-        "/tmp/apfs_test_images/multichunk_300m.dmg"
-    };
+    const char *test_images[] = { synthetic_fixture };
 
     for (size_t i = 0; i < sizeof(test_images)/sizeof(test_images[0]); i++) {
-        if (access(test_images[i], F_OK) != 0)
-            continue;
         printf("\n--- Test Case: Real APFS Image (%s) ---\n", test_images[i]);
         error = init_mount(test_images[i], &amp);
         assert(error == 0);
@@ -7239,8 +7273,6 @@ main(int argc, char **argv)
 
     /* 12. Milestone 3: In-Memory Reservation & Allocation Tests */
     for (size_t i = 0; i < sizeof(test_images)/sizeof(test_images[0]); i++) {
-        if (access(test_images[i], F_OK) != 0)
-            continue;
         printf("\n--- Test Case: Sequential & Multi-Block Span Reservation (%s) ---\n", test_images[i]);
         test_sequential_batch_allocation(test_images[i]);
         printf("PASS: Sequential and multi-block span reservation verified\n");
@@ -7258,7 +7290,7 @@ main(int argc, char **argv)
         printf("PASS: Block free and allocator wrapper stubs verified\n");
     }
 
-    if (access(test_images[0], F_OK) == 0) {
+    {
         printf("\n--- Test Case: Out-of-Space (ENOSPC) Capacity Exhaustion ---\n");
         test_enospc_exhaustion(test_images[0]);
         printf("PASS: Out-of-space exhaustion and recovery verified cleanly\n");
@@ -7266,8 +7298,6 @@ main(int argc, char **argv)
 
     /* 13. Milestone 4: Transaction & Copy-on-Write Tests */
     for (size_t i = 0; i < sizeof(test_images)/sizeof(test_images[0]); i++) {
-        if (access(test_images[i], F_OK) != 0)
-            continue;
         printf("\n--- Test Case: Transaction Lifecycle & COW Block Allocation (%s) ---\n", test_images[i]);
         test_tx_lifecycle_and_cow_alloc(test_images[i]);
         printf("PASS: Transaction lifecycle and COW block allocation verified\n");
@@ -7287,8 +7317,6 @@ main(int argc, char **argv)
 
     /* 14. Milestone 5: Space Manager Transactional Updates & Bitmap COW */
     for (size_t i = 0; i < sizeof(test_images)/sizeof(test_images[0]); i++) {
-        if (access(test_images[i], F_OK) != 0)
-            continue;
         printf("\n--- Test Case: Space Manager COW & Bitmap Commit (%s) ---\n", test_images[i]);
         test_tx_spaceman_cow_and_bitmap_commit(test_images[i]);
         printf("PASS: Space Manager COW and allocation bitmap commit verified\n");
@@ -7296,8 +7324,6 @@ main(int argc, char **argv)
 
     /* 14b. Regression: free-queue root oid is mapped and written in the same commit */
     for (size_t i = 0; i < sizeof(test_images)/sizeof(test_images[0]); i++) {
-        if (access(test_images[i], F_OK) != 0)
-            continue;
         printf("\n--- Test Case: Free Queue Root OID Mapped And Written (%s) ---\n", test_images[i]);
         test_free_queue_root_oid_is_mapped_and_written(test_images[i]);
         printf("PASS: Free-queue oid resolves to a written, valid root\n");
@@ -7305,8 +7331,6 @@ main(int argc, char **argv)
 
     /* 15. Milestone 6: B-Tree COW Insertion & Sorted Search */
     for (size_t i = 0; i < sizeof(test_images)/sizeof(test_images[0]); i++) {
-        if (access(test_images[i], F_OK) != 0)
-            continue;
         printf("\n--- Test Case: B-Tree COW Insertion & Search (%s) ---\n", test_images[i]);
         test_btree_cow_insert_and_search(test_images[i]);
         printf("PASS: B-Tree Copy-on-Write insertion and sorted traversal verified\n");
@@ -7314,8 +7338,6 @@ main(int argc, char **argv)
 
     /* 16. Milestone 7: Filesystem File Creation & Extent Writes */
     for (size_t i = 0; i < sizeof(test_images)/sizeof(test_images[0]); i++) {
-        if (access(test_images[i], F_OK) != 0)
-            continue;
         printf("\n--- Test Case: File Creation & Extent Writes (%s) ---\n", test_images[i]);
         test_file_creation_and_extent_writes(test_images[i]);
         printf("PASS: File creation and extent allocation verified\n");
@@ -7323,8 +7345,6 @@ main(int argc, char **argv)
 
     /* 17. Milestone 8: B-Tree Deletion, Directory Lifecycle, Unlink, & Truncate */
     for (size_t i = 0; i < sizeof(test_images)/sizeof(test_images[0]); i++) {
-        if (access(test_images[i], F_OK) != 0)
-            continue;
         printf("\n--- Test Case: B-Tree Removal & Node Compaction (%s) ---\n", test_images[i]);
         test_btree_removal_and_lifecycle(test_images[i]);
         printf("PASS: B-Tree record removal and Table of Contents compaction verified\n");
@@ -7342,8 +7362,6 @@ main(int argc, char **argv)
      * (test_durability_stress_and_crash_recovery) is skipped here: its harness copy of
      * the B-tree insert path fails at cycle 23 with ENOENT, and it is not a kernel check. */
     for (size_t i = 0; i < sizeof(test_images)/sizeof(test_images[0]); i++) {
-        if (access(test_images[i], F_OK) != 0)
-            continue;
         printf("\n--- Test Case: Crash Injection At Each Commit Phase (%s) ---\n", test_images[i]);
         test_crash_each_commit_phase(test_images[i]);
         printf("PASS: Each commit phase failure rolls back to the previous checkpoint\n");
@@ -7351,8 +7369,6 @@ main(int argc, char **argv)
 
     /* 19. B-Tree Node Splitting & Elevation */
     for (size_t i = 0; i < sizeof(test_images)/sizeof(test_images[0]); i++) {
-        if (access(test_images[i], F_OK) != 0)
-            continue;
         printf("\n--- Test Case: B-Tree Node Splitting & Elevation (%s) ---\n", test_images[i]);
         test_btree_node_split_and_elevation(test_images[i]);
         printf("PASS: B-Tree node splitting and root elevation verified with 250 records\n");
@@ -7360,8 +7376,6 @@ main(int argc, char **argv)
 
     /* 20. Multi-Block File Writes & Extent Allocations */
     for (size_t i = 0; i < sizeof(test_images)/sizeof(test_images[0]); i++) {
-        if (access(test_images[i], F_OK) != 0)
-            continue;
         printf("\n--- Test Case: Multi-Block File Writes (%s) ---\n", test_images[i]);
         test_multiblock_file_writes(test_images[i]);
         printf("PASS: Multi-block file writes across 16 contiguous extents verified\n");
@@ -7369,8 +7383,6 @@ main(int argc, char **argv)
 
     /* 21. File Overwriting & Truncation */
     for (size_t i = 0; i < sizeof(test_images)/sizeof(test_images[0]); i++) {
-        if (access(test_images[i], F_OK) != 0)
-            continue;
         printf("\n--- Test Case: File Overwriting & Truncation (%s) ---\n", test_images[i]);
         test_file_overwrite_and_truncation(test_images[i]);
         printf("PASS: Extent overwriting, delayed-free tracking, and truncation verified\n");
@@ -7378,8 +7390,6 @@ main(int argc, char **argv)
 
     /* 22. Atomic Rename & Symbolic Links */
     for (size_t i = 0; i < sizeof(test_images)/sizeof(test_images[0]); i++) {
-        if (access(test_images[i], F_OK) != 0)
-            continue;
         printf("\n--- Test Case: Atomic Rename & Symbolic Links (%s) ---\n", test_images[i]);
         test_atomic_rename_and_symlinks(test_images[i]);
         printf("PASS: Fast symbolic links and cross-directory atomic rename verified\n");
@@ -7387,8 +7397,6 @@ main(int argc, char **argv)
 
     /* 23. VOP_CREATE and vn_open Semantics */
     for (size_t i = 0; i < sizeof(test_images)/sizeof(test_images[0]); i++) {
-        if (access(test_images[i], F_OK) != 0)
-            continue;
         printf("\n--- Test Case: VOP_CREATE and vn_open Semantics (%s) ---\n", test_images[i]);
         test_vn_open_and_vop_create_semantics(test_images[i], false);
         printf("PASS: VOP_CREATE file creation and directory entry insertion verified\n");
@@ -7396,8 +7404,6 @@ main(int argc, char **argv)
 
     /* 24. Virtual B-Tree Modification Leaves Parent Index Intact */
     for (size_t i = 0; i < sizeof(test_images)/sizeof(test_images[0]); i++) {
-        if (access(test_images[i], F_OK) != 0)
-            continue;
         printf("\n--- Test Case: Virtual B-Tree Parent Index Node Invariance (%s) ---\n", test_images[i]);
         test_virtual_btree_modification_leaves_parent_intact(test_images[i]);
         printf("PASS: Virtual B-Tree leaf mutation leaves parent index node unmodified and updates OMap\n");

@@ -810,7 +810,7 @@ int  apfs_resv_init(struct apfsmount *);
 void apfs_resv_destroy(struct apfsmount *);
 int  apfs_resv_alloc(struct apfsmount *, apfs_resv_tx_t *, uint64_t, apfs_paddr_t *);
 void apfs_resv_abort(struct apfsmount *, apfs_resv_tx_t *);
-void apfs_resv_free(struct apfsmount *, apfs_paddr_t, uint64_t);
+int  apfs_resv_free(struct apfsmount *, apfs_paddr_t, uint64_t);
 bool apfs_resv_is_reserved(struct apfsmount *, uint64_t, uint64_t);
 int  apfs_alloc_block(struct apfsmount *, apfs_paddr_t *);
 int  apfs_free_block(struct apfsmount *, apfs_paddr_t);

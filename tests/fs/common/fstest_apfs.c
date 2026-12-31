@@ -4,6 +4,8 @@
 #include <sys/stat.h>
 
 #include <atf-c.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +25,69 @@ struct apfstestargs {
 	char ta_imgpath[MAXPATHLEN];
 };
 
+static int
+apfs_copy_fixture(const char *source, const char *image)
+{
+	char buffer[65536];
+	struct stat st;
+	ssize_t n, written, offset;
+	int in, out, error = 0;
+
+	in = open(source, O_RDONLY | O_NONBLOCK);
+	if (in == -1)
+		return -1;
+	if (fstat(in, &st) == -1)
+		error = errno;
+	else if (!S_ISREG(st.st_mode))
+		error = EINVAL;
+	if (error != 0) {
+		if (close(in) == -1)
+			fprintf(stderr, "close fixture: %s\n", strerror(errno));
+		errno = error;
+		return -1;
+	}
+	out = open(image, O_WRONLY | O_CREAT | O_EXCL, 0600);
+	if (out == -1) {
+		error = errno;
+		if (close(in) == -1)
+			fprintf(stderr, "close fixture: %s\n", strerror(errno));
+		errno = error;
+		return -1;
+	}
+	while ((n = read(in, buffer, sizeof(buffer))) > 0) {
+		for (offset = 0; offset < n; offset += written) {
+			written = write(out, buffer + offset, (size_t)(n - offset));
+			if (written <= 0) {
+				error = written == 0 ? EIO : errno;
+				break;
+			}
+		}
+		if (error != 0)
+			break;
+	}
+	if (n == -1 && error == 0)
+		error = errno;
+	if (close(in) == -1) {
+		if (error == 0)
+			error = errno;
+		else
+			fprintf(stderr, "close fixture: %s\n", strerror(errno));
+	}
+	if (close(out) == -1) {
+		if (error == 0)
+			error = errno;
+		else
+			fprintf(stderr, "close %s: %s\n", image, strerror(errno));
+	}
+	if (error != 0) {
+		if (unlink(image) == -1)
+			fprintf(stderr, "unlink %s: %s\n", image, strerror(errno));
+		errno = error;
+		return -1;
+	}
+	return 0;
+}
+
 int
 apfs_fstest_newfs(const atf_tc_t *tc, void **buf, const char *image,
     off_t size, void *fspriv)
@@ -30,20 +95,18 @@ apfs_fstest_newfs(const atf_tc_t *tc, void **buf, const char *image,
 	int res;
 	static unsigned int num = 0;
 	struct apfstestargs *args;
+	const char *fixture;
 
-	/* If test image exists (e.g. /tmp/apfs_test_images/fresh_50m.dmg), copy it */
-	if (access("/tmp/apfs_test_images/fresh_50m.dmg", F_OK) == 0) {
-		char cmd[1024];
-		snprintf(cmd, sizeof(cmd), "cp /tmp/apfs_test_images/fresh_50m.dmg %s", image);
-		res = system(cmd);
-		if (res != 0)
-			return res;
-	} else {
-		char cmd[1024];
-		snprintf(cmd, sizeof(cmd), "python3 tests/fs/apfs/generate_test_images.py /tmp/apfs_test_images && cp /tmp/apfs_test_images/fresh_50m.dmg %s", image);
-		res = system(cmd);
-		if (res != 0)
-			return res;
+	fixture = getenv("APFS_TEST_IMAGE");
+	if (fixture == NULL || fixture[0] != '/') {
+		fprintf(stderr, "Set APFS_TEST_IMAGE to an absolute path to a readable APFS fixture\n");
+		errno = EINVAL;
+		return -1;
+	}
+	if (apfs_copy_fixture(fixture, image) != 0) {
+		fprintf(stderr, "Cannot copy APFS fixture %s to %s: %s\n",
+		    fixture, image, strerror(errno));
+		return -1;
 	}
 
 	res = rump_init();

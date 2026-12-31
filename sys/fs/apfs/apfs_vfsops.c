@@ -703,28 +703,12 @@ apfs_statvfs(struct mount *mp, struct statvfs *sbp)
 	return 0;
 }
 
-int
-apfs_vfsops_sync(struct mount *mp, int waitfor, kauth_cred_t cred)
+/* APFS_SPILL_DRAIN_BEGIN */
+static int
+apfs_spill_drain(struct apfsmount *amp, bool has_pending)
 {
-	struct apfsmount *amp = mp->mnt_data;
-	int error = 0;
-
-	if (amp == NULL)
-		return 0;
-
-	if (mp->mnt_flag & MNT_RDONLY)
-		return 0;
-
-	mutex_enter(&amp->am_resv_pool.rp_lock);
-	bool has_pending = (amp->am_resv_pool.rp_total_reserved > 0);
-	mutex_exit(&amp->am_resv_pool.rp_lock);
-
-	/*
-	 * Frees that did not fit in one commit's free-queue tree wait in the
-	 * mount's spill list. Keep committing until they are all written, so
-	 * an unmount never leaves blocks that no queue refers to.
-	 */
 	uint32_t spilled = apfs_free_pending(amp);
+	int error = 0;
 
 	if (has_pending || spilled > 0) {
 		for (;;) {
@@ -750,6 +734,32 @@ apfs_vfsops_sync(struct mount *mp, int waitfor, kauth_cred_t cred)
 			spilled = left;
 		}
 	}
+	return error;
+}
+/* APFS_SPILL_DRAIN_END */
+
+int
+apfs_vfsops_sync(struct mount *mp, int waitfor, kauth_cred_t cred)
+{
+	struct apfsmount *amp = mp->mnt_data;
+	int error = 0;
+
+	if (amp == NULL)
+		return 0;
+
+	if (mp->mnt_flag & MNT_RDONLY)
+		return 0;
+
+	mutex_enter(&amp->am_resv_pool.rp_lock);
+	bool has_pending = (amp->am_resv_pool.rp_total_reserved > 0);
+	mutex_exit(&amp->am_resv_pool.rp_lock);
+
+	/*
+	 * Frees that did not fit in one commit's free-queue tree wait in the
+	 * mount's spill list. Keep committing until they are all written, so
+	 * an unmount never leaves blocks that no queue refers to.
+	 */
+	error = apfs_spill_drain(amp, has_pending);
 
 	if (amp->am_devvp != NULL) {
 		vn_lock(amp->am_devvp, LK_EXCLUSIVE | LK_RETRY);

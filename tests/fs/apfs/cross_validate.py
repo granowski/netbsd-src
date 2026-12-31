@@ -7,16 +7,16 @@ Compares C-based kernel decoder outputs against the independent Python reference
 import os
 import sys
 import subprocess
-import json
 import re
 import hashlib
+import argparse
 
 sys.path.insert(0, os.path.dirname(__file__))
 from ref_spaceman import APFSReferenceParser
 
-def run_cmd(cmd):
-    res = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    return res.returncode, res.stdout, res.stderr
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
 
 def parse_c_output(stdout: str) -> dict:
     info = {}
@@ -52,7 +52,7 @@ def parse_c_output(stdout: str) -> dict:
                 info["candidate_free_block"] = (int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4)))
     return info
 
-def cross_validate_image(image_path: str):
+def cross_validate_image(image_path: str, decoder: str):
     print(f"\n=======================================================")
     print(f"Cross-Validating Image: {image_path}")
     print(f"=======================================================")
@@ -63,7 +63,8 @@ def cross_validate_image(image_path: str):
     ref_parser.close()
 
     # 2. C Kernel Decoder
-    rc, c_out, c_err = run_cmd(f"/tmp/t_spaceman '{image_path}'")
+    result = subprocess.run([decoder, image_path], capture_output=True, text=True)
+    rc, c_out, c_err = result.returncode, result.stdout, result.stderr
     if rc != 0:
         raise RuntimeError(f"C decoder failed with exit code {rc}:\n{c_out}\n{c_err}")
 
@@ -71,19 +72,16 @@ def cross_validate_image(image_path: str):
 
     # 3. Assertions and comparisons
     print("Checking Container Superblock and Geometry:")
-    assert ref_res["block_size"] == c_res["block_size"], f"Block size mismatch: {ref_res['block_size']} vs {c_res['block_size']}"
-    assert ref_res["block_count"] == c_res["block_count"], f"Block count mismatch: {ref_res['block_count']} vs {c_res['block_count']}"
-    assert ref_res["spaceman_oid"] == c_res["spaceman_oid"], f"Spaceman OID mismatch: {ref_res['spaceman_oid']:#x} vs {c_res['spaceman_oid']:#x}"
-    assert ref_res["blocks_per_chunk"] == c_res["blocks_per_chunk"], f"Blocks per chunk mismatch"
-    assert ref_res["chunks_per_cib"] == c_res["chunks_per_cib"], f"Chunks per CIB mismatch"
-    assert ref_res["cib_count"] == c_res["cib_count"], f"CIB count mismatch"
-    assert ref_res["chunk_count"] == c_res["chunk_count"], f"Chunk count mismatch"
+    for key in ("block_size", "block_count", "spaceman_oid", "blocks_per_chunk",
+                "chunks_per_cib", "cib_count", "chunk_count"):
+        require(ref_res[key] == c_res[key],
+                f"{key} mismatch: {ref_res[key]} vs {c_res[key]}")
     print(f"  ✓ Geometry matched: block_size={c_res['block_size']}, blocks={c_res['block_count']}, chunks={c_res['chunk_count']}, CIBs={c_res['cib_count']}")
 
     print("Checking Free Block Totals and Polarity:")
-    assert ref_res["total_validated_free"] == c_res["total_validated_free"], f"Free count mismatch: {ref_res['total_validated_free']} vs {c_res['total_validated_free']}"
-    assert ref_res["device_free_count"] == c_res["total_validated_free"], f"Device free count mismatch"
-    assert ref_res["polarity"] == c_res["polarity"], f"Polarity mismatch: {ref_res['polarity']} vs {c_res['polarity']}"
+    require(ref_res["total_validated_free"] == c_res["total_validated_free"], "Free count mismatch")
+    require(ref_res["device_free_count"] == c_res["total_validated_free"], "Device free count mismatch")
+    require(ref_res["polarity"] == c_res["polarity"], "Polarity mismatch")
     pol_str = "clear (0) is free" if c_res["polarity"] == 0 else "set (1) is free"
     print(f"  ✓ Validated free blocks: {c_res['total_validated_free']} (exact match with sm_dev[0].sm_free_count)")
     print(f"  ✓ Bitmap polarity conclusively verified: {pol_str}")
@@ -92,12 +90,12 @@ def cross_validate_image(image_path: str):
     for start, length, desc in ref_res["exclusion_ranges"]:
         print(f"  ✓ Exclusion Range: {desc} (blocks {start}..{start + length - 1})")
 
-    assert ref_res["candidate_free_block"] == c_res["candidate_free_block"], f"Candidate mismatch: {ref_res['candidate_free_block']} vs {c_res['candidate_free_block']}"
+    require(ref_res["candidate_free_block"] == c_res["candidate_free_block"], "Candidate mismatch")
     cand = c_res["candidate_free_block"]
     if cand:
         cand_paddr = cand[0]
         for start, length, desc in ref_res["exclusion_ranges"]:
-            assert not (start <= cand_paddr < start + length), f"Candidate {cand_paddr} intersects {desc} ({start}..{start+length-1})!"
+            require(not (start <= cand_paddr < start + length), f"Candidate {cand_paddr} intersects {desc} ({start}..{start+length-1})!")
         print(f"  ✓ Candidate free block {cand_paddr} strictly disjoint from all exclusion ranges")
         print(f"  ✓ Candidate details: block={cand[0]} (chunk={cand[1]}, bitmap_block={cand[2]}, bit_offset={cand[3]})")
 
@@ -114,50 +112,31 @@ def get_sha256(path: str) -> str:
     return h.hexdigest()
 
 def main():
-    # Ensure t_spaceman binary is compiled
-    rc, out, err = run_cmd("clang -Wall -Wextra tests/fs/apfs/t_spaceman.c -o /tmp/t_spaceman -lpthread")
-    if rc != 0:
-        print(f"Compilation failed: {err}")
-        sys.exit(1)
-
-    images = [
-        "/tmp/apfs_test_images/fresh_50m.dmg",
-        "/tmp/apfs_test_images/populated_100m.dmg",
-        "/tmp/apfs_test_images/deleted_120m.dmg",
-        "/tmp/apfs_test_images/multichunk_300m.dmg"
-    ]
-
+    parser = argparse.ArgumentParser(description="Cross-validate explicit offline APFS images")
+    parser.add_argument("images", nargs="+", help="readable, unmounted image paths")
+    parser.add_argument("--decoder", required=True, help="compiled t_spaceman executable")
+    args = parser.parse_args()
+    images = args.images
     for img in images:
-        if not os.path.exists(img):
-            print(f"Image {img} does not exist, running generator...")
-            run_cmd(f"python3 {os.path.join(os.path.dirname(__file__), 'generate_test_images.py')}")
-            break
+        if not os.path.isfile(img) or not os.access(img, os.R_OK):
+            parser.error(f"not a readable regular image: {img}")
 
     # Record pre-test SHA256 hashes for disk immutability verification
     initial_hashes = {}
     for img in images:
-        if os.path.exists(img):
-            initial_hashes[img] = get_sha256(img)
+        initial_hashes[img] = get_sha256(img)
 
     for img in images:
-        if os.path.exists(img):
-            cross_validate_image(img)
+        cross_validate_image(img, args.decoder)
 
-    print("\n-------------------------------------------------------")
-    print("Running Full Failure Mode & Synthetic Edge-Case Suite...")
-    print("-------------------------------------------------------")
-    rc, out, err = run_cmd("/tmp/t_spaceman")
-    if rc != 0:
-        print(f"Test suite failed:\n{out}\n{err}")
-        sys.exit(1)
-    print(out)
 
     print("\n-------------------------------------------------------")
     print("Verifying Disk Image Bitwise Immutability (SHA-256)...")
     print("-------------------------------------------------------")
     for img, initial_hash in initial_hashes.items():
         final_hash = get_sha256(img)
-        assert initial_hash == final_hash, f"Immutability violated for {img}! Before: {initial_hash}, After: {final_hash}"
+        if initial_hash != final_hash:
+            raise RuntimeError(f"Immutability violated for {img}! Before: {initial_hash}, After: {final_hash}")
         print(f"  ✓ Image {os.path.basename(img)} byte-for-byte identical (SHA-256: {initial_hash[:16]}...)")
 
     print("\nALL MILESTONE 4 CROSS-VALIDATION & IMMUTABILITY TESTS PASSED CLEANLY!")

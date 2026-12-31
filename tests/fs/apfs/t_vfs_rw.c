@@ -1103,6 +1103,222 @@ ATF_TC_BODY(apfs_symlink_persists_remount, tc)
 	FSTEST_DESTRUCTOR(tc, apfs, args);
 }
 
+#define APFS_COW_FILE "/mnt/accounting-cow"
+#define APFS_COW_SENTINEL "/mnt/accounting-sentinel"
+#define APFS_COW_SIZE 8192
+#define APFS_RECOVERY_RESERVE (32 * APFS_COW_SIZE)
+#define APFS_RECOVERY_SLACK (64 * 1024)
+
+static void
+apfs_accounting_check(const char *path, const void *expected, size_t size)
+{
+	char buf[APFS_COW_SIZE];
+	struct stat st;
+	ssize_t n;
+	int fd, res;
+
+	ATF_REQUIRE(size <= sizeof(buf));
+	fd = rump_sys_open(path, O_RDONLY, 0);
+	ATF_REQUIRE_MSG(fd != -1, "open %s: %d", path, errno);
+	res = rump_sys_fstat(fd, &st);
+	ATF_REQUIRE_EQ(res, 0);
+	ATF_REQUIRE_EQ(st.st_size, (off_t)size);
+	n = rump_sys_read(fd, buf, size);
+	ATF_REQUIRE_EQ(n, (ssize_t)size);
+	ATF_REQUIRE_EQ(memcmp(buf, expected, size), 0);
+	res = rump_sys_close(fd);
+	ATF_REQUIRE_EQ(res, 0);
+}
+
+static void
+apfs_accounting_write(const char *path, const void *data, size_t size)
+{
+	int fd, res;
+	ssize_t n;
+
+	fd = rump_sys_open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+	ATF_REQUIRE_MSG(fd != -1, "create %s: %d", path, errno);
+	n = rump_sys_write(fd, data, size);
+	ATF_REQUIRE_EQ(n, (ssize_t)size);
+	res = rump_sys_fsync(fd);
+	ATF_REQUIRE_EQ(res, 0);
+	res = rump_sys_close(fd);
+	ATF_REQUIRE_EQ(res, 0);
+}
+
+ATF_TC(apfs_cow_reuse_remount);
+ATF_TC_HEAD(apfs_cow_reuse_remount, tc)
+{
+	atf_tc_set_md_var(tc, "descr", "Repeated COW overwrites and unlink/recreate on a fixture copy");
+}
+ATF_TC_BODY(apfs_cow_reuse_remount, tc)
+{
+	void *args;
+	char data[APFS_COW_SIZE];
+	const char sentinel[] = "unrelated sentinel";
+	int fd, res;
+	ssize_t n;
+
+	FSTEST_CONSTRUCTOR(tc, apfs, args);
+	apfs_accounting_write(APFS_COW_SENTINEL, sentinel, sizeof(sentinel));
+	memset(data, 0, sizeof(data));
+	apfs_accounting_write(APFS_COW_FILE, data, sizeof(data));
+	for (int i = 1; i <= 16; i++) {
+		memset(data, i, sizeof(data));
+		fd = rump_sys_open(APFS_COW_FILE, O_WRONLY, 0);
+		ATF_REQUIRE(fd != -1);
+		n = rump_sys_write(fd, data, sizeof(data));
+		ATF_REQUIRE_EQ(n, (ssize_t)sizeof(data));
+		res = rump_sys_fsync(fd);
+		ATF_REQUIRE_EQ(res, 0);
+		res = rump_sys_close(fd);
+		ATF_REQUIRE_EQ(res, 0);
+		apfs_accounting_check(APFS_COW_FILE, data, sizeof(data));
+	}
+	res = rump_sys_unlink(APFS_COW_FILE);
+	ATF_REQUIRE_EQ(res, 0);
+	memset(data, 0xa5, sizeof(data));
+	apfs_accounting_write(APFS_COW_FILE, data, sizeof(data));
+	res = apfs_fstest_unmount(tc, FSTEST_MNTNAME, 0);
+	ATF_REQUIRE_EQ(res, 0);
+	res = apfs_fstest_mount(tc, args, FSTEST_MNTNAME, 0);
+	ATF_REQUIRE_EQ(res, 0);
+	apfs_accounting_check(APFS_COW_FILE, data, sizeof(data));
+	apfs_accounting_check(APFS_COW_SENTINEL, sentinel, sizeof(sentinel));
+	FSTEST_DESTRUCTOR(tc, apfs, args);
+}
+
+ATF_TC(apfs_bounded_enospc_recovery);
+ATF_TC_HEAD(apfs_bounded_enospc_recovery, tc)
+{
+	atf_tc_set_md_var(tc, "descr", "Bounded ENOSPC recovery on an explicitly selected near-full fixture copy");
+}
+ATF_TC_BODY(apfs_bounded_enospc_recovery, tc)
+{
+	void *args;
+	char data[APFS_COW_SIZE];
+	char readbuf[APFS_COW_SIZE];
+	const char sentinel[] = "recovery sentinel";
+	const char *enabled = getenv("APFS_TEST_NEAR_FULL");
+	int fd, res, full = 0;
+	ssize_t n;
+	size_t written = 0, recovered = 0, checked = 0;
+	struct stat st;
+
+	if (enabled == NULL || strcmp(enabled, "1") != 0)
+		atf_tc_skip("set APFS_TEST_NEAR_FULL=1 with a disposable near-full fixture");
+	FSTEST_CONSTRUCTOR(tc, apfs, args);
+	apfs_accounting_write(APFS_COW_SENTINEL, sentinel, sizeof(sentinel));
+	memset(data, 0x5a, sizeof(data));
+	/* A reserve file can be removed to make room for recovery. */
+	fd = rump_sys_open("/mnt/accounting-reserve", O_CREAT | O_EXCL | O_WRONLY, 0600);
+	ATF_REQUIRE(fd != -1);
+	for (int i = 0; i < 32; i++) {
+		n = rump_sys_write(fd, data, sizeof(data));
+		ATF_REQUIRE_EQ(n, (ssize_t)sizeof(data));
+	}
+	res = rump_sys_fsync(fd);
+	ATF_REQUIRE_EQ(res, 0);
+	res = rump_sys_close(fd);
+	ATF_REQUIRE_EQ(res, 0);
+	fd = rump_sys_open(APFS_COW_FILE, O_CREAT | O_EXCL | O_WRONLY, 0600);
+	ATF_REQUIRE(fd != -1);
+	for (int i = 0; i < 512; i++) {
+		n = rump_sys_write(fd, data, sizeof(data));
+		if (n == -1) {
+			ATF_REQUIRE_EQ(errno, ENOSPC);
+			full = 1;
+			break;
+		}
+		ATF_REQUIRE_MSG(n > 0 && n <= (ssize_t)sizeof(data),
+		    "unexpected bounded write result %zd", n);
+		written += (size_t)n;
+	}
+	res = rump_sys_fsync(fd);
+	ATF_REQUIRE_EQ(res, 0);
+	res = rump_sys_close(fd);
+	ATF_REQUIRE_EQ(res, 0);
+	fd = rump_sys_open(APFS_COW_FILE, O_RDONLY, 0);
+	ATF_REQUIRE(fd != -1);
+	res = rump_sys_fstat(fd, &st);
+	ATF_REQUIRE_EQ(res, 0);
+	ATF_REQUIRE_EQ(st.st_size, (off_t)written);
+	while (checked < written) {
+		size_t chunk = written - checked;
+		if (chunk > sizeof(readbuf))
+			chunk = sizeof(readbuf);
+		n = rump_sys_read(fd, readbuf, chunk);
+		ATF_REQUIRE_EQ(n, (ssize_t)chunk);
+		ATF_REQUIRE_EQ(memcmp(readbuf, data, chunk), 0);
+		checked += chunk;
+	}
+	res = rump_sys_close(fd);
+	ATF_REQUIRE_EQ(res, 0);
+	res = rump_sys_unlink(APFS_COW_FILE);
+	ATF_REQUIRE_EQ(res, 0);
+	res = rump_sys_unlink("/mnt/accounting-reserve");
+	ATF_REQUIRE_EQ(res, 0);
+	if (!full) {
+		FSTEST_DESTRUCTOR(tc, apfs, args);
+		atf_tc_skip("ENOSPC not reached within 4 MiB; use a nearer-full fixture");
+	}
+	/* Two checked commits advance the deferred-free queue after unlink. */
+	for (int i = 0; i < 2; i++) {
+		fd = rump_sys_open(APFS_COW_SENTINEL, O_WRONLY, 0);
+		ATF_REQUIRE(fd != -1);
+		n = rump_sys_write(fd, sentinel, 1);
+		ATF_REQUIRE_EQ(n, 1);
+		res = rump_sys_fsync(fd);
+		ATF_REQUIRE_EQ(res, 0);
+		res = rump_sys_close(fd);
+		ATF_REQUIRE_EQ(res, 0);
+	}
+	fd = rump_sys_open(APFS_COW_FILE, O_CREAT | O_EXCL | O_WRONLY, 0600);
+	ATF_REQUIRE(fd != -1);
+	/* Bound the refill by the original fill limit plus the reserve. */
+	for (int i = 0; i < 544; i++) {
+		n = rump_sys_write(fd, data, sizeof(data));
+		if (n == -1) {
+			ATF_REQUIRE_EQ(errno, ENOSPC);
+			break;
+		}
+		ATF_REQUIRE_MSG(n > 0 && n <= (ssize_t)sizeof(data),
+		    "unexpected refill write result %zd", n);
+		recovered += (size_t)n;
+	}
+	res = rump_sys_fsync(fd);
+	ATF_REQUIRE_EQ(res, 0);
+	res = rump_sys_close(fd);
+	ATF_REQUIRE_EQ(res, 0);
+	ATF_REQUIRE_MSG(recovered + APFS_RECOVERY_SLACK >=
+	    written + APFS_RECOVERY_RESERVE,
+	    "recovered %zu bytes, expected at least %zu (including reserve, less metadata slack)",
+	    recovered, written + APFS_RECOVERY_RESERVE - APFS_RECOVERY_SLACK);
+	res = apfs_fstest_unmount(tc, FSTEST_MNTNAME, 0);
+	ATF_REQUIRE_EQ(res, 0);
+	res = apfs_fstest_mount(tc, args, FSTEST_MNTNAME, 0);
+	ATF_REQUIRE_EQ(res, 0);
+	fd = rump_sys_open(APFS_COW_FILE, O_RDONLY, 0);
+	ATF_REQUIRE(fd != -1);
+	res = rump_sys_fstat(fd, &st);
+	ATF_REQUIRE_EQ(res, 0);
+	ATF_REQUIRE_EQ(st.st_size, (off_t)recovered);
+	checked = 0;
+	while (checked < recovered) {
+		size_t chunk = recovered - checked;
+		if (chunk > sizeof(readbuf))
+			chunk = sizeof(readbuf);
+		n = rump_sys_read(fd, readbuf, chunk);
+		ATF_REQUIRE_EQ(n, (ssize_t)chunk);
+		ATF_REQUIRE_EQ(memcmp(readbuf, data, chunk), 0);
+		checked += chunk;
+	}
+	res = rump_sys_close(fd);
+	ATF_REQUIRE_EQ(res, 0);
+	apfs_accounting_check(APFS_COW_SENTINEL, sentinel, sizeof(sentinel));
+	FSTEST_DESTRUCTOR(tc, apfs, args);
+}
+
 ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, apfs_open_write_read);
@@ -1122,6 +1338,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, apfs_rename_across_dirs_remount);
 	ATF_TP_ADD_TC(tp, apfs_setattr_persists_remount);
 	ATF_TP_ADD_TC(tp, apfs_symlink_persists_remount);
+	ATF_TP_ADD_TC(tp, apfs_cow_reuse_remount);
+	ATF_TP_ADD_TC(tp, apfs_bounded_enospc_recovery);
 
 	return atf_no_error();
 }

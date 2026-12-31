@@ -984,9 +984,10 @@ apfs_resv_alloc(struct apfsmount *amp, apfs_resv_tx_t *tx, uint64_t count,
 	uint32_t ip_bm_block_count;
 	apfs_paddr_t spaceman_paddr, ip_base, ip_bm_base;
 	const apfs_paddr_t *cib_addrs;
-	int error;
+	int error, scan_error = 0;
 
-	if (count == 0 || paddrp == NULL || count > INT64_MAX)
+	if (count == 0 || paddrp == NULL || count > INT64_MAX ||
+	    (tx != NULL && tx->rt_tx_id == 0))
 		return EINVAL;
 
 	*paddrp = 0;
@@ -1086,8 +1087,13 @@ apfs_resv_alloc(struct apfsmount *amp, apfs_resv_tx_t *tx, uint64_t count,
 		error = apfs_bread(amp, cib_paddr, &cibp);
 		APFS_TRACE("resv_alloc CIB bread paddr=%lld error=%d\n",
 		    (long long)cib_paddr, error);
-		if (error != 0)
+		if (error != 0) {
+			printf("apfs_resv_alloc: CIB chunk %llu block %lld: error %d\n",
+			    (unsigned long long)chunk_idx, (long long)cib_paddr, error);
+			if (scan_error == 0)
+				scan_error = error;
 			continue;
+		}
 
 		chunk_info_block_phys_t *cib = (chunk_info_block_phys_t *)cibp->b_data;
 		if (!apfs_checksum_valid(amp, cib) ||
@@ -1117,6 +1123,10 @@ apfs_resv_alloc(struct apfsmount *amp, apfs_resv_tx_t *tx, uint64_t count,
 		APFS_TRACE("resv_alloc bitmap bread paddr=%lld error=%d\n",
 		    (long long)bitmap_paddr, error);
 		if (error != 0) {
+			printf("apfs_resv_alloc: bitmap chunk %llu block %lld: error %d\n",
+			    (unsigned long long)chunk_idx, (long long)bitmap_paddr, error);
+			if (scan_error == 0)
+				scan_error = error;
 			brelse(cibp, 0);
 			cibp = NULL;
 			continue;
@@ -1204,7 +1214,7 @@ apfs_resv_alloc(struct apfsmount *amp, apfs_resv_tx_t *tx, uint64_t count,
 	if (!found) {
 		APFS_TRACE("resv_alloc no block found; release rp_lock\n");
 		mutex_exit(&amp->am_resv_pool.rp_lock);
-		return ENOSPC;
+		return scan_error != 0 ? scan_error : ENOSPC;
 	}
 
 	/* Allocate global reservation entry */
@@ -1233,6 +1243,34 @@ apfs_resv_alloc(struct apfsmount *amp, apfs_resv_tx_t *tx, uint64_t count,
 	return 0;
 }
 
+/*
+ * Drop the pool reservations that belong to one transaction reservation.
+ * Match owner and range so another transaction's reservation is not released.
+ * The caller holds rp_lock.
+ */
+static void
+apfs_resv_pool_release(struct apfsmount *amp, const apfs_resv_entry_t *tx_entry)
+{
+	apfs_resv_entry_t *p_entry, *p_tmp;
+
+	for (p_entry = LIST_FIRST(&amp->am_resv_pool.rp_entries);
+	    p_entry != NULL; p_entry = p_tmp) {
+		p_tmp = LIST_NEXT(p_entry, re_link);
+		if (p_entry->re_tx_id != tx_entry->re_tx_id ||
+		    p_entry->re_paddr < tx_entry->re_paddr ||
+		    p_entry->re_block_count > tx_entry->re_block_count ||
+		    p_entry->re_paddr - tx_entry->re_paddr >
+		    tx_entry->re_block_count - p_entry->re_block_count)
+			continue;
+		LIST_REMOVE(p_entry, re_link);
+		if (amp->am_resv_pool.rp_total_reserved >= p_entry->re_block_count)
+			amp->am_resv_pool.rp_total_reserved -= p_entry->re_block_count;
+		else
+			amp->am_resv_pool.rp_total_reserved = 0;
+		kmem_free(p_entry, sizeof(*p_entry));
+	}
+}
+
 void
 apfs_resv_abort(struct apfsmount *amp, apfs_resv_tx_t *tx)
 {
@@ -1245,25 +1283,7 @@ apfs_resv_abort(struct apfsmount *amp, apfs_resv_tx_t *tx)
 	tx_entry = LIST_FIRST(&tx->rt_entries);
 	while (tx_entry != NULL) {
 		tx_tmp = LIST_NEXT(tx_entry, re_link);
-
-		/* Find and remove matching reservation from global pool */
-		apfs_resv_entry_t *p_entry, *p_tmp;
-		p_entry = LIST_FIRST(&amp->am_resv_pool.rp_entries);
-		while (p_entry != NULL) {
-			p_tmp = LIST_NEXT(p_entry, re_link);
-			if (p_entry->re_paddr == tx_entry->re_paddr &&
-			    p_entry->re_block_count == tx_entry->re_block_count) {
-				LIST_REMOVE(p_entry, re_link);
-				if (amp->am_resv_pool.rp_total_reserved >= p_entry->re_block_count)
-					amp->am_resv_pool.rp_total_reserved -= p_entry->re_block_count;
-				else
-					amp->am_resv_pool.rp_total_reserved = 0;
-				kmem_free(p_entry, sizeof(*p_entry));
-				break;
-			}
-			p_entry = p_tmp;
-		}
-
+		apfs_resv_pool_release(amp, tx_entry);
 		LIST_REMOVE(tx_entry, re_link);
 		kmem_free(tx_entry, sizeof(*tx_entry));
 		tx_entry = tx_tmp;
@@ -1272,15 +1292,26 @@ apfs_resv_abort(struct apfsmount *amp, apfs_resv_tx_t *tx)
 	mutex_exit(&amp->am_resv_pool.rp_lock);
 }
 
-void
+int
 apfs_resv_free(struct apfsmount *amp, apfs_paddr_t paddr, uint64_t count)
 {
 	apfs_resv_entry_t *entry, *tmp;
+	int error = ENOENT;
 
-	if (count == 0 || paddr < 0)
-		return;
+	if (count == 0 || paddr < 0 ||
+	    !apfs_range_valid(amp, (uint64_t)paddr, count))
+		return EINVAL;
 
 	mutex_enter(&amp->am_resv_pool.rp_lock);
+	/* Transaction entries are staged at commit; they cannot be trimmed here. */
+	LIST_FOREACH(entry, &amp->am_resv_pool.rp_entries, re_link) {
+		if (entry->re_tx_id != 0 &&
+		    apfs_range_overlaps(entry->re_paddr, entry->re_block_count,
+		    (uint64_t)paddr, count)) {
+			mutex_exit(&amp->am_resv_pool.rp_lock);
+			return EBUSY;
+		}
+	}
 	entry = LIST_FIRST(&amp->am_resv_pool.rp_entries);
 	while (entry != NULL) {
 		tmp = LIST_NEXT(entry, re_link);
@@ -1292,6 +1323,7 @@ apfs_resv_free(struct apfsmount *amp, apfs_paddr_t paddr, uint64_t count)
 			else
 				amp->am_resv_pool.rp_total_reserved = 0;
 			kmem_free(entry, sizeof(*entry));
+			error = 0;
 			break;
 		} else if (entry->re_paddr == (uint64_t)paddr && entry->re_block_count > count) {
 			entry->re_paddr += count;
@@ -1300,11 +1332,13 @@ apfs_resv_free(struct apfsmount *amp, apfs_paddr_t paddr, uint64_t count)
 				amp->am_resv_pool.rp_total_reserved -= count;
 			else
 				amp->am_resv_pool.rp_total_reserved = 0;
+			error = 0;
 			break;
 		}
 		entry = tmp;
 	}
 	mutex_exit(&amp->am_resv_pool.rp_lock);
+	return error;
 }
 
 int
@@ -4815,8 +4849,7 @@ apfs_alloc_block(struct apfsmount *amp, apfs_paddr_t *paddrp)
 int
 apfs_free_block(struct apfsmount *amp, apfs_paddr_t paddr)
 {
-	apfs_resv_free(amp, paddr, 1);
-	return 0;
+	return apfs_resv_free(amp, paddr, 1);
 }
 
 /* Transaction Management */
@@ -4897,6 +4930,53 @@ apfs_span_sort(apfs_free_span_t *a, uint32_t n)
 		apfs_span_sift(a, 0, end);
 	}
 }
+
+/* APFS_SPILL_HELPERS_BEGIN */
+static int
+apfs_spill_prepare(apfs_tx_t *tx, uint32_t capacity, bool legacy_kept)
+{
+	struct apfsmount *amp = tx->tx_amp;
+	uint32_t total;
+
+	if (tx->tx_fq_spans != NULL)
+		kmem_free(tx->tx_fq_spans,
+		    sizeof(*tx->tx_fq_spans) * tx->tx_fq_total);
+	tx->tx_fq_spans = NULL;
+	tx->tx_fq_total = tx->tx_fq_in_tree = 0;
+	if (UINT32_MAX - tx->tx_free_count < amp->am_spill_count)
+		return EOVERFLOW;
+	total = tx->tx_free_count + amp->am_spill_count;
+	if (total == 0)
+		return 0;
+	if (capacity == 0)
+		return EINVAL;
+	tx->tx_fq_spans = kmem_alloc(sizeof(*tx->tx_fq_spans) * total,
+	    KM_SLEEP);
+	tx->tx_fq_total = total;
+	if (tx->tx_free_count != 0)
+		memcpy(tx->tx_fq_spans, tx->tx_frees,
+		    sizeof(*tx->tx_fq_spans) * tx->tx_free_count);
+	if (amp->am_spill_count != 0)
+		memcpy(tx->tx_fq_spans + tx->tx_free_count, amp->am_spill,
+		    sizeof(*tx->tx_fq_spans) * amp->am_spill_count);
+	apfs_span_sort(tx->tx_fq_spans, total);
+	if (!legacy_kept)
+		tx->tx_fq_in_tree = total < capacity ? total : capacity;
+	return 0;
+}
+
+static void
+apfs_spill_replace(apfs_tx_t *tx)
+{
+	struct apfsmount *amp = tx->tx_amp;
+
+	amp->am_spill_count = 0;
+	for (uint32_t i = tx->tx_fq_in_tree; i < tx->tx_fq_total; i++)
+		apfs_span_append(&amp->am_spill, &amp->am_spill_count,
+		    &amp->am_spill_cap, tx->tx_fq_spans[i].fs_paddr,
+		    tx->tx_fq_spans[i].fs_count);
+}
+/* APFS_SPILL_HELPERS_END */
 
 /* Release the dynamic memory of a transaction. */
 static void
@@ -6283,41 +6363,10 @@ apfs_spaceman_tx_update(apfs_tx_t *tx)
 	 * rest is kept, and the commit moves it to the spill list once the
 	 * checkpoint is on disk, so no free is ever dropped.
 	 */
-	if (tx->tx_fq_spans != NULL) {
-		kmem_free(tx->tx_fq_spans,
-		    sizeof(*tx->tx_fq_spans) * tx->tx_fq_total);
-		tx->tx_fq_spans = NULL;
-		tx->tx_fq_total = 0;
-	}
-	tx->tx_fq_in_tree = 0;
-	if (tx->tx_free_count + amp->am_spill_count > 0) {
-		uint32_t fq_cap = apfs_fq_leaf_capacity(amp);
-		uint32_t total = tx->tx_free_count + amp->am_spill_count;
-
-		if (fq_cap == 0) {
-			error = EINVAL;
-			goto out;
-		}
-		tx->tx_fq_spans = kmem_alloc(sizeof(*tx->tx_fq_spans) * total,
-		    KM_SLEEP);
-		tx->tx_fq_total = total;
-		if (tx->tx_free_count > 0)
-			memcpy(tx->tx_fq_spans, tx->tx_frees,
-			    sizeof(*tx->tx_fq_spans) * tx->tx_free_count);
-		if (amp->am_spill_count > 0)
-			memcpy(tx->tx_fq_spans + tx->tx_free_count, amp->am_spill,
-			    sizeof(*tx->tx_fq_spans) * amp->am_spill_count);
-		apfs_span_sort(tx->tx_fq_spans, total);
-		/*
-		 * If the old main queue could not be released it stays in
-		 * sm_fq[1], so this checkpoint has no free slot for a new
-		 * tree. Everything then waits in the spill list.
-		 */
-		if (legacy_kept[1])
-			tx->tx_fq_in_tree = 0;
-		else
-			tx->tx_fq_in_tree = (total < fq_cap) ? total : fq_cap;
-	}
+	/* A retained main queue leaves no slot for a new tree. */
+	error = apfs_spill_prepare(tx, apfs_fq_leaf_capacity(amp), legacy_kept[1]);
+	if (error != 0)
+		goto out;
 
 	/*
 	 * Every checkpoint carries a tree for the pool queue (slot 0) and one
@@ -7064,11 +7113,7 @@ apfs_tx_commit(apfs_tx_t *tx)
 	 * become the spill list. They are written by a later commit. The old
 	 * spill list was merged into tx_fq_spans, so it is replaced here.
 	 */
-	amp->am_spill_count = 0;
-	for (uint32_t i = tx->tx_fq_in_tree; i < tx->tx_fq_total; i++)
-		apfs_span_append(&amp->am_spill, &amp->am_spill_count,
-		    &amp->am_spill_cap, tx->tx_fq_spans[i].fs_paddr,
-		    tx->tx_fq_spans[i].fs_count);
+	apfs_spill_replace(tx);
 	if (amp->am_spill_count > 0)
 		APFS_TRACE("tx_commit xid=0x%llx %u frees carried to the next "
 		    "transaction\n", (unsigned long long)tx->tx_xid,
@@ -7085,21 +7130,7 @@ apfs_tx_commit(apfs_tx_t *tx)
 	re = LIST_FIRST(&tx->tx_resv.rt_entries);
 	while (re != NULL) {
 		tmp = LIST_NEXT(re, re_link);
-		apfs_resv_entry_t *pe, *ptmp;
-		pe = LIST_FIRST(&amp->am_resv_pool.rp_entries);
-		while (pe != NULL) {
-			ptmp = LIST_NEXT(pe, re_link);
-			if (pe->re_paddr == re->re_paddr && pe->re_block_count == re->re_block_count) {
-				LIST_REMOVE(pe, re_link);
-				if (amp->am_resv_pool.rp_total_reserved >= pe->re_block_count)
-					amp->am_resv_pool.rp_total_reserved -= pe->re_block_count;
-				else
-					amp->am_resv_pool.rp_total_reserved = 0;
-				kmem_free(pe, sizeof(*pe));
-				break;
-			}
-			pe = ptmp;
-		}
+		apfs_resv_pool_release(amp, re);
 		LIST_REMOVE(re, re_link);
 		kmem_free(re, sizeof(*re));
 		re = tmp;
