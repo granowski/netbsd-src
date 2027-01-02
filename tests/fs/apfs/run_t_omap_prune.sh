@@ -2,18 +2,22 @@
 #	$NetBSD$
 #
 # Build and run t_omap_prune on a build host. The test code is cut out of the
-# driver source, so the real helpers are tested. Set DRIVER_C to test a
-# different copy of apfs_subr.c.
+# production OMap and B-tree modules. Set DRIVER_OMAP_C and DRIVER_BTREE_C to
+# test different source copies.
 #
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
-drv=${DRIVER_C:-"$here/../../../sys/fs/apfs/apfs_subr.c"}
+omap=${DRIVER_OMAP_C:-"$here/../../../sys/fs/apfs/apfs_omap.c"}
+btree=${DRIVER_BTREE_C:-"$here/../../../sys/fs/apfs/apfs_btree.c"}
+support=${DRIVER_SUPPORT_C:-"$here/../../../sys/fs/apfs/apfs_btree.c"}
 out=${TMPDIR:-/tmp}/t_omap_prune.$$
 mkdir -p "$out"
 trap 'rm -rf "$out"' EXIT
 
-sed -n '/APFS_OMP_BEGIN/,/APFS_OMP_END/p' "$drv" > "$out/omp.inc"
+sed -n '/APFS_OMP_BEGIN/,/APFS_OMP_END/p' "$support" > "$out/omp.inc"
+sed -n '/APFS_OMP_BEGIN/,/APFS_OMP_END/p' "$omap" >> "$out/omp.inc"
+sed -n '/APFS_BTREE_INFO_BEGIN/,/APFS_BTREE_INFO_END/p' "$btree" >> "$out/omp.inc"
 test -s "$out/omp.inc"
 grep -q apfs_omap_prune_old "$out/omp.inc"
 grep -q apfs_btree_info_note "$out/omp.inc"

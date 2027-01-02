@@ -9,7 +9,11 @@
 
 #include <sys/types.h>
 #include <sys/queue.h>
+#ifdef __APPLE__
+#include <sys/endian.h>
+#else
 #include <endian.h>
+#endif
 #include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>

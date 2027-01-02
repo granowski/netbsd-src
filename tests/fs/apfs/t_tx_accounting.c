@@ -19,6 +19,7 @@
  */
 #include "hoststub.h"
 #include "../../../sys/fs/apfs/apfs.h"
+#include "../../../sys/fs/apfs/apfs_internal.h"
 
 #define MUTEX_DEFAULT	0
 #define IPL_NONE	0

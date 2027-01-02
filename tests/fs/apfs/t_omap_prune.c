@@ -12,10 +12,10 @@
  *  - apfs_btree_info_note: the longest key and value of a root only grow
  *    (fsck_apfs: "invalid btn_btree.bt_longest_key (expected 25, actual 24)").
  *
- * run_t_omap_prune.sh cuts the code out of sys/fs/apfs/apfs_subr.c (between
- * the APFS_OMP_* markers); this file includes the result. The B-tree is
- * replaced by a sorted array with the same search rule (the record at or
- * below the key) and an exact remove.
+ * run_t_omap_prune.sh cuts the production helpers from apfs_omap.c,
+ * apfs_btree.c, and the remaining private B-tree support in apfs_subr.c.
+ * The B-tree is replaced by a sorted array with the same search rule (the
+ * record at or below the key) and an exact remove.
  */
 
 #include "hoststub.h"

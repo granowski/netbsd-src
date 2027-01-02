@@ -1,6 +1,7 @@
 /* Host regression for the real B-tree traversal and entry validation. */
 #include "hoststub.h"
 #include "../../../sys/fs/apfs/apfs.h"
+#include "../../../sys/fs/apfs/apfs_internal.h"
 
 #ifndef EAUTH
 #define EAUTH EACCES

@@ -4,5 +4,9 @@ deffs	APFS
 
 file	fs/apfs/apfs_vfsops.c	apfs
 file	fs/apfs/apfs_vnops.c	apfs
+file	fs/apfs/apfs_omap.c	apfs
 file	fs/apfs/apfs_subr.c	apfs
+file	fs/apfs/apfs_btree.c	apfs
+file	fs/apfs/apfs_name.c	apfs
+file	fs/apfs/apfs_spaceman.c	apfs
 file	fs/apfs/apfs_unicode.c	apfs

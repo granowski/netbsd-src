@@ -565,8 +565,6 @@ typedef struct btree_index_node_val {
 
 /* NetBSD Internal Structures */
 
-#define APFS_BTREE_MAX_DEPTH 16
-
 struct apfs_args {
 	char *fspec;		/* block special device to mount */
 };
@@ -578,19 +576,6 @@ typedef struct apfs_resv_entry {
     uint64_t                re_tx_id;
     LIST_ENTRY(apfs_resv_entry) re_link;
 } apfs_resv_entry_t;
-
-/* B-Tree Traversal Path Stack */
-typedef struct apfs_btree_path_entry {
-    apfs_paddr_t    pe_paddr;
-    oid_t           pe_oid;
-    uint32_t        pe_idx;
-    uint32_t        pe_flags;
-} apfs_btree_path_entry_t;
-
-typedef struct apfs_btree_path {
-    uint32_t                bp_depth;
-    apfs_btree_path_entry_t bp_entries[APFS_BTREE_MAX_DEPTH];
-} apfs_btree_path_t;
 
 /* Global reservation pool in apfsmount */
 typedef struct apfs_resv_pool {

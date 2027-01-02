@@ -4,8 +4,8 @@
  * Host-side test of the rules a commit must satisfy before its checkpoint is
  * published (apfs_commit_rules, apfs_tx_owns_block).
  *
- * run_t_commit_rules.sh cuts the code out of sys/fs/apfs/apfs_subr.c
- * (between the APFS_COMMIT_CHECK_* markers); this file includes the result.
+ * run_t_commit_rules.sh cuts apfs_commit_rules from apfs_subr.c and
+ * apfs_tx_owns_block from apfs_omap.c; this file includes the result.
  *
  * The rules are the faults macOS rejects: an object map oid at or above
  * nx_next_oid (omap_recent_sanity_callback), counters that were not moved by

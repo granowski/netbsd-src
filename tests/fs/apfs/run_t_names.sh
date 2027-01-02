@@ -13,10 +13,13 @@ mkdir -p "$out"
 trap 'rm -rf "$out"' EXIT
 
 sed -n '/APFS_NAME_HELPERS_BEGIN/,/APFS_NAME_HELPERS_END/p' \
-    "$drv/apfs_subr.c" > "$out/names_helpers.inc"
+    "$drv/apfs_name.c" > "$out/names_helpers.inc"
+sed -n '/APFS_KEY_HELPERS_BEGIN/,/APFS_KEY_HELPERS_END/p' \
+    "$drv/apfs_btree.c" > "$out/key_helpers.inc"
 sed -n '/APFS_NAME_HASH_BEGIN/,/APFS_NAME_HASH_END/p' \
     "$drv/apfs_vnops.c" > "$out/names_hash.inc"
 test -s "$out/names_helpers.inc"
+test -s "$out/key_helpers.inc"
 test -s "$out/names_hash.inc"
 
 ${CC:-cc} -Wall -Wextra -Wno-unused-function -Wno-unused-parameter \

@@ -4,7 +4,7 @@
  * Host-side test of the B-tree node writer of the APFS driver
  * (apfs_btree_write_node_entries and the table sizing it uses).
  *
- * run_t_btree_node.sh cuts the code out of sys/fs/apfs/apfs_subr.c (between
+ * run_t_btree_node.sh cuts the code out of sys/fs/apfs/apfs_btree.c (between
  * the APFS_BTN_* markers); this file includes the result.
  *
  * The rule under test comes from macOS's fsck_apfs 12.7.6, which rejects a
@@ -17,7 +17,7 @@
  */
 
 #include "hoststub.h"
-#include "../../../sys/fs/apfs/apfs.h"
+#include "../../../sys/fs/apfs/apfs_internal.h"
 
 #include "btn.inc"
 

@@ -4,9 +4,9 @@
  * Host-side test of the APFS directory key and name helpers.
  *
  * The code under test is not copied here. run_t_names.sh cuts the helpers
- * out of sys/fs/apfs/apfs_subr.c and apfs_vnops.c (between the
- * APFS_NAME_HELPERS_* and APFS_NAME_HASH_* markers) and this file includes
- * the result, so the test exercises the real functions. The kernel
+ * out of sys/fs/apfs/apfs_name.c, apfs_subr.c and apfs_vnops.c (between
+ * their respective markers) and this file includes the result, so the test
+ * exercises the real functions. The kernel
  * facilities they use are replaced by hoststub/hoststub.h.
  *
  * Vectors marked "macOS" were decoded from a case-sensitive volume that
@@ -21,6 +21,7 @@
 
 #include "names_hash.inc"
 #include "names_helpers.inc"
+#include "key_helpers.inc"
 
 static int failures;
 static int checks;
