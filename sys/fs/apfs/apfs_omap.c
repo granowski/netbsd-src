@@ -6,6 +6,10 @@
 #include <fs/apfs/apfs.h>
 #include "apfs_internal.h"
 
+/* OMap resolution: virtual OID -> physical block address */
+static int apfs_omap_object_paddr(struct apfsmount *, apfs_tx_t *, oid_t,
+    xid_t, apfs_paddr_t *);
+
 /* APFS_OMP_BEGIN: extracted by tests/fs/apfs/run_t_omap_prune.sh */
 static int
 apfs_omap_prune_old(apfs_tx_t *tx, oid_t *tree_oid, oid_t oid)

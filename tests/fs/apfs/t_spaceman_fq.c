@@ -5,7 +5,7 @@
  * driver writes at every commit (apfs_sm_fq_slots_set).
  *
  * The code under test is not copied here. run_t_spaceman_fq.sh cuts it out
- * of sys/fs/apfs/apfs_subr.c (between the APFS_SM_FQ_* markers) and this
+ * of sys/fs/apfs/apfs_spaceman.c (between the APFS_SM_FQ_* markers) and this
  * file includes the result. The kernel facilities it uses are replaced by
  * hoststub/hoststub.h.
  *

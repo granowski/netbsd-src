@@ -1,6 +1,7 @@
 #!/bin/sh
 # Build selected reservation and transaction routines directly from the
-# driver. Set DRIVER_C to test a modified copy of apfs_subr.c.
+# driver. DRIVER_C selects apfs_subr.c; DRIVER_SPACEMAN_C selects its
+# Space Manager module.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 drv=${DRIVER_C:-"$here/../../../sys/fs/apfs/apfs_subr.c"}
@@ -12,17 +13,17 @@ trap 'rm -rf "$out"' EXIT
 {
 	sed -n '/APFS_SM_RANGE_BEGIN/,/APFS_SM_RANGE_END/p' "$spaceman"
 	printf '\nint\n'
-	sed -n '/^apfs_resv_init(/,/^apfs_validate_spaceman(/p' "$drv" | sed '$d' | sed '$d'
+	sed -n '/^apfs_resv_init(/,/^apfs_validate_spaceman(/p' "$spaceman" | sed '$d' | sed '$d'
 } > "$out/resv.inc"
 test -s "$out/resv.inc"
-sed -n '/\/\* Make room for one more ephemeral mapping/,/\/\* Number of frees waiting/p' "$drv" | sed '$d' > "$out/tx.inc"
+sed -n '/\/\* Make room for one more ephemeral mapping/,/^apfs_tx_begin(/p' "$drv" | sed '$d' | sed '$d' > "$out/tx.inc"
 sed -n '/^apfs_free_queue_add(/,/\/\* True if paddr lies/p' "$drv" | sed '$d; 1i\
 int
 ' >> "$out/tx.inc"
 sed -n '/^apfs_tx_alloc_ephemeral(/,/\/\*$/p' "$drv" | sed '$d; 1i\
-static int
+int
 ' >> "$out/tx.inc"
-sed -n '/^apfs_tx_abort(/,/^#define APFS_FQ_REAP_BATCH/p' "$drv" | sed '$d; 1i\
+sed -n '/^apfs_tx_abort(/,/^\/\* APFS_VOL_CNT_BEGIN/p' "$drv" | sed '$d; 1i\
 void
 ' >> "$out/tx.inc"
 sed -n '/^apfs_btree_free_old_node(/,/\/\* APFS_OMP_BEGIN/p' "$btree" | sed '$d; 1i\

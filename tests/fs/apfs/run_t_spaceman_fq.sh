@@ -3,12 +3,12 @@
 #
 # Build and run t_spaceman_fq on a build host. The test code is cut out of
 # the driver source, so the real function is tested. Set DRIVER_C to test a
-# different copy of apfs_subr.c.
+# different copy of apfs_spaceman.c.
 #
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
-drv=${DRIVER_C:-"$here/../../../sys/fs/apfs/apfs_subr.c"}
+drv=${DRIVER_C:-"$here/../../../sys/fs/apfs/apfs_spaceman.c"}
 out=${TMPDIR:-/tmp}/t_spaceman_fq.$$
 mkdir -p "$out"
 trap 'rm -rf "$out"' EXIT

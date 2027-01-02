@@ -4712,6 +4712,10 @@
 ./usr/tests/sbin/newfs/Atffile				tests-sbin-tests	compattestfile,atf
 ./usr/tests/sbin/newfs/Kyuafile				tests-sbin-tests	compattestfile,atf,kyua
 ./usr/tests/sbin/newfs/t_enable_quotas			tests-sbin-tests	compattestfile,atf
+./usr/tests/sbin/newfs_apfs					tests-sbin-tests	compattestfile,atf
+./usr/tests/sbin/newfs_apfs/Atffile				tests-sbin-tests	compattestfile,atf
+./usr/tests/sbin/newfs_apfs/Kyuafile				tests-sbin-tests	compattestfile,atf,kyua
+./usr/tests/sbin/newfs_apfs/t_newfs_apfs			tests-sbin-tests	compattestfile,atf
 ./usr/tests/sbin/newfs_msdos				tests-sbin-tests	compattestfile,atf
 ./usr/tests/sbin/newfs_msdos/Atffile			tests-sbin-tests	compattestfile,atf
 ./usr/tests/sbin/newfs_msdos/Kyuafile			tests-sbin-tests	compattestfile,atf,kyua

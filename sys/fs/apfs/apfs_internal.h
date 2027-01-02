@@ -8,6 +8,14 @@
 /* Address validation shared by Space Manager and reservation paths. */
 bool apfs_spaceman_paddr_valid(struct apfsmount *, uint64_t);
 
+/* Transaction services consumed by Space Manager and spill management. */
+void apfs_span_append(apfs_free_span_t **, uint32_t *, uint32_t *,
+	apfs_paddr_t, uint64_t);
+bool apfs_paddr_in_xp_data(struct apfsmount *, uint64_t);
+int apfs_tx_alloc_ephemeral(apfs_tx_t *, apfs_paddr_t *);
+void apfs_spill_replace(apfs_tx_t *);
+void apfs_resv_commit(struct apfsmount *, apfs_resv_tx_t *);
+
 /* B-tree entry view shared with the Space Manager's free-queue writer. */
 struct apfs_btree_entry_ref {
 	void *key;
